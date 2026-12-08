@@ -2,15 +2,20 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
-**Updated:** 2026-12-08 (kickoff)
-**Current step:** 1 — repo skeleton + `mem0_adapter\config.py`
-**Last commit:** none yet (repo not yet initialized for the adapter)
+**Updated:** 2026-12-08 (session 3)
+**Current step:** 1 COMPLETE — repo skeleton + `adapter\mem0_adapter\config.py` (43 TC-CFG tests green)
+**Next step:** 2 — `scripts\sync_core.py` vendoring + patch + static audit (TC-VEN-*, TC-NET-01/02)
+**Last commit:** 8c63dd0 `feat: config load/merge/precedence with validation (TC-CFG-01..10)`
+**Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
+**Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
+(the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
+`conftest.py` at repo root puts `adapter\` on `sys.path`).
 
 ## Build steps (DESIGN §20)
 
 | # | Step | Status |
 |---|---|---|
-| 1 | repo skeleton + `mem0_adapter\config.py` (TC-CFG) | NOT STARTED |
+| 1 | repo skeleton + `mem0_adapter\config.py` (TC-CFG) | DONE 2026-12-08 (43 tests green; commits 8696143, 8c63dd0) |
 | 2 | `scripts\sync_core.py` vendoring + patch + audit (TC-VEN, TC-NET-01/02) | NOT STARTED |
 | 3 | transcript parser + normalizer (TC-TRA, TC-PAR, TC-NRM) | NOT STARTED |
 | 4 | archive + provenance registry (TC-ARC, TC-PRV) | NOT STARTED |
@@ -42,9 +47,10 @@
 
 ## Next action
 
-Step 1: create the repo skeleton per DESIGN §2 (`adapter\mem0_adapter\__init__.py`, `adapter\mem0_adapter\config.py`, `tests\unit\`, `tests\fixtures\`). First failing test: **TC-CFG-01** (config defaults), then the rest of the TC-CFG category, then commit.
+Step 2: `scripts\sync_core.py` — vendor `C:\git\github\mem0-oss\integrations\agent-plugin-core\python` → `adapter\core\`, append the two patch blocks (DESIGN §4 lines ~186–208), generate `_harness_id.py`, static no-cloud audit; `--check` = drift mode. Read DESIGN §4 + §5.1, TEST-PLAN §2 (TC-VEN) + §3 (TC-NET). Tests first (red), then implement, then commit.
 
 ## Session notes (append-only)
 
 - 2026-12-08 — Kickoff docs complete (SPEC/DESIGN/TEST-PLAN/KICKOFF). No code yet.
 - 2026-12-08 (2) — Upstream source is now the user's fork `C:\git\github\mem0-oss` (origin git@github.com:fghxu/mem0, `main` @ cae3d8cd, clean tree). `sync_core.py` (step 2) vendors from it; fork tracked files are never modified. The original clone `C:\git\github\mem0` is no longer referenced — do not use it.
+- 2026-12-08 (3) — Step 1 done: git init, skeleton dirs, `config.py` (377 lines) + 43 TC-CFG tests green. Decisions recorded: stack venv has no pytest/pip → repo `.venv` via `uv`; `load_config_safe()` is the never-raises hook entry helper; unknown config keys warned+preserved; explicit `python_exe` kept with warning when missing. No V-items touched.
