@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 4)
-**Current step:** 6 COMPLETE — dispatcher + hooks template (TC-DIS-01..12) — 13 new tests green (full suite 171 passed, 1 skipped LLM-gated)
-**Next step:** 7 — recall cold path + ranking + formatting (TC-REC)
-**Last commit:** da90d8a `feat: hook dispatcher + hooks.json.template (both dialects, medium coverage)`
+**Current step:** 7 COMPLETE — recall cold path + ranking + formatting (TC-REC-01..12) — 12 new tests green (full suite 183 passed, 1 skipped LLM-gated)
+**Next step:** 8 — trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW)
+**Last commit:** 9d919bf `feat: mem0-free recall cold path (fastembed + Qdrant REST) wired into search`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -21,7 +21,7 @@
 | 4 | archive + provenance registry (TC-ARC, TC-PRV) | DONE 2026-12-08 (21 tests green; commits 5e6961d, d30a968) |
 | 5 | local_swap + capture pipeline (TC-SWP, TC-CAP) | DONE 2026-12-08 (30 tests green; commits 2ff1645, 07199ba) |
 | 6 | dispatcher + hooks template (TC-DIS) | DONE 2026-12-08 (13 tests green; commits 173d9c5, da90d8a) |
-| 7 | recall cold path + ranking + formatting (TC-REC) | NOT STARTED |
+| 7 | recall cold path + ranking + formatting (TC-REC) | DONE 2026-12-08 (12 tests green; commits a5242a0, 9d919bf) |
 | 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | NOT STARTED |
 | 9 | warm bridge (TC-BRG) | NOT STARTED |
 | 10 | dedupe post-pass (TC-DDP) | NOT STARTED |
@@ -47,7 +47,18 @@
 
 ## Next action
 
-Step 7: `recall.py` cold minimal search + ranking + context formatting (TC-REC). Read DESIGN §12.1 (recall cold path, ~lines 540–578) + TEST-PLAN §12 (TC-REC). The dispatcher already calls `local_swap.local_search_memories` via its `search_fn` seam and formats with `dispatcher.format_recall`; step 7 factors the cold-path ranking/formatting into `recall.py` (recency+score blend, dedupe-against-shown, budget) and wires it as the default search path. Keep the §6.2 output contract identical.
+Step 8: `trigger.py` (trigger-phrase matcher — mostly already inlined in dispatcher via `cfg.trigger_regex()`; factor it out + TC-OND), `conversation_mcp.py` (stdio MCP server, `conversation_search`/`conversation_open` tools over registry+archive; needs the `<data>\archive-index.db` FTS5 index built incrementally in capture step 4b — check whether capture.py already writes it), `viewer.py` (transcript → Markdown renderer, TC-VIW). Read DESIGN §12.3 (on-demand recall), §14 (conversation MCP, ~lines 585–640), §8 (viewer/archive). TEST-PLAN §13/§14/§15 for TC-OND/TC-MCP/TC-VIW.
+
+## Step-7 facts worth carrying
+
+- `recall.py` = the **mem0-free cold path** (DESIGN §12.1). `Searcher(topology=…, timeout=5.0)` holds one fastembed dense (`cfg embed_model`) + one `Qdrant/bm25` sparse encoder (lazy `_load_models()`, `warm()` pre-loads). `search(query, *, filters, limit, threshold=0.1) -> list[dict]` mirrors `Memory._search_vector_store`: dense REST `points/search` (unnamed vector) over-fetch `max(limit*4,60)` + BM25 REST (`{"name":"bm25","vector":{indices,values}}`), then ported `score_and_rank`. Transport error → `[]` (graceful degrade).
+- **Parity formula (verified exact to 4 decimals vs `memory().search`):** `combined = min((semantic + normalize_bm25(raw_bm25)) / max_possible, 1.0)`, `max_possible=2.0` (semantic+BM25; entity=0 because **spaCy is NOT installed** → `extract_entities` returns `[]`, `lemmatize_for_bm25` is passthrough). `get_bm25_params(num_terms)`: ≤3→(5.0,0.7), ≤6→(7.0,0.6), ≤9→(9.0,0.5), ≤15→(10.0,0.5), else (12.0,0.5). `normalize_bm25=1/(1+exp(-steep*(raw-mid)))`. `threshold` gates the **semantic** score before combining. If spaCy is ever added to the stack, parity drifts — TC-REC-01 is the guard.
+- `load_topology(cfg)` reads `<mem0_install>\config.json` (no mem0 import) → `{host,port,collection,embed_model,dims}`. Collection `mem0`: dense 384 cosine (unnamed), sparse `bm25` (IDF modifier).
+- `build_qdrant_filter(filters)` ports `Qdrant._create_filter`/`_build_field_condition` to REST JSON (must/should/must_not; match value/any/except/text, range). `_build_search_filters` (local_swap) output feeds it.
+- `rank(memories, *, current_project, cfg)` = §5.5 (0.65 vector + 0.25 recency + 0.10 project); recency on `metadata.session_start` (ADR-011, never `created_at` when session_start present). `dedupe_same_session` keeps best per `metadata.session_id`. `format_recall` = §6.2 contract (moved here; dispatcher delegates).
+- `local_search_memories` now uses `searcher(cfg)` (cached singleton keyed on topology; `reset_searcher()` test seam) instead of `memory().search`. `local_swap._rank`/`_age_days` remain (step-5 unit tests still exercise them) but are no longer on the search path.
+- `dispatcher.recall_output(memories, cfg, *, dialect)` = §6.2/§6.3: copilot → top-level `{"additionalContext":…}`; local → `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":…}}` (VERIFY V2/V9). `run()` sniffs dialect and threads it. Memory text redacted at the dispatcher boundary.
+- TC-REC-02 import audit + TC-DIS-04 fastembed audit MUST run in subprocesses (other tests import mem0/fastembed). TC-REC-11 timeout test calls `searcher.warm()` first to isolate transport timeout from one-time model load.
 
 ## Step-6 facts worth carrying
 
@@ -101,3 +112,4 @@ Step 7: `recall.py` cold minimal search + ranking + context formatting (TC-REC).
 - 2026-12-08 (3) — Step 1 done: git init, skeleton dirs, `config.py` (377 lines) + 43 TC-CFG tests green. Decisions recorded: stack venv has no pytest/pip → repo `.venv` via `uv`; `load_config_safe()` is the never-raises hook entry helper; unknown config keys warned+preserved; explicit `python_exe` kept with warning when missing. No V-items touched.
 - 2026-12-08 (4) — Steps 2–5 done this session. Step 5: `capture.py` + real `local_swap.py` bodies, 30 tests green (full suite 158 passed / 1 skipped LLM-gated). Key correction: DESIGN §5.4 search-filter pseudocode (`{"metadata":{…}}` / `{"AND":[…]}`) is INVALID for mem0 OSS — fixed to top-level metadata keys (recorded in Step-5 facts). Live tests run with `infer=False` (Qdrant only); LLM round-trip gated. No V-items touched.
 - 2026-12-08 (5) — Step 6 done: `dispatcher.py` + `hooks.json.template`, 13 TC-DIS tests green (full suite 171 passed / 1 skipped). Dispatcher reuses vendored `hook_runner`/`memory_core`, owns dialect sniffing + §6.2 recall formatting + trigger routing, all paths exception-contained (exit 0). Import chain verified fastembed-free via subprocess. No V-items touched.
+- 2026-12-08 (6) — Step 7 done: `recall.py` mem0-free cold path (fastembed dense+BM25 over Qdrant REST, ported hybrid scoring), 12 TC-REC tests green (full suite 183 passed / 1 skipped). Parity vs `memory().search` verified exact to 4 decimals (spaCy absent → semantic+BM25 only, max_possible=2.0). `local_search_memories` rewired to a cached `recall.Searcher`; dispatcher gained dialect-aware `recall_output`. No V-items touched.
