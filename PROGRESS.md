@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 5)
-**Current step:** 9 COMPLETE — warm recall bridge (TC-BRG-01..08) — 17 new tests green (full suite 223 passed, 1 skipped LLM-gated)
-**Next step:** 10 — dedupe post-pass (TC-DDP)
-**Last commit:** e634d83 `feat(step9): warm recall bridge (stdlib HTTP, single-instance lock, cold fallback)`
+**Current step:** 10 COMPLETE — dedupe post-pass (TC-DDP-02..09) — 13 new tests green (full suite 236 passed, 1 skipped LLM-gated)
+**Next step:** 11 — backfill driver, both parsers (TC-BKF) — may take two sessions
+**Last commit:** eab4684 `feat(step10): dedupe post-pass (DESIGN 13, ADR-007)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -24,7 +24,7 @@
 | 7 | recall cold path + ranking + formatting (TC-REC) | DONE 2026-12-08 (12 tests green; commits a5242a0, 9d919bf) |
 | 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | DONE 2026-12-08 (23 tests green; commits 8c4f1df, 7e27515, 5946794, 4212726, 607b9bb, 397e1b0) |
 | 9 | warm bridge (TC-BRG) | DONE 2026-12-08 (17 tests green; commits ea0ef10, e634d83) |
-| 10 | dedupe post-pass (TC-DDP) | NOT STARTED |
+| 10 | dedupe post-pass (TC-DDP) | DONE 2026-12-08 (13 tests green; commits 814aaff, eab4684) |
 | 11 | backfill driver, both parsers (TC-BKF) | NOT STARTED |
 | 12 | install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS) | NOT STARTED |
 | 13 | fault + perf + eval harness + mini-eval (TC-FLT, TC-PER, TC-EVL) | NOT STARTED |
@@ -47,7 +47,17 @@
 
 ## Next action
 
-Step 10: dedupe post-pass (DESIGN §13, ADR-007, TC-DDP). Runs in `capture.py` step 8 after a successful flush, only over the memories added by that flush. Bands: `dedupe=0` none; 1–39 guard-only (nothing here); 40–79 scan (`memory().search(text, filters={user_id}, limit=10)`, cosine ≥ `thr=0.97-(dedupe-40)/39*0.07`, `id!=self` → `dup_marks` row `dup_of`=older, excluded from recall via registry join, NEVER delete); 80–100 + merge (survivor=older, `memory().update(survivor, longer-text union)`, union event ranges, `memory().delete(loser)`, `tombstones(loser, reason='dedupe-merge', replaced_by=survivor)`, `thr`→0.85 at 100, user-wide scan at ≥90). dup_rate metric always: `marked_or_merged/added` → `sync_log`. Recall exclusion already partly wired via `memories_for_session`/tombstone joins — verify `local_search_memories`/`recall` excludes `dup_marks`-marked ids. Read TEST-PLAN §17 for TC-DDP.
+Step 11: backfill driver (DESIGN §15, TC-BKF-01..09) — may take two sessions. `backfill.py` CLI: `--source sessions|chatsessions|bundle --path --limit --dry-run --resume --machine --yes`. Algorithm: discover (`~\.copilot\session-state\*` / `workspaceStorage\*\chatSessions\*.jsonl` / bundle manifest.json) → dedup discovery by composite key (skip if in registry; `--resume` default) → sort by `session_start` asc → per session: parse → archive `origin=backfill` → normalize → `add()` with §11.2 provenance (`origin=backfill`) → registry rows; checkpoint after each session (`<data>\backfill-state.json`); failures recorded+skipped (never abort). Report: processed/skipped/failed, memories added, dup rate, wall time, LLM calls. Bundle manifest is a frozen contract (ADR-011). Reuse `capture.capture_session` but with `origin=backfill` + the right parser (`local-chatsessions` for chatsessions). Read TEST-PLAN §18.
+
+## Step-10 facts worth carrying
+
+- `dedupe.py`: `run_post_pass(cfg, registry, *, new_memories=[{id,text}], searcher, mem, user_id, project_id) -> {marked, merged, dup_rate, band}`. Bands: `<40` no-op (records dup_rate 0); `40-79` scan+mark (`dup_marks`, `dup_of`=older, NEVER delete); `>=80` scan+merge (`mem.update(survivor, union_text)` → `union_event_range` → `mem.delete(loser)` → `tombstone(loser, reason='dedupe-merge', replaced_by=survivor)`). `threshold_for(d)`: ≤40→0.97; 40-79→`0.97-(d-40)/39*0.07` (→0.90); 80-100→`0.90-(d-80)/20*0.05` (→0.85); rounded to 6dp for monotonicity. `scan_filters`: project-scoped below 90, user-wide at ≥90.
+- **Age is decided by the REGISTRY `created_at`, not the Qdrant payload timestamp** — neighbours' age looked up via `registry.get_memory(nid)`. Only the strictly-newer side is marked (each pair once). Never chain onto an already-`is_dup_marked` record (pick the unmarked survivor).
+- `recall.Searcher.search_similar(text, *, filters, limit, threshold=0.0)` = dense-cosine neighbours (score = raw cosine, NO BM25 blend) — this is what the dedupe threshold is defined against. Graceful degrade → [].
+- `capture.py` step 8 (after cursor advance): collects `new_memories=[{id,text}]` from ADD results, calls `dedupe.run_post_pass(...)` (wrapped in try/except — never fails a capture). Status dict now carries `dedupe` stats + `dup_rate`.
+- `local_search_memories` excludes dup-marked ids: `_dup_marked_ids(cfg)` opens the registry, returns `dup_marked_ids()` set (empty on error), filters `hits` before ranking. Band 40-79 keeps the Qdrant record but suppresses it from recall.
+- `registry.union_event_range(mid, start, end)` = `MIN/MAX` widen of survivor's event range.
+- TC-DDP-01 (echo loop end-to-end) is `eval`-type → belongs to the step-13 eval harness, not unit/integration.
 
 ## Step-9 facts worth carrying
 
@@ -132,3 +142,4 @@ Step 10: dedupe post-pass (DESIGN §13, ADR-007, TC-DDP). Runs in `capture.py` s
 - 2026-12-08 (6) — Step 7 done: `recall.py` mem0-free cold path (fastembed dense+BM25 over Qdrant REST, ported hybrid scoring), 12 TC-REC tests green (full suite 183 passed / 1 skipped). Parity vs `memory().search` verified exact to 4 decimals (spaCy absent → semantic+BM25 only, max_possible=2.0). `local_search_memories` rewired to a cached `recall.Searcher`; dispatcher gained dialect-aware `recall_output`. No V-items touched.
 - 2026-12-08 (7) — Step 8 done: `trigger.py` (4 TC-OND), `viewer.py` (6 TC-VIW), `archive_index.py` FTS5 + `conversation_mcp.py` stdio server (13 TC-MCP) — 23 tests green, full suite 206 passed / 1 skipped. FTS5 confirmed available in repo venv. Capture step 4b now upserts the session's archive text into `archive-index.db` incrementally. Gates OK (sync_core --check/--audit, fork clean). No V-items touched.
 - 2026-12-08 (8) — Step 9 done: `bridge.py` warm recall bridge (stdlib HTTP on 127.0.0.1, single-instance lock + stale reclaim, idle shutdown, lazy detached spawn) + `local_swap._retrieve_hits` warm-first/cold-fallback wiring — 17 TC-BRG tests green, full suite 223 passed / 1 skipped. End-to-end smoke under stack venv (fastembed+live Qdrant) confirmed /health+/search+lock. Gates OK. No V-items touched.
+- 2026-12-08 (9) — Step 10 done: `dedupe.py` post-pass (band 40-79 mark / 80-100 merge+tombstone), `recall.search_similar` dense-cosine, capture step 8 wiring, recall dup-mark exclusion, `registry.union_event_range` — 13 TC-DDP tests green, full suite 236 passed / 1 skipped. Key fix: age decided by registry `created_at`, not Qdrant payload. Gates OK. No V-items touched.
