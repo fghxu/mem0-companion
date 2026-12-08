@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Conversation MCP server (DESIGN §14) — stdio JSON-RPC, registered as ``mem0-companion``.
+
+Exposes the *archive* (not Mem0) to the agent: search past conversations, reopen one as
+guaranteed Markdown, list sessions, and trace a memory back to its provenance. It is the
+companion to the untouched ``mem0-local`` memory server, never a replacement.
+
+Identity rule (mirrors mem0-local): there is no ``user_id`` argument on any tool. Reads
+default to this machine's identity from config; the model never chooses a scope.
+
+Hand-rolled JSON-RPC over stdio (same shape as the vendored ``mcp_server.py``) so the
+server is light, importable, and testable without the mcp SDK. ``handle_request`` is pure;
+``main()`` is the only I/O loop.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "mem0-companion"
+SERVER_VERSION = "0.1.0"
+
+
+class ToolInputError(ValueError):
+    pass
+
+
+# ----------------------------------------------------------------- tool schemas
+
+TOOL_DEFS: list[dict[str, Any]] = [
+    {
+        "name": "conversation_search",
+        "description": (
+            "Full-text search over the user/assistant text of archived coding sessions. "
+            "Use it to find a past conversation, not a memory. Returns the session id, "
+            "where it happened, and a matched excerpt."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "project": {"type": "string"},
+                "date_from": {"type": "string", "description": "ISO date lower bound on session_start."},
+                "date_to": {"type": "string", "description": "ISO date upper bound on session_start."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "conversation_open",
+        "description": (
+            "Reopen an archived session as Markdown (the guaranteed path). Returns the "
+            "markdown file path, and a resume command when the session can be resumed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "minLength": 1},
+                "machine": {"type": "string"},
+            },
+            "required": ["session_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "conversation_list",
+        "description": "List archived sessions (newest first) with provenance.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "origin": {"type": "string", "enum": ["live", "backfill"]},
+                "date_from": {"type": "string"},
+                "date_to": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "memory_sources",
+        "description": (
+            "Trace a memory id back to its provenance: the session it came from, the "
+            "event range, the archive path, and its sync state."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"memory_id": {"type": "string", "minLength": 1}},
+            "required": ["memory_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+]
+
+
+# ----------------------------------------------------------------- tool implementations
+# Each takes a `ctx` (see ConversationContext) so tests can inject a scratch cfg/registry.
+
+
+def call_conversation_search(ctx, arguments: Any) -> dict[str, Any]:
+    args = _as_object(arguments)
+    _reject_unknown(args, {"query", "project", "date_from", "date_to", "limit"})
+    query = _require_str(args, "query")
+    limit = _optional_int(args, "limit", default=10, lo=1, hi=50)
+    results = ctx.archive_index.search(
+        query,
+        machine=ctx.machine_id,
+        project=_optional_str(args, "project"),
+        date_from=_optional_str(args, "date_from"),
+        date_to=_optional_str(args, "date_to"),
+        limit=limit,
+    )
+    return {"query": query, "count": len(results), "results": results}
+
+
+def call_conversation_open(ctx, arguments: Any) -> dict[str, Any]:
+    from mem0_adapter import viewer
+
+    args = _as_object(arguments)
+    _reject_unknown(args, {"session_id", "machine"})
+    session_id = _require_str(args, "session_id")
+    machine = _optional_str(args, "machine") or ctx.machine_id
+    res = viewer.render_archive(ctx.cfg, session_id, machine_id=machine,
+                                registry=ctx.registry)
+    if res.get("status") != "ok":
+        # never fabricate a path; name the archive as the source of truth (TC-MCP-05)
+        raise ToolInputError(res.get("error") or f"Session {session_id!r} not found in the archive.")
+    return res
+
+
+def call_conversation_list(ctx, arguments: Any) -> dict[str, Any]:
+    args = _as_object(arguments)
+    _reject_unknown(args, {"project", "origin", "date_from", "date_to", "limit"})
+    origin = _optional_str(args, "origin")
+    if origin is not None and origin not in ("live", "backfill"):
+        raise ToolInputError("origin must be 'live' or 'backfill'.")
+    limit = _optional_int(args, "limit", default=50, lo=1, hi=200)
+    date_from = _optional_str(args, "date_from")
+    date_to = _optional_str(args, "date_to")
+    project = _optional_str(args, "project")
+
+    rows = ctx.registry.list_sessions(machine=ctx.machine_id, origin=origin)
+    if project:
+        rows = [r for r in rows if r.get("project_id") == project]
+    if date_from:
+        rows = [r for r in rows if (r.get("session_start") or "") >= date_from]
+    if date_to:
+        rows = [r for r in rows if (r.get("session_start") or "") <= date_to]
+    rows = sorted(rows, key=lambda r: r.get("session_start") or "", reverse=True)[:limit]
+    return {"count": len(rows), "sessions": [_session_row(r) for r in rows]}
+
+
+def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
+    args = _as_object(arguments)
+    _reject_unknown(args, {"memory_id"})
+    memory_id = _require_str(args, "memory_id")
+    row = ctx.registry.session_for_memory(memory_id)
+    if row is None:
+        raise ToolInputError(f"No provenance for memory {memory_id!r}.")
+    return {
+        "memory_id": memory_id,
+        "session_id": row["session_id"],
+        "machine": row["machine_id"],
+        "origin": row.get("origin"),
+        "host": row.get("host"),
+        "workspace": row.get("workspace_path"),
+        "project": row.get("project_id"),
+        "archive_path": row.get("archive_path"),
+        "session_start": row.get("session_start"),
+        "session_end": row.get("session_end"),
+        "event_range": [row.get("event_range_start"), row.get("event_range_end")],
+        "sync_state": row.get("sync_state"),
+    }
+
+
+def _session_row(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "session_id": r["session_id"],
+        "machine": r["machine_id"],
+        "origin": r.get("origin"),
+        "host": r.get("host"),
+        "workspace": r.get("workspace_path"),
+        "project": r.get("project_id"),
+        "session_start": r.get("session_start"),
+        "session_end": r.get("session_end"),
+        "archive_path": r.get("archive_path"),
+    }
+
+
+# ----------------------------------------------------------------- context
+
+
+class ConversationContext:
+    """Wires config + registry + archive index for the tools.
+
+    Identity is fixed here (server-side), never a tool argument: ``machine_id`` comes
+    from config and every read is scoped to it (TC-MCP-07).
+    """
+
+    def __init__(self, cfg, *, registry=None, archive_index=None) -> None:
+        from mem0_adapter import archive_index as ai
+        from mem0_adapter.provenance import open_registry
+
+        self.cfg = cfg
+        self.machine_id = cfg.machine_id
+        self._own_registry = registry is None
+        self.registry = registry if registry is not None else open_registry(cfg)
+        self._own_index = archive_index is None
+        self.archive_index = archive_index if archive_index is not None else ai.ArchiveIndex(ai.index_path(cfg))
+
+    def close(self) -> None:
+        if self._own_registry:
+            self.registry.close()
+        if self._own_index:
+            self.archive_index.close()
+
+
+# ----------------------------------------------------------------- argument helpers
+
+
+def _as_object(arguments: Any) -> dict[str, Any]:
+    if arguments is None:
+        return {}
+    if not isinstance(arguments, dict):
+        raise ToolInputError("Tool arguments must be an object.")
+    return arguments
+
+
+def _reject_unknown(args: dict[str, Any], allowed: set[str]) -> None:
+    unknown = set(args) - allowed
+    if unknown:
+        raise ToolInputError(f"Unknown argument: {sorted(unknown)[0]}")
+
+
+def _require_str(args: dict[str, Any], key: str) -> str:
+    v = args.get(key)
+    if not isinstance(v, str) or not v.strip():
+        raise ToolInputError(f"{key} must be a non-empty string.")
+    return v.strip()
+
+
+def _optional_str(args: dict[str, Any], key: str) -> str | None:
+    v = args.get(key)
+    if v is None:
+        return None
+    if not isinstance(v, str) or not v.strip():
+        raise ToolInputError(f"{key} must be a non-empty string when provided.")
+    return v.strip()
+
+
+def _optional_int(args: dict[str, Any], key: str, *, default: int, lo: int, hi: int) -> int:
+    v = args.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise ToolInputError(f"{key} must be an integer from {lo} to {hi}.")
+    return v
+
+
+# ----------------------------------------------------------------- JSON-RPC
+
+
+def _tool_response(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _dispatch(ctx: ConversationContext, name: str, arguments: Any) -> dict[str, Any]:
+    if name == "conversation_search":
+        return call_conversation_search(ctx, arguments)
+    if name == "conversation_open":
+        return call_conversation_open(ctx, arguments)
+    if name == "conversation_list":
+        return call_conversation_list(ctx, arguments)
+    if name == "memory_sources":
+        return call_memory_sources(ctx, arguments)
+    raise ToolInputError(f"Unknown tool: {name}")
+
+
+def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | None:
+    if not isinstance(message, dict):
+        return None
+    request_id = message.get("id")
+    method = message.get("method")
+
+    if method == "notifications/initialized":
+        return None
+    if method == "initialize":
+        requested = (message.get("params") or {}).get("protocolVersion")
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "protocolVersion": requested or PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": request_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOL_DEFS}}
+    if method == "tools/call":
+        params = message.get("params") or {}
+        name = params.get("name")
+        try:
+            result = _tool_response(_dispatch(ctx, name, params.get("arguments")))
+        except ToolInputError as exc:
+            result = _tool_response(str(exc), is_error=True)
+        except Exception as exc:  # never leak a traceback to the agent
+            result = _tool_response(f"Conversation tool failed: {exc}", is_error=True)
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+    if request_id is None:
+        return None
+    return {"jsonrpc": "2.0", "id": request_id,
+            "error": {"code": -32601, "message": "Method not found"}}
+
+
+def main(argv: list[str] | None = None) -> int:
+    from mem0_adapter.config import load_config
+
+    del argv
+    cfg = load_config()
+    ctx = ConversationContext(cfg)
+    try:
+        for raw_line in sys.stdin:
+            try:
+                message = json.loads(raw_line)
+                response = handle_request(message, ctx)
+            except json.JSONDecodeError:
+                response = {"jsonrpc": "2.0", "id": None,
+                            "error": {"code": -32700, "message": "Parse error"}}
+            except Exception:
+                response = {"jsonrpc": "2.0", "id": None,
+                            "error": {"code": -32603, "message": "Internal error"}}
+            if response is not None:
+                sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+    finally:
+        ctx.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

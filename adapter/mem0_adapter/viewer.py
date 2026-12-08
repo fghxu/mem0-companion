@@ -166,7 +166,16 @@ def render_archive(cfg, session_id: str, *, machine_id: str | None = None,
                              "source of truth and has no record of it."}
         archive_dir = Path(row["archive_path"])
         parser = get_parser(row["parser"])
-        parsed = parser.parse(archive_dir, 0)
+        # copilot-events parses a session *directory* (reads events.jsonl inside it);
+        # local-chatsessions parses the transcript *file* directly. The archive always
+        # stores the bytes as events.jsonl, so pick the right argument per parser.
+        parse_target = archive_dir
+        if row["parser"] == "local-chatsessions":
+            cand = archive_dir / "events.jsonl"
+            if not cand.is_file():
+                cand = archive_dir / "events.jsonl.gz"
+            parse_target = cand
+        parsed = parser.parse(parse_target, 0)
 
         # resume_command: only for copilot-harness sessions that live on THIS machine
         # (local-harness + imported company-PC sessions are exempt -> null).

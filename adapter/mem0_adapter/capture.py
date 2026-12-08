@@ -185,7 +185,15 @@ def capture_session(
             if ares.get("status") == "ok":
                 archived_bytes = ares.get("archived_bytes", 0)
                 content_hash = ares.get("content_hash")
-                registry.set_archive_path(cfg.machine_id, session_id, arc.archive_path(session_id))
+                archive_dir = arc.archive_path(session_id)
+                registry.set_archive_path(cfg.machine_id, session_id, archive_dir)
+                # 4b. (re-)index the archived text for conversation_search (DESIGN §14).
+                # Incremental: only this session's row is rewritten (TC-MCP-08).
+                from mem0_adapter import archive_index
+
+                arc_row = registry.get_session(cfg.machine_id, session_id) or row
+                archive_index.index_archive(cfg, session_id, cfg.machine_id,
+                                            Path(archive_dir), arc_row)
             else:
                 _log(f"archive failed for {session_id}: {ares.get('reason')}")
             for i, ev in enumerate(parsed.events):
