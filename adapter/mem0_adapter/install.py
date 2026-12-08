@@ -95,6 +95,20 @@ def write_hooks_file(target: Path, obj: dict, *, force: bool = False) -> dict:
 # ----------------------------------------------------------------- MCP registration
 
 
+def _servers_key(data: dict) -> str:
+    """Pick the server-map key an mcp.json actually uses (Installation-Findings D13).
+
+    VS Code's user-level ``%APPDATA%\\Code\\User\\mcp.json`` uses ``servers`` (that is
+    where the existing ``mem0-local`` server lives on this machine); other MCP clients
+    use ``mcpServers``. Writing the wrong key silently produces an entry the host never
+    reads. An existing key wins; a new file defaults to VS Code's ``servers``.
+    """
+    for key in ("servers", "mcpServers"):
+        if isinstance(data.get(key), dict):
+            return key
+    return "servers"
+
+
 def register_mcp(mcp_json_path: Path, server_name: str, server_entry: dict,
                  *, backup: bool = True) -> dict:
     """Idempotently add/replace ``server_name`` in an mcp.json ``mcpServers`` map.
@@ -110,9 +124,10 @@ def register_mcp(mcp_json_path: Path, server_name: str, server_entry: dict,
             return {"status": "error", "reason": f"mcp.json unparseable: {exc}"}
     else:
         data = {}
-    servers = data.setdefault("mcpServers", {})
+    key = _servers_key(data)
+    servers = data.setdefault(key, {})
     if not isinstance(servers, dict):
-        return {"status": "error", "reason": "mcpServers is not an object"}
+        return {"status": "error", "reason": f"{key} is not an object"}
 
     changed = servers.get(server_name) != server_entry
     if backup and mcp_json_path.is_file():
@@ -133,7 +148,7 @@ def unregister_mcp(mcp_json_path: Path, server_name: str) -> dict:
         data = json.loads(mcp_json_path.read_text(encoding="utf-8"))
     except ValueError as exc:
         return {"status": "error", "reason": f"mcp.json unparseable: {exc}"}
-    servers = data.get("mcpServers") or {}
+    servers = data.get(_servers_key(data)) or {}
     removed = servers.pop(server_name, None) is not None
     if removed:
         mcp_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -227,6 +242,22 @@ def _bool(v: str) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+def _json_arg(inline: str | None, path: str | None) -> Any:
+    """Resolve a JSON argument given inline or via a file.
+
+    The *-file forms exist because Windows PowerShell 5.1 strips the double quotes
+    out of a JSON argument on its way to a native command (and pwsh 7 needs the
+    opposite escaping), so no inline spelling is portable across both shells
+    (Installation-Findings D12).
+    """
+    if path:
+        # utf-8-sig: tolerate a BOM if a hand-written file carries one.
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if inline is None:
+        raise ValueError("need either the inline JSON argument or its --*-file form")
+    return json.loads(inline)
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -245,17 +276,21 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("register-mcp")
     p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
-    p.add_argument("--entry", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--entry"); g.add_argument("--entry-file")
 
     p = sub.add_parser("unregister-mcp")
     p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
 
     p = sub.add_parser("write-config")
-    p.add_argument("--data-dir", required=True); p.add_argument("--params", required=True)
+    p.add_argument("--data-dir", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--params"); g.add_argument("--params-file")
 
     p = sub.add_parser("write-state")
     p.add_argument("--data-dir", required=True); p.add_argument("--version", required=True)
-    p.add_argument("--params", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--params"); g.add_argument("--params-file")
 
     p = sub.add_parser("uninstall")
     p.add_argument("--hooks-file", required=True); p.add_argument("--mcp-json", required=True)
@@ -273,14 +308,15 @@ def main(argv: list[str] | None = None) -> int:
         obj = render_hooks(args.python, args.dispatcher, coverage=args.coverage)
         res = write_hooks_file(Path(args.target), obj, force=_bool(args.force))
     elif args.cmd == "register-mcp":
-        res = register_mcp(Path(args.mcp_json), args.name, json.loads(args.entry))
+        res = register_mcp(Path(args.mcp_json), args.name,
+                           _json_arg(args.entry, args.entry_file))
     elif args.cmd == "unregister-mcp":
         res = unregister_mcp(Path(args.mcp_json), args.name)
     elif args.cmd == "write-config":
-        res = write_config(Path(args.data_dir), json.loads(args.params))
+        res = write_config(Path(args.data_dir), _json_arg(args.params, args.params_file))
     elif args.cmd == "write-state":
         res = write_install_state(Path(args.data_dir), version=args.version,
-                                  params=json.loads(args.params))
+                                  params=_json_arg(args.params, args.params_file))
     elif args.cmd == "uninstall":
         res = uninstall(hooks_file=Path(args.hooks_file), mcp_json=Path(args.mcp_json),
                         server_name=args.name,

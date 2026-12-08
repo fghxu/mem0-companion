@@ -5,7 +5,9 @@
 # the same code. Run with -WhatIf for a dry plan.
 [CmdletBinding()]
 param(
-    [string]$InstallRoot = (Join-Path $PSScriptRoot '..'),
+    # NB: $PSScriptRoot is EMPTY in param defaults under PS 5.1 + [CmdletBinding()];
+    # default to '' and resolve in the body (pwsh 7 is unaffected either way).
+    [string]$InstallRoot = '',
     [string]$DataDir = (Join-Path $env:USERPROFILE '.mem0\vscode-copilot-plugin'),
     [string]$Mem0Install = 'C:\git\ad-hoc\mem0-install',
     [ValidateSet('full','medium','minimum')][string]$HookCoverage = 'medium',
@@ -15,17 +17,32 @@ param(
     [switch]$WhatIf
 )
 $ErrorActionPreference = 'Stop'
+if (-not $InstallRoot) { $InstallRoot = Join-Path $PSScriptRoot '..' }
 $InstallRoot = (Resolve-Path $InstallRoot).Path
 $Adapter = Join-Path $InstallRoot 'adapter'
 $Dispatcher = Join-Path $Adapter 'mem0_adapter\dispatcher.py'
+# Every `-m mem0_adapter.*` invocation below needs the adapter root importable — the
+# stack venv has no mem0_adapter on its path (Installation-Findings D1 fix).
+$env:PYTHONPATH = $Adapter
 $VenvPy = Join-Path $Mem0Install '.venv\Scripts\python.exe'
 $HooksDir = Join-Path $env:USERPROFILE '.copilot\hooks'
 $HooksFile = Join-Path $HooksDir 'mem0-adapter.json'
 $McpJson = Join-Path $env:APPDATA 'Code\User\mcp.json'
 
-function Invoke-Adapter($args) {
-    & $VenvPy @args
-    if ($LASTEXITCODE -ne 0) { throw "adapter command failed: $($args -join ' ')" }
+# NB: the parameter is NOT named $args — that is a PowerShell automatic variable and
+# cannot be used as a parameter name, so every call silently bound nothing and
+# `& $VenvPy @args` launched a bare Python REPL (Installation-Findings D11).
+function Invoke-Adapter($cmdArgs) {
+    & $VenvPy @cmdArgs
+    if ($LASTEXITCODE -ne 0) { throw "adapter command failed: $($cmdArgs -join ' ')" }
+}
+
+function Invoke-AdapterJson($cmdArgs) {
+    # install.py subcommands print one JSON object — capture and parse it so property
+    # access like $pf.ok works (Installation-Findings D3 fix).
+    $out = (& $VenvPy @cmdArgs) | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "adapter command failed: $($cmdArgs -join ' ')" }
+    return ($out | ConvertFrom-Json)
 }
 
 Write-Host "== Mem0 Copilot Adapter install =="
@@ -38,24 +55,46 @@ $qdrant = $false; $llm = $false
 try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:6333/healthz' -TimeoutSec 3 | Out-Null; $qdrant = $true } catch {}
 try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:3030/v1/models' -TimeoutSec 3 | Out-Null; $llm = $true } catch {}
 $venvOk = $false
+# mem0_local.py lives at the stack ROOT, not in site-packages — probe with cwd there
+# (Installation-Findings D2 fix).
+Push-Location $Mem0Install
 try { & $VenvPy -c "import mem0_local" 2>$null; $venvOk = ($LASTEXITCODE -eq 0) } catch {}
+finally { Pop-Location }
 $hooksDirOk = Test-Path $HooksDir
-$pf = Invoke-Adapter @('-m','mem0_adapter.install','pre-flight','--qdrant',$qdrant,'--llm',$llm,'--venv',$venvOk,'--hooks-dir',$hooksDirOk,'--vendor',1)
+# A down LLM does NOT abort (Installation.md step 2): extraction is unavailable but
+# recall/capture degrade gracefully (Installation-Findings D4 fix).
+$pf = Invoke-AdapterJson @('-m','mem0_adapter.install','pre-flight','--qdrant',$qdrant,'--llm',$llm,'--venv',$venvOk,'--hooks-dir',$hooksDirOk,'--vendor',1,'--llm-required',$false)
 if (-not $pf.ok) { Write-Error "Pre-flight failed: $($pf.failed -join ', ')"; exit 1 }
 
 if ($WhatIf) { Write-Host "[WhatIf] would write config, hooks, MCP entry, install-state"; exit 0 }
 
 # 4. Write config.json.
+# JSON payloads go through temp files, never the command line: PS 5.1 strips the
+# double quotes out of a native-command argument while pwsh 7 needs the opposite
+# escaping, so no inline spelling is portable (Installation-Findings D12).
+function Write-JsonFile($obj, $name) {
+    $p = Join-Path $env:TEMP "mem0-adapter-$name.json"
+    # .NET WriteAllText emits UTF-8 WITHOUT a BOM; PS 5.1's -Encoding utf8 would add
+    # one and break json.loads on the Python side.
+    [System.IO.File]::WriteAllText($p, ($obj | ConvertTo-Json -Compress))
+    return $p
+}
+
 $params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; warm_bridge = $WarmBridge }
-Invoke-Adapter @('-m','mem0_adapter.install','write-config','--data-dir',$DataDir,'--params',($params | ConvertTo-Json -Compress))
+$paramsFile = Write-JsonFile $params 'params'
+Invoke-AdapterJson @('-m','mem0_adapter.install','write-config','--data-dir',$DataDir,'--params-file',$paramsFile)
 
 # 5. Render hooks.json.template -> hooks file (refuse overwrite without -Force).
-$render = Invoke-Adapter @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--target',$HooksFile,'--force',$Force)
+$render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--target',$HooksFile,'--force',$Force)
 if ($render.status -eq 'refused') { Write-Error "Hooks file not overwritten: $($render.reason). Use -Force."; exit 1 }
 
 # 6. Register MCP server (idempotent, with backup).
-$serverEntry = @{ command = $VenvPy; args = @('-m','mem0_adapter.conversation_mcp') }
-Invoke-Adapter @('-m','mem0_adapter.install','register-mcp','--mcp-json',$McpJson,'--name','mem0-companion','--entry',($serverEntry | ConvertTo-Json -Compress))
+# Direct-path entry: VS Code launches this with NO PYTHONPATH, so the server must
+# self-bootstrap (bootstrap added at the top of conversation_mcp.py — D5/D6 fix).
+$McpEntry = Join-Path $Adapter 'mem0_adapter\conversation_mcp.py'
+$serverEntry = @{ command = $VenvPy; args = @($McpEntry) }
+$entryFile = Write-JsonFile $serverEntry 'mcp-entry'
+Invoke-AdapterJson @('-m','mem0_adapter.install','register-mcp','--mcp-json',$McpJson,'--name','mem0-companion','--entry-file',$entryFile)
 
 # 7. Optional bridge scheduled task (logon, Limited).
 if ($RegisterTask) {
@@ -63,9 +102,26 @@ if ($RegisterTask) {
     schtasks /Create /TN "mem0-adapter-bridge" /TR "`"$VenvPy`" `"$Adapter\mem0_adapter\bridge.py`"" /SC ONLOGON /RL LIMITED /F | Out-Null
 }
 
+# 7b. Driver-level verification: the REGISTERED entry points must actually start with
+# the stack venv and NO PYTHONPATH — exactly how VS Code launches them (hooks command
+# and MCP entry). The conformance suite (repo venv) cannot see this class of defect
+# (Installation-Findings D8), and the script-local PYTHONPATH would mask it, so the
+# probes run with PYTHONPATH explicitly cleared.
+$savePp = $env:PYTHONPATH
+Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue
+try {
+    '{"session_id":"install-probe"}' | & $VenvPy $Dispatcher session-start
+    if ($LASTEXITCODE -ne 0) { throw "dispatcher probe failed (hooks command broken)" }
+    $handshake = ('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}' | & $VenvPy $McpEntry) | Out-String
+    if ($handshake -notmatch 'mem0-companion') { throw "conversation_mcp handshake failed (MCP entry broken)" }
+}
+finally {
+    if ($savePp) { $env:PYTHONPATH = $savePp }
+}
+
 # 8. Smoke gate.
 Invoke-Adapter @((Join-Path $InstallRoot 'scripts\run_conformance.py'), '--group','install','--data-dir',$DataDir)
 
 # 9. install-state.json.
-Invoke-Adapter @('-m','mem0_adapter.install','write-state','--data-dir',$DataDir,'--version','0.1.0','--params',($params | ConvertTo-Json -Compress))
+Invoke-AdapterJson @('-m','mem0_adapter.install','write-state','--data-dir',$DataDir,'--version','0.1.0','--params-file',$paramsFile)
 Write-Host "Install complete. Data dir: $DataDir"

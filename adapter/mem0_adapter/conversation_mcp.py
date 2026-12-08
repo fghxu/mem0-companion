@@ -19,6 +19,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Bootstrap (same pattern as dispatcher.py:27-31): VS Code launches this server by
+# direct path from mcp.json with no PYTHONPATH, so make `mem0_adapter` importable
+# from its own location first.
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE.parent,):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "mem0-companion"
 SERVER_VERSION = "0.1.0"

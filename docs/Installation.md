@@ -84,10 +84,12 @@ Switch. Print the plan and exit without writing anything.
    exists. A down LLM does **not** abort (extraction is unavailable but recall/capture
    degrade gracefully); a down Qdrant does.
 
-   > **2026-12-08 note:** verified against this PC — `scripts\install.ps1` as written does
-   > **not** satisfy this section (it aborts at pre-flight, and the LLM-down tolerance above
-   > is not requested by the driver). Nine findings with reproduction commands and a fix
-   > order are in [Installation-Findings.md](./Installation-Findings.md). No fix applied yet.
+   > **2026-12-08 note:** verified against this PC — `scripts\install.ps1` as written did
+   > **not** satisfy this section (it aborted at pre-flight, and the LLM-down tolerance above
+   > was not requested by the driver). Thirteen findings (D1–D13) with reproduction commands
+   > are in [Installation-Findings.md](./Installation-Findings.md). **Resolved later the same
+   > day:** all thirteen fixed and the installer run end-to-end on this PC (exit 0, PS 5.1 and
+   > pwsh 7, LLM down) — see §5 of that file.
 3. Write `<DataDir>\config.json`.
 4. Render the hooks file (idempotent; `-Force` to overwrite a differing managed file).
 5. Register the `mem0-companion` MCP server in `%APPDATA%\Code\User\mcp.json` (idempotent,

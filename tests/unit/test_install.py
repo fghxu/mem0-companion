@@ -69,8 +69,42 @@ def test_ins_01_mcp_entry_not_duplicated(tmp_path):
     install.register_mcp(mcp, "mem0-companion", entry)
     install.register_mcp(mcp, "mem0-companion", entry)
     data = json.loads(mcp.read_text(encoding="utf-8"))
-    names = [k for k in data["mcpServers"] if k == "mem0-companion"]
+    key = install._servers_key(data)
+    names = [k for k in data[key] if k == "mem0-companion"]
     assert names == ["mem0-companion"]  # single entry
+
+
+def test_mcp_registers_into_vscode_servers_key(tmp_path):
+    """Installation-Findings D13: VS Code's user mcp.json uses `servers`, not
+    `mcpServers`. Registering into the wrong key yields an entry the host never
+    reads, and uninstall then fails to remove it."""
+    mcp = tmp_path / "mcp.json"
+    mcp.write_text(json.dumps({"servers": {
+        "mem0-local": {"type": "stdio", "command": "keep-me"},
+    }}, indent=2), encoding="utf-8")
+
+    entry = {"command": "py", "args": ["conversation_mcp.py"]}
+    res = install.register_mcp(mcp, "mem0-companion", entry)
+    assert res["status"] == "added"
+
+    data = json.loads(mcp.read_text(encoding="utf-8"))
+    assert "mcpServers" not in data, "must not create a second, unread server map"
+    assert data["servers"]["mem0-companion"] == entry
+    assert data["servers"]["mem0-local"] == {"type": "stdio", "command": "keep-me"}
+
+    # uninstall must find it in the same map
+    out = install.unregister_mcp(mcp, "mem0-companion")
+    assert out["status"] == "removed"
+    assert "mem0-companion" not in json.loads(mcp.read_text(encoding="utf-8"))["servers"]
+
+
+def test_mcp_registers_into_mcpServers_when_that_is_present(tmp_path):
+    """Other MCP clients use `mcpServers`; an existing map of that shape wins."""
+    mcp = tmp_path / "mcp.json"
+    mcp.write_text(json.dumps({"mcpServers": {"a": {"command": "x"}}}), encoding="utf-8")
+    install.register_mcp(mcp, "mem0-companion", {"command": "y"})
+    data = json.loads(mcp.read_text(encoding="utf-8"))
+    assert "mem0-companion" in data["mcpServers"] and "servers" not in data
 
 
 # ---------------------------------------------------------------- TC-INS-02 pre-flight abort
@@ -105,8 +139,9 @@ def test_ins_04_uninstall_removes_only_managed(tmp_path):
     res = install.uninstall(hooks_file=hooks, mcp_json=mcp, data_dir=data_dir)
     assert not hooks.exists()  # managed hooks removed
     after = json.loads(mcp.read_text(encoding="utf-8"))
-    assert "mem0-companion" not in after["mcpServers"]
-    assert after["mcpServers"]["mem0-local"] == {"command": "keep"}  # untouched
+    servers = after[install._servers_key(after)]
+    assert "mem0-companion" not in servers
+    assert servers["mem0-local"] == {"command": "keep"}  # untouched
     assert (data_dir / "provenance.db").is_file()  # data preserved
 
 
@@ -160,6 +195,72 @@ def test_ins_06_every_param_documented():
         # each param must appear as a "### -Name" heading in Installation.md
         assert re.search(rf"^###\s+-{name}\b", doc, re.MULTILINE), \
             f"install.ps1 param -{name} not documented in Installation.md"
+
+
+def test_ps1_drivers_avoid_51_and_autovar_gotchas():
+    """Pins Installation-Findings D10 + D11 (both fatal under Windows PowerShell 5.1).
+
+    D10: $PSScriptRoot is empty inside a param *default* when the script is
+    [CmdletBinding()], so `= (Join-Path $PSScriptRoot '..')` throws at parse time.
+    D11: $args is an automatic variable and cannot be a parameter name — a function
+    declared `function F($args)` binds nothing, so `& $py @args` runs a bare REPL.
+    """
+    import re
+
+    for name in ("install.ps1", "uninstall.ps1"):
+        src = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+
+        block = re.search(r"param\((.*?)\n\)", src, re.DOTALL).group(1)
+        bad = [ln.strip() for ln in block.splitlines()
+               if "$PSScriptRoot" in ln and "=" in ln]
+        assert not bad, f"{name}: $PSScriptRoot used in a param default (D10): {bad}"
+
+        for fn in re.finditer(r"function\s+[\w-]+\s*\(([^)]*)\)", src):
+            params = [p.strip() for p in fn.group(1).split(",")]
+            assert "$args" not in params, \
+                f"{name}: function uses $args as a parameter name (D11): {fn.group(0)}"
+
+        # D12: PS 5.1 strips quotes from inline JSON args to native commands (pwsh 7
+        # needs the opposite escaping), so JSON must travel through --*-file.
+        inline = re.findall(r"'--(params|entry)',", src)
+        assert not inline, f"{name}: inline JSON arg passed on the command line (D12): {inline}"
+
+
+def test_cli_json_args_accept_files(tmp_path, capsys):
+    """Installation-Findings D12: PS 5.1 mangles inline JSON args, so the CLI must
+    accept --params-file / --entry-file. Also proves the inline form still works."""
+    data = tmp_path / "data"
+    params = tmp_path / "params.json"
+    params.write_text(json.dumps({"mem0_install": str(tmp_path), "hook_coverage": "minimum"}),
+                      encoding="utf-8")
+
+    rc = install.main(["write-config", "--data-dir", str(data), "--params-file", str(params)])
+    assert rc == 0
+    cfg = json.loads((data / "config.json").read_text(encoding="utf-8"))
+    assert cfg["hook_coverage"] == "minimum"
+
+    mcp = tmp_path / "mcp.json"
+    mcp.write_text(json.dumps({"servers": {"keep": {"command": "x"}}}), encoding="utf-8")
+    entry = tmp_path / "entry.json"
+    entry.write_text(json.dumps({"command": "py", "args": ["server.py"]}), encoding="utf-8")
+    rc = install.main(["register-mcp", "--mcp-json", str(mcp), "--name", "mem0-companion",
+                       "--entry-file", str(entry)])
+    assert rc == 0
+    servers = json.loads(mcp.read_text(encoding="utf-8"))["servers"]
+    assert servers["keep"] and servers["mem0-companion"]["args"] == ["server.py"]
+
+    # inline spelling must keep working (unchanged contract)
+    rc = install.main(["write-state", "--data-dir", str(data), "--version", "0.1.0",
+                       "--params", json.dumps({"a": 1})])
+    assert rc == 0
+    st = json.loads((data / "install-state.json").read_text(encoding="utf-8"))
+    assert st["version"] == "0.1.0" and st["params"] == {"a": 1}
+
+    # a BOM-prefixed file is tolerated
+    bom = tmp_path / "bom.json"
+    bom.write_text("\ufeff" + json.dumps({"mem0_install": str(tmp_path)}), encoding="utf-8")
+    assert install.main(["write-config", "--data-dir", str(tmp_path / "d2"),
+                         "--params-file", str(bom)]) == 0
 
 
 def test_write_config_and_state(tmp_path):

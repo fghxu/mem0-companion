@@ -27,6 +27,14 @@ from pathlib import Path
 from typing import Any
 from urllib import request as urlrequest
 
+# Bootstrap (same pattern as dispatcher.py:27-31): this file is launched by direct
+# path (scheduled task, `python -m mem0_adapter` CLI, install probes) with no
+# PYTHONPATH, so make `mem0_adapter` importable from its own location first.
+_HERE = Path(__file__).resolve().parent
+for _p in (_HERE.parent,):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 LOCK_STALE_SECONDS = 60
 DEFAULT_IDLE_MINUTES = 30
 

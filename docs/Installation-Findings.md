@@ -186,3 +186,86 @@ Suggested order: 5 → 1 → 3 → 4 → 2 → 6 → 7, then re-run this verific
 | endpoints | `:6333/healthz`, `:3030/v1/models` | UP / DOWN |
 
 Scratch artifacts written during probing: `scratch\pf\` (throwaway, untracked).
+
+---
+
+## 5. Resolution — 2026-12-08 (second pass: fixes applied, install run for real)
+
+A second agent applied the §3 fix set; this pass reviewed that work, found **four more
+defects (D10–D13)** that both earlier reviews missed, fixed them, and ran the installer
+end-to-end on this PC. **Result: `install.ps1` now completes successfully (exit 0) under
+Windows PowerShell 5.1 and pwsh 7, with the LLM down.**
+
+### New defects found in the fix pass
+
+**D10 — `$PSScriptRoot` is empty inside a param *default* under PS 5.1 + `[CmdletBinding()]`**
+(fatal at parse time, both scripts). Reproduced:
+```
+Join-Path : Cannot bind argument to parameter 'Path' because it is an empty string.
+```
+pwsh 7 is unaffected — which is why the first verification pass (pwsh-shaped probes)
+missed it. Fixed: default `''` and resolve in the body, in `install.ps1` and
+`uninstall.ps1`.
+
+**D11 — `$args` used as a function parameter name** (fatal, and it masked D1's fix).
+`$args` is a PowerShell *automatic variable* and cannot be a parameter name, so
+`function Invoke-Adapter($args)` bound **nothing**; `& $VenvPy @args` launched a bare
+Python REPL. Visible in the first real run as the interpreter banner mid-install:
+```
+Python 3.11.15 (main, May 10 2026 ...) on win32
+>>>
+```
+Reproduced in both shells (param-count 0 for an array splat). Fixed: renamed to
+`$cmdArgs`. This is why "D1 proven interactively" did not make the script work.
+
+**D12 — PS 5.1 strips double quotes from inline JSON arguments to native commands.**
+`--params '{"mem0_install":"C:\\git\\..."}'` arrived as
+`{mem0_install:C:\\\\git\\\\...}` → `json.decoder.JSONDecodeError`. pwsh 7 passes the
+quotes but needs the *opposite* escaping (`\"`), so **no inline spelling is portable**.
+Fixed: JSON now travels through temp files — `install.py` gained `--params-file` /
+`--entry-file` (inline forms still accepted), and the writer uses
+`[System.IO.File]::WriteAllText` (UTF-8 **without** BOM; PS 5.1's `-Encoding utf8` adds a
+BOM that would break `json.loads`). Reader uses `utf-8-sig` to tolerate a hand-written BOM.
+
+**D13 — `register_mcp` wrote into `mcpServers`, but VS Code's user `mcp.json` uses
+`servers`** (silent, and the worst of the set). This PC's working `mem0-local` server
+lives under `servers`; an entry written under `mcpServers` is never read by VS Code, and
+`unregister_mcp` would then fail to remove it. Fixed: `_servers_key()` prefers an existing
+`servers`/`mcpServers` map and defaults to `servers` for a new file.
+
+### Fix status
+
+| Finding | Status | Where |
+|---|---|---|
+| D1 stack venv can't resolve `-m` | fixed | `$env:PYTHONPATH = $Adapter` in both `.ps1` |
+| D2 `mem0_local` probe | fixed | probe wrapped in `Push-Location $Mem0Install` |
+| D3 JSON never parsed | fixed | `Invoke-AdapterJson` + `ConvertFrom-Json` |
+| D4 LLM-down aborts | fixed | `--llm-required $false` on pre-flight |
+| D5 MCP entry unrunnable | fixed | entry is now a direct path to `conversation_mcp.py` |
+| D6 no bootstrap in bridge/MCP | fixed | `sys.path` bootstrap added to `bridge.py`, `conversation_mcp.py` |
+| D7 direct path works | used | basis of the D5/D6 fix |
+| D8 gate can't see driver defects | fixed | new step 7b probes dispatcher + MCP handshake on the stack venv with `PYTHONPATH` cleared |
+| D9 `-WhatIf` style | no change | probed working |
+| D10 `$PSScriptRoot` in param default | fixed | default `''` + body resolution, both scripts |
+| D11 `$args` as parameter name | fixed | renamed `$cmdArgs` |
+| D12 inline JSON quoting | fixed | `--params-file` / `--entry-file` |
+| D13 `mcpServers` vs `servers` | fixed | `_servers_key()` in `install.py` |
+
+### Regression tests added (`tests/unit/test_install.py`)
+- `test_ps1_drivers_avoid_51_and_autovar_gotchas` — static lint pinning D10, D11 and
+  D12 (no `$PSScriptRoot` in a param default; no `$args` parameter; no inline
+  `--params`/`--entry` in the drivers).
+- `test_cli_json_args_accept_files` — D12: `--*-file` forms, inline still works, BOM tolerated.
+- `test_mcp_registers_into_vscode_servers_key` / `test_mcp_registers_into_mcpServers_when_that_is_present` — D13.
+
+### Post-fix verification (this PC, LLM down)
+- `install.ps1 -WhatIf` → exit 0 under **PS 5.1** and **pwsh 7**.
+- `install.ps1` (real) → **exit 0**. Wrote `config.json`, `install-state.json`,
+  `hooks\mem0-adapter.json` (2,769 B), added `mem0-companion` under `servers` in
+  `mcp.json` (with `.mem0-companion.bak`); `mineru-local` and `mem0-local` untouched.
+- Step 7b probes: dispatcher `session-start` exit 0 and MCP handshake returns
+  `mem0-companion 0.1.0`, both on the stack venv with `PYTHONPATH` cleared.
+- Installed MCP entry launched from the registered strings answers `initialize` and
+  `tools/list` (`conversation_search`, …).
+- Smoke gate inside the run: `install` group `ok=true` (no-cloud audit, vendor drift,
+  pytest 16 passed).
