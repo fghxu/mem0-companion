@@ -1,0 +1,7 @@
+# The adapter needs nothing beyond the existing local Mem0 runtime venv:
+#   C:\git\ad-hoc\mem0-install\.venv  (mem0ai 2.2.1, qdrant-client 1.20.0,
+#   fastembed 0.9.1, openai 3.63.0, mcp 1.26.0)
+# Everything else in adapter\ is Python 3.11 stdlib only.
+#
+# Test-only tooling lives in the repo's own .venv (see README.md):
+pytest
