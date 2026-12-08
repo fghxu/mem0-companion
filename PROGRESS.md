@@ -2,10 +2,10 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
-**Updated:** 2026-12-08 (session 3)
-**Current step:** 4 COMPLETE — archive + provenance registry (21 tests green)
-**Next step:** 5 — local_swap real impl + capture pipeline (TC-SWP-*, TC-CAP-*) — INTEGRATION vs real Qdrant/LLM; KICKOFF says this may take two sessions
-**Last commit:** d30a968 `feat: archive store + provenance registry (TC-ARC/TC-PRV green)`
+**Updated:** 2026-12-08 (session 4)
+**Current step:** 5 COMPLETE — local_swap real impl + capture pipeline (TC-SWP-*, TC-CAP-*) — 30 new tests green (full suite 158 passed, 1 skipped LLM-gated)
+**Next step:** 6 — dispatcher + hooks template (TC-DIS)
+**Last commit:** 07199ba `feat: capture pipeline + real local_swap bodies (TC-SWP/TC-CAP green)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -19,7 +19,7 @@
 | 2 | `scripts\sync_core.py` vendoring + patch + audit (TC-VEN, TC-NET-01/02) | DONE 2026-12-08 (24 tests green; commits 9c900dd, c6f7be5) |
 | 3 | transcript parser + normalizer (TC-TRA, TC-PAR, TC-NRM) | DONE 2026-12-08 (40 tests green; commits 6e8d391, 524ee5e) |
 | 4 | archive + provenance registry (TC-ARC, TC-PRV) | DONE 2026-12-08 (21 tests green; commits 5e6961d, d30a968) |
-| 5 | local_swap + capture pipeline (TC-SWP, TC-CAP) | NOT STARTED |
+| 5 | local_swap + capture pipeline (TC-SWP, TC-CAP) | DONE 2026-12-08 (30 tests green; commits 2ff1645, 07199ba) |
 | 6 | dispatcher + hooks template (TC-DIS) | NOT STARTED |
 | 7 | recall cold path + ranking + formatting (TC-REC) | NOT STARTED |
 | 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | NOT STARTED |
@@ -47,7 +47,17 @@
 
 ## Next action
 
-Step 5 (may take two sessions): `local_swap.py` real bodies + `capture.py`. Read DESIGN §5 (full: §5.1–5.9, ~lines 217–327) + §9 (capture pipeline, ~lines 429–457), TEST-PLAN §10 TC-SWP (~line 147) + §11 TC-CAP (~line 162). **Integration against the real local stack** (Qdrant 127.0.0.1:6333, LLM 127.0.0.1:3030) — scratch scope ONLY (`user_id=smoke-test-<run>` or collection `mem0_test_<run>`), cleaned in teardown; never the `frank` scope. `memory()` = lazy singleton over `mem0_local.get_memory()` from `cfg.mem0_install`. Replace the step-2 degrade stubs.
+Step 6: `dispatcher.py` + `hooks.json.template` (TC-DIS). Read DESIGN §6 (hook wiring, ~lines 339–388) + TEST-PLAN §12 area for TC-DIS. Dispatcher routes stdin JSON → vendored `hook_runner` actions (session-start / user-prompt / stop / flush), sniffs harness dialect (§6.3), prints only our `additionalContext` JSON, all exceptions → log + exit 0. Fast-path latency budgets in §6.4. Recall output contract in §6.2.
+
+## Step-5 facts worth carrying
+
+- `capture.capture_session(session_id, *, reason, cfg, repo=None, store=None, hook_input=None) -> {status, memory_count, memory_ids, archived_bytes, duration_ms}`. Statuses: `semantic-succeeded` | `nothing-to-flush` | `error`. Cursor advances ONLY after a successful add batch (replay-safe). `resolve_transcript()` finds `events.jsonl` via registry row → hook payload → `~\.copilot\session-state\<sid>\events.jsonl`. `build_metadata()` writes §11.2 fields (incl. `dirs`, `event_range`, `capture_version`). `INSTRUCTIONS` = §5.8 echo rule.
+- `local_swap.memory(cfg=None)` = lazy singleton over `mem0_local.get_memory()`; `_inject_stack_path` puts `cfg.mem0_install` + its `.venv\Lib\site-packages` on sys.path (repo venv imports the stack — both CPython 3.11.15). `reset_memory_singleton()` is the test seam.
+- **OSS filter shape (DESIGN §5.4 pseudocode was WRONG):** mem0 OSS `search()` requires a top-level `user_id`/`agent_id`/`run_id` and matches metadata as **top-level keys** — `{"metadata":{...}}` nesting and bare `{"AND":[...]}` both raise. Use `_build_search_filters`: repo scope → `{"user_id":u,"project_id":p}`; dir → adds `{"dirs":{"contains":d}}`; run_id → top-level. `search(query, filters=…, top_k=…, threshold=…)` (kwarg is `top_k`, NOT `limit`).
+- `add(messages, user_id=, run_id=, metadata=, prompt=, infer=True)` — `prompt=` is the extraction-instructions kwarg in mem0ai 2.2.1. Result items: `{id, event, memory, role, actor_id}`; filter `event=="ADD"`. `infer=False` stores verbatim (no LLM) — used by live tests. `delete_all(user_id=)` for scratch cleanup.
+- `local_flush_session(store, hook_input, reason, *, cfg=None)` and `local_search_memories(..., cfg=None)` accept an injected cfg (tests pass scratch cfg; production uses `load_config_safe()`).
+- LLM (:3030) DOWN → live tests use `infer=False` (Qdrant+fastembed only). LLM-extraction round-trip (TC-CAP-01 live) gated behind `_tcp(127.0.0.1,3030)` skip. Do NOT start Unsloth Studio unattended.
+- Vendored `memory_core` already has `local_swap.apply()` wired at import (step-2 patch), so `import memory_core` in tests yields the patched namespace; `MemorySearchResult(succeeded, matched_count, already_shown_count, memories)`.
 
 ## Step-4 facts worth carrying
 
@@ -68,7 +78,7 @@ Step 5 (may take two sessions): `local_swap.py` real bodies + `capture.py`. Read
 
 - `adapter\core\` is committed generated output. Regenerate only via `.\.venv\Scripts\python.exe scripts\sync_core.py`; `--check` = drift gate, `--audit` = no-cloud gate.
 - Upstream @ `cae3d8cd` has 3 cloud URL literals; `URL_NEUTRALIZATIONS` in sync_core.py rewrites them (fails loudly if upstream drifts). See the dated note in DESIGN §4.
-- `local_flush_session` / `local_search_memories` / `_local_forget_repo` are **degrade stubs** until step 5 (TC-SWP-*, TC-CAP-*).
+- `local_flush_session` / `local_search_memories` / `_local_forget_repo` were degrade stubs at step 2; **replaced with real bodies in step 5** (see Step-5 facts).
 - `flush_session` is reached through `memory_core.checkpoint_session`'s globals, not a `hook_runner` import (dated note in TEST-PLAN §2).
 - Vendored modules import each other flat (`import telemetry`, `from memory_core import …`) → tests must put `adapter\core` AND `adapter` on `sys.path`.
 
@@ -77,3 +87,4 @@ Step 5 (may take two sessions): `local_swap.py` real bodies + `capture.py`. Read
 - 2026-12-08 — Kickoff docs complete (SPEC/DESIGN/TEST-PLAN/KICKOFF). No code yet.
 - 2026-12-08 (2) — Upstream source is now the user's fork `C:\git\github\mem0-oss` (origin git@github.com:fghxu/mem0, `main` @ cae3d8cd, clean tree). `sync_core.py` (step 2) vendors from it; fork tracked files are never modified. The original clone `C:\git\github\mem0` is no longer referenced — do not use it.
 - 2026-12-08 (3) — Step 1 done: git init, skeleton dirs, `config.py` (377 lines) + 43 TC-CFG tests green. Decisions recorded: stack venv has no pytest/pip → repo `.venv` via `uv`; `load_config_safe()` is the never-raises hook entry helper; unknown config keys warned+preserved; explicit `python_exe` kept with warning when missing. No V-items touched.
+- 2026-12-08 (4) — Steps 2–5 done this session. Step 5: `capture.py` + real `local_swap.py` bodies, 30 tests green (full suite 158 passed / 1 skipped LLM-gated). Key correction: DESIGN §5.4 search-filter pseudocode (`{"metadata":{…}}` / `{"AND":[…]}`) is INVALID for mem0 OSS — fixed to top-level metadata keys (recorded in Step-5 facts). Live tests run with `infer=False` (Qdrant only); LLM round-trip gated. No V-items touched.
