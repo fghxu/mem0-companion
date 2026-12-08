@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart":     [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" session-start", "timeout": 6 } ] }],
+    "SessionStart":     [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" session-start", "timeout": 6 } ] }],
+    "userPromptSubmitted": [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" user-prompt", "timeout": 6 } ] }],
+    "UserPromptSubmit": [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" user-prompt", "timeout": 6 } ] }],
+    "agentStop":        [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" stop", "timeout": 3 } ] }],
+    "Stop":             [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" stop", "timeout": 3 } ] }],
+    "preCompact":       [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" flush --reason pre-compact", "timeout": 3 } ] }],
+    "PreCompact":       [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" flush --reason pre-compact", "timeout": 3 } ] }]
+  }
+}
