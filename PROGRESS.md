@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 4)
-**Current step:** 5 COMPLETE — local_swap real impl + capture pipeline (TC-SWP-*, TC-CAP-*) — 30 new tests green (full suite 158 passed, 1 skipped LLM-gated)
-**Next step:** 6 — dispatcher + hooks template (TC-DIS)
-**Last commit:** 07199ba `feat: capture pipeline + real local_swap bodies (TC-SWP/TC-CAP green)`
+**Current step:** 6 COMPLETE — dispatcher + hooks template (TC-DIS-01..12) — 13 new tests green (full suite 171 passed, 1 skipped LLM-gated)
+**Next step:** 7 — recall cold path + ranking + formatting (TC-REC)
+**Last commit:** da90d8a `feat: hook dispatcher + hooks.json.template (both dialects, medium coverage)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -20,7 +20,7 @@
 | 3 | transcript parser + normalizer (TC-TRA, TC-PAR, TC-NRM) | DONE 2026-12-08 (40 tests green; commits 6e8d391, 524ee5e) |
 | 4 | archive + provenance registry (TC-ARC, TC-PRV) | DONE 2026-12-08 (21 tests green; commits 5e6961d, d30a968) |
 | 5 | local_swap + capture pipeline (TC-SWP, TC-CAP) | DONE 2026-12-08 (30 tests green; commits 2ff1645, 07199ba) |
-| 6 | dispatcher + hooks template (TC-DIS) | NOT STARTED |
+| 6 | dispatcher + hooks template (TC-DIS) | DONE 2026-12-08 (13 tests green; commits 173d9c5, da90d8a) |
 | 7 | recall cold path + ranking + formatting (TC-REC) | NOT STARTED |
 | 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | NOT STARTED |
 | 9 | warm bridge (TC-BRG) | NOT STARTED |
@@ -47,7 +47,19 @@
 
 ## Next action
 
-Step 6: `dispatcher.py` + `hooks.json.template` (TC-DIS). Read DESIGN §6 (hook wiring, ~lines 339–388) + TEST-PLAN §12 area for TC-DIS. Dispatcher routes stdin JSON → vendored `hook_runner` actions (session-start / user-prompt / stop / flush), sniffs harness dialect (§6.3), prints only our `additionalContext` JSON, all exceptions → log + exit 0. Fast-path latency budgets in §6.4. Recall output contract in §6.2.
+Step 7: `recall.py` cold minimal search + ranking + context formatting (TC-REC). Read DESIGN §12.1 (recall cold path, ~lines 540–578) + TEST-PLAN §12 (TC-REC). The dispatcher already calls `local_swap.local_search_memories` via its `search_fn` seam and formats with `dispatcher.format_recall`; step 7 factors the cold-path ranking/formatting into `recall.py` (recency+score blend, dedupe-against-shown, budget) and wires it as the default search path. Keep the §6.2 output contract identical.
+
+## Step-6 facts worth carrying
+
+- `dispatcher.py` (adapter/mem0_adapter) is the single hook entry point. `run(action, payload, *, cfg, store=None, search_fn=None, reason="manual") -> dict|None` (None = silent). `main(argv)` = CLI `dispatcher.py <action> [--reason R] [--harness H]`, reads JSON stdin, prints only `{"additionalContext": ...}`. ACTIONS = session-start/user-prompt/stop/flush.
+- **sys.path bootstrap:** dispatcher.py inserts `adapter/` and `adapter/core/` at import (works as script AND under pytest). It imports `hook_runner` + `memory_core` (flat) — this chain pulls NO fastembed/mem0 (verified by subprocess test TC-DIS-04 + `test_dis_04b_module_import_stays_light`). Heavy client reached ONLY through the injected `search_fn` seam.
+- `search_fn` seam signature: `(store, repo, session_id, query, *, cfg) -> MemorySearchResult`. Default `_default_search` → `local_swap.local_search_memories(..., cfg=cfg, top_k=cfg.top_k, operation="recall")`.
+- Dialect sniffing (§6.3): `sniff_dialect(payload)` → "local" if `stop_hook_active`/`tool_use_id` present OR `hook_event_name` starts uppercase (PascalCase); else "copilot". Routing is action-name driven (harness passes the action arg), sniffing only drives payload logging/normalization.
+- Recall contract (§6.2): `format_recall(memories, cfg)` → `RECALL_HEADING` + `• text\n  [session <sid[:8]>… · <date> · project <p>]` lines + `RESUME_FOOTER` `copilot --resume {full_id}` (full id = highest-ranked memory's session_id). Budget `min(max(cfg.max_context_chars,1000),10000)` incl. footer; empty → "". Every line carries short session id.
+- Routing detail: user-prompt → `memory_core.record_user_prompt` gives `is_first`; search fires if (first AND len≥min_query_chars) OR (not first AND `cfg.trigger_regex()` matches). stop → `default_record_stop` + `schedule_periodic_checkpoint` else `schedule_idle_flush`. flush → `hand_off_flush` guarded by `has_inflight_flush`/`prepare_flush`. session-start → `recover_pending_handoffs` + `record_session_start`.
+- Exception containment: any raise → `_log_failure` writes `<data>/plugin-errors.log`, returns None (exit 0). Payloads logged redacted to `<data>/logs/hooks.jsonl` via `memory_core.redact`.
+- `hooks.json.template` at `adapter/hooks/` = §6.1 verbatim (8 events, camelCase+PascalCase pairs, `{{PYTHON}}`/`{{DISPATCHER}}` placeholders, medium coverage). Installer renders full/minimum sets at install time (step 12) — NOT separate files.
+- TC-DIS-04 fastembed check MUST run in a subprocess (other tests legitimately import fastembed, polluting `sys.modules`).
 
 ## Step-5 facts worth carrying
 
@@ -88,3 +100,4 @@ Step 6: `dispatcher.py` + `hooks.json.template` (TC-DIS). Read DESIGN §6 (hook 
 - 2026-12-08 (2) — Upstream source is now the user's fork `C:\git\github\mem0-oss` (origin git@github.com:fghxu/mem0, `main` @ cae3d8cd, clean tree). `sync_core.py` (step 2) vendors from it; fork tracked files are never modified. The original clone `C:\git\github\mem0` is no longer referenced — do not use it.
 - 2026-12-08 (3) — Step 1 done: git init, skeleton dirs, `config.py` (377 lines) + 43 TC-CFG tests green. Decisions recorded: stack venv has no pytest/pip → repo `.venv` via `uv`; `load_config_safe()` is the never-raises hook entry helper; unknown config keys warned+preserved; explicit `python_exe` kept with warning when missing. No V-items touched.
 - 2026-12-08 (4) — Steps 2–5 done this session. Step 5: `capture.py` + real `local_swap.py` bodies, 30 tests green (full suite 158 passed / 1 skipped LLM-gated). Key correction: DESIGN §5.4 search-filter pseudocode (`{"metadata":{…}}` / `{"AND":[…]}`) is INVALID for mem0 OSS — fixed to top-level metadata keys (recorded in Step-5 facts). Live tests run with `infer=False` (Qdrant only); LLM round-trip gated. No V-items touched.
+- 2026-12-08 (5) — Step 6 done: `dispatcher.py` + `hooks.json.template`, 13 TC-DIS tests green (full suite 171 passed / 1 skipped). Dispatcher reuses vendored `hook_runner`/`memory_core`, owns dialect sniffing + §6.2 recall formatting + trigger routing, all paths exception-contained (exit 0). Import chain verified fastembed-free via subprocess. No V-items touched.
