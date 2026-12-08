@@ -1,0 +1,255 @@
+"""Capture worker pipeline (DESIGN §9).
+
+``capture_session`` is the single extraction path shared by live flush (via
+``local_swap.local_flush_session``) and backfill. It is the *only* place that calls
+``memory().add()``. Provenance is recorded in the registry (ADR-002); the transcript
+cursor (not the EvidenceStore hook-event stream) gates what is extracted, so retries
+and replays never duplicate.
+
+The mem0 client is reached through ``local_swap.memory()`` (lazy singleton) so this
+module never imports the networked vendored core at import time.
+"""
+from __future__ import annotations
+
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from mem0_adapter import CAPTURE_VERSION
+from mem0_adapter import archive as archive_mod
+from mem0_adapter import normalizer
+from mem0_adapter.parsers import get_parser, resolve_parser
+
+DEFAULT_PARSER = "copilot-events"
+
+# DESIGN §5.8 — merged extraction instructions with the echo rule.
+INSTRUCTIONS = (
+    "You maintain durable memories for a single developer's coding sessions. "
+    "Extract stable facts: decisions, constraints, project conventions, environment "
+    "setup, and outcomes. Record them concisely and self-contained.\n\n"
+    "Echo rule: some messages may restate facts that were injected as recalled context "
+    "(marked with a \"Mem0 recalled memories\" header or [mem0-recall] tags). Do NOT "
+    "extract those restatements as new memories. Only extract new information "
+    "established in this conversation."
+)
+
+
+def _log(msg: str) -> None:
+    print(f"[mem0-adapter] capture: {msg}", file=sys.stderr)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ----------------------------------------------------------------- transcript location
+
+
+def resolve_transcript(cfg, session_id: str, hook_input: dict | None,
+                       row: dict | None) -> Path | None:
+    """Locate the live ``events.jsonl`` for a session.
+
+    Priority: registry row > hook payload > derived VS Code Copilot session-state dir.
+    """
+    candidates: list[str] = []
+    if row and row.get("transcript_path"):
+        candidates.append(row["transcript_path"])
+    if hook_input:
+        for key in ("transcript_path", "transcriptPath", "session_path"):
+            v = hook_input.get(key)
+            if v:
+                candidates.append(str(v))
+    # derived: ~/.copilot/session-state/<session_id>/events.jsonl
+    base = Path.home() / ".copilot" / "session-state" / session_id / "events.jsonl"
+    candidates.append(str(base))
+    for c in candidates:
+        p = Path(c)
+        if p.is_file():
+            return p
+    return None
+
+
+# ----------------------------------------------------------------- metadata (§11.2)
+
+
+def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -> dict[str, Any]:
+    md: dict[str, Any] = {
+        "source_agent": row.get("source_agent") or "copilot-harness",
+        "host": parsed.host or "unknown",
+        "session_id": row["session_id"],
+        "workspace_path": parsed.workspace_path,
+        "project_id": getattr(repo, "project_id", None) if repo else None,
+        "repo_root": getattr(repo, "root", None) if repo else None,
+        "git_remote": getattr(repo, "identity", None) if repo else None,
+        "branch": getattr(repo, "branch", None) if repo else None,
+        "git_sha": getattr(repo, "head_sha", None) if repo else None,
+        "session_start": parsed.session_start,
+        "origin": row["origin"],
+        "machine": cfg.machine_id,
+        "capture_version": CAPTURE_VERSION,
+        "parser_version": row["parser_version"],
+        "event_range": [int(event_range[0]), int(event_range[1])],
+        "dirs": _directory_chain(getattr(repo, "directory", "") if repo else ""),
+    }
+    return md
+
+
+def _directory_chain(directory: str) -> list[str]:
+    parts = [p for p in (directory or "").replace("\\", "/").split("/") if p]
+    return ["/".join(parts[: i + 1]) for i in range(len(parts))]
+
+
+# ----------------------------------------------------------------- main pipeline
+
+
+def capture_session(
+    session_id: str,
+    *,
+    reason: str,
+    cfg,
+    repo=None,
+    store=None,
+    hook_input: dict | None = None,
+) -> dict[str, Any]:
+    """Run one incremental capture pass. Returns a status dict (DESIGN §9)."""
+    from mem0_adapter import local_swap  # lazy: avoid import cycle
+
+    started = time.perf_counter()
+    registry = None
+    try:
+        from mem0_adapter.provenance import open_registry
+
+        registry = open_registry(cfg)
+        row = registry.get_session(cfg.machine_id, session_id)
+        parser_name = (row or {}).get("parser") or DEFAULT_PARSER
+        origin = (row or {}).get("origin") or "live"
+        parser = resolve_parser(parser_name, origin)
+        cursor = int((row or {}).get("cursor") or 0)
+
+        transcript = resolve_transcript(cfg, session_id, hook_input, row)
+        if transcript is None:
+            return {"status": "error", "reason": f"transcript-not-found:{session_id}"}
+        session_dir = transcript.parent
+
+        # 3. parse new bytes only
+        parsed = parser.parse(session_dir, cursor)
+        new_checkpoint = any(
+            ev.get("type") == "session.compaction_complete" for ev in parsed.events
+        )
+        if parsed.new_offset == cursor and not new_checkpoint:
+            return {"status": "nothing-to-flush"}
+
+        # 2. ensure registry row exists (create from parsed session.start if absent)
+        if row is None:
+            row = registry.upsert_session(
+                cfg.machine_id,
+                session_id,
+                {
+                    "origin": origin,
+                    "source_agent": "copilot-harness",
+                    "host": parsed.host,
+                    "parser": parsed.parser,
+                    "parser_version": parsed.parser_version,
+                    "workspace_path": parsed.workspace_path,
+                    "project_id": getattr(repo, "project_id", None) if repo else None,
+                    "repo_root": getattr(repo, "root", None) if repo else None,
+                    "git_remote": getattr(repo, "identity", None) if repo else None,
+                    "branch": getattr(repo, "branch", None) if repo else None,
+                    "session_start": parsed.session_start,
+                    "transcript_path": str(transcript),
+                    "status": "suspect" if parsed.suspect else "ok",
+                },
+            )
+
+        # 4. archive the raw bytes [cursor, new_offset) + compaction checkpoints
+        archived_bytes = 0
+        content_hash = None
+        if (cfg.archive or {}).get("enabled", True):
+            arc = archive_mod.ArchiveStore(cfg, cfg.machine_id)
+            ares = arc.append(
+                session_id,
+                transcript,
+                cursor,
+                parsed.new_offset,
+                meta={
+                    "origin": origin,
+                    "parser": parsed.parser,
+                    "parser_version": parsed.parser_version,
+                    "workspace_path": parsed.workspace_path,
+                    "project_id": getattr(repo, "project_id", None) if repo else None,
+                    "session_start": parsed.session_start,
+                },
+            )
+            if ares.get("status") == "ok":
+                archived_bytes = ares.get("archived_bytes", 0)
+                content_hash = ares.get("content_hash")
+                registry.set_archive_path(cfg.machine_id, session_id, arc.archive_path(session_id))
+            else:
+                _log(f"archive failed for {session_id}: {ares.get('reason')}")
+            for i, ev in enumerate(parsed.events):
+                if ev.get("type") != "session.compaction_complete":
+                    continue
+                data = ev.get("data") or {}
+                cp = data.get("checkpointPath")
+                if cp and Path(cp).is_file():
+                    arc.copy_checkpoint(session_id, int(data.get("compactionNumber", i)), Path(cp))
+
+        # 5. normalize -> messages
+        messages = normalizer.to_messages(parsed.events, cfg)
+        if not messages:
+            registry.advance_cursor(
+                cfg.machine_id, session_id, cursor=parsed.new_offset,
+                bytes_read=parsed.new_offset, event_count=len(parsed.events),
+                lines_skipped=parsed.stats.lines_skipped, content_hash=content_hash,
+            )
+            return {"status": "nothing-to-flush"}
+
+        # 6. add() in batches (serial), link each ADD to provenance
+        mem = local_swap.memory()
+        memory_ids: list[str] = []
+        msg_index = 0
+        for batch in normalizer.chunk_messages(messages):
+            event_range = (msg_index, msg_index + len(batch) - 1)
+            msg_index += len(batch)
+            md = build_metadata(cfg, repo, row, parsed, event_range)
+            try:
+                res = mem.add(
+                    batch,
+                    user_id=cfg.user_id,
+                    run_id=session_id,
+                    metadata=md,
+                    prompt=INSTRUCTIONS,
+                )
+            except Exception as exc:  # stack/LLM down -> caller requeues
+                _log(f"add() failed for {session_id}: {exc}")
+                return {"status": "error", "reason": f"add-failed: {exc}"}
+            for item in res.get("results", []):
+                if item.get("event") == "ADD" and item.get("id"):
+                    memory_ids.append(item["id"])
+                    registry.link_memory(
+                        item["id"], cfg.machine_id, session_id,
+                        event_range=list(event_range),
+                        text_hash=item.get("hash"),
+                    )
+
+        # 7. advance cursor (only now that extraction succeeded)
+        registry.advance_cursor(
+            cfg.machine_id, session_id, cursor=parsed.new_offset,
+            bytes_read=parsed.new_offset, event_count=len(parsed.events),
+            lines_skipped=parsed.stats.lines_skipped, content_hash=content_hash,
+            status="suspect" if parsed.suspect else "ok",
+        )
+
+        duration_ms = (time.perf_counter() - started) * 1000
+        return {
+            "status": "semantic-succeeded",
+            "memory_count": len(memory_ids),
+            "memory_ids": memory_ids,
+            "archived_bytes": archived_bytes,
+            "duration_ms": duration_ms,
+        }
+    finally:
+        if registry is not None:
+            registry.close()

@@ -13,10 +13,18 @@ loud ``LocalSwapError`` at first import — never a silent no-op.
 """
 from __future__ import annotations
 
+import math
+import socket
 import sys
+import time
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 LOCAL_API_KEY_SENTINEL = "local-stack"
+
+# Stack endpoints (loopback only — SPEC §4 no-cloud). Used by the doctor probe.
+QDRANT_HOST, QDRANT_PORT = "127.0.0.1", 6333
+LLM_HOST, LLM_PORT = "127.0.0.1", 3030
 
 # (namespace name -> our replacement) — DESIGN §5.1
 REQUIRED_UPSTREAM_SYMBOLS = (
@@ -63,13 +71,108 @@ def _local_api_key() -> str:
     return LOCAL_API_KEY_SENTINEL
 
 
-# ---------------------------------------------------------------- §5.3 / §5.4 stubs
-# Step 5 (TC-SWP-*, TC-CAP-*) replaces these bodies with the real local pipeline.
-# Until then they degrade gracefully: no network, no writes, honest status strings.
+# ---------------------------------------------------------------- lazy mem0 client
 
 
-def local_flush_session(store: Any, hook_input: dict, reason: str) -> dict:
-    return {"status": "error", "reason": "local-pipeline-not-implemented"}
+_MEMORY_SINGLETON: Any = None
+
+
+def _inject_stack_path(cfg) -> None:
+    """Put the configured mem0 install + its venv site-packages on sys.path so the
+    repo venv can import ``mem0_local``/``mem0`` (DESIGN §5.4 path injection)."""
+    import os
+
+    root = str(getattr(cfg, "mem0_install", "") or "").strip()
+    if not root:
+        return
+    for p in (root, os.path.join(root, ".venv", "Lib", "site-packages"),
+              os.path.join(root, ".venv", "lib", "site-packages")):
+        if p and os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+
+
+def memory(cfg=None):
+    """Lazy singleton around ``mem0_local.get_memory()``. Connection errors never raised
+    at import; they surface on first use and are handled by the callers."""
+    global _MEMORY_SINGLETON
+    if _MEMORY_SINGLETON is not None:
+        return _MEMORY_SINGLETON
+    if cfg is None:
+        from mem0_adapter import config as _config
+
+        cfg = _config.load_config_safe()
+    _inject_stack_path(cfg)
+    import mem0_local  # noqa: E402 - path injected above
+
+    _MEMORY_SINGLETON = mem0_local.get_memory()
+    return _MEMORY_SINGLETON
+
+
+def reset_memory_singleton() -> None:
+    """Test seam: drop the cached client."""
+    global _MEMORY_SINGLETON
+    _MEMORY_SINGLETON = None
+
+
+# ---------------------------------------------------------------- §5.4 filter builder
+
+
+def _build_search_filters(user: str, repo: Any, *, scope: str, run_id: str | None) -> dict:
+    """OSS-correct filter shape.
+
+    mem0 OSS requires a top-level ``user_id``/``agent_id``/``run_id`` and matches
+    metadata fields as *top-level* keys (it rejects the ``{"metadata": {...}}`` nesting
+    the platform API uses). Repo scope therefore adds ``project_id`` directly; dir scope
+    adds a ``dirs`` ``contains`` operator.
+    """
+    filters: dict[str, Any] = {"user_id": user}
+    if run_id:
+        filters["run_id"] = run_id
+    if scope in ("repo", "dir"):
+        project = getattr(repo, "project_id", None)
+        if project:
+            filters["project_id"] = project
+        if scope == "dir":
+            directory = getattr(repo, "directory", "")
+            if directory:
+                filters["dirs"] = {"contains": directory}
+    return filters
+
+
+# ---------------------------------------------------------------- §5.5 ranking
+
+
+def _age_days(meta: dict, created_at: str | None) -> float:
+    raw = meta.get("session_start") or created_at
+    if not raw:
+        return 3650.0
+    try:
+        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return 3650.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - when).total_seconds() / 86400.0)
+
+
+def _rank(memories: list[dict], *, current_project: str | None) -> list[dict]:
+    """final = 0.65*vector + 0.25*recency + 0.10*project (DESIGN §5.5)."""
+    scored: list[tuple[float, dict]] = []
+    for m in memories:
+        try:
+            vector = min(max(float(m.get("score", 0.0)), 0.0), 1.0)
+        except (TypeError, ValueError):
+            vector = 0.0
+        meta = m.get("metadata") or {}
+        recency = math.exp(-_age_days(meta, m.get("created_at")) / 365.0)
+        project = 1.0 if current_project and meta.get("project_id") == current_project else 0.0
+        final = 0.65 * vector + 0.25 * recency + 0.10 * project
+        scored.append((final, m))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return [m for _, m in scored]
+
+
+# ---------------------------------------------------------------- §5.4 search
 
 
 def local_search_memories(
@@ -84,19 +187,162 @@ def local_search_memories(
     run_id: str | None = None,
     operation: str = "search",
     timeout: float = 5,
+    cfg: Any = None,
 ) -> Any:
     import memory_core
 
-    return memory_core.MemorySearchResult(False, 0, 0, [])
+    if not query or not query.strip():
+        return memory_core.MemorySearchResult(False, 0, 0, [])
+    if cfg is None:
+        from mem0_adapter import config as _config
+
+        cfg = _config.load_config_safe()
+
+    if category is not None and category not in memory_core.CODING_MEMORY_CATEGORY_NAMES:
+        raise ValueError(f"Unknown memory category: {category}")
+
+    result_limit = min(max(top_k if top_k is not None else cfg.top_k, 1), 20)
+    scope_f = (scope or cfg.search_scope).strip().lower()
+    if scope_f not in ("repo", "dir", "mine"):
+        scope_f = cfg.search_scope
+    filters = _build_search_filters(cfg.user_id, repo, scope=scope_f, run_id=run_id)
+
+    started = time.perf_counter()
+    track_session = store is not None and bool(session_id)
+    try:
+        results = memory(cfg).search(query, filters=filters, top_k=result_limit * 3,
+                                     threshold=0.1)
+        memories = results.get("results", [])
+        # v1 never writes categories -> category searches return empty (SPEC §8.6 gap).
+        if category:
+            memories = [m for m in memories
+                        if category in ((m.get("metadata") or {}).get("categories") or [])]
+        ranked = _rank(memories, current_project=getattr(repo, "project_id", None))[:result_limit]
+        if track_session:
+            returned = store.unseen(session_id, repo.identity, ranked)
+            store.mark_injected(session_id, repo.identity, returned)
+            already_shown = len(ranked) - len(returned)
+        else:
+            returned, already_shown = ranked, 0
+        elapsed = (time.perf_counter() - started) * 1000
+        if track_session:
+            store.operation(repo, session_id, operation, elapsed, True,
+                            item_count=len(returned))
+        return memory_core.MemorySearchResult(
+            succeeded=True, matched_count=len(memories),
+            already_shown_count=already_shown, memories=returned,
+        )
+    except Exception as exc:  # graceful degrade, logged
+        elapsed = (time.perf_counter() - started) * 1000
+        _log(f"search failed: {exc}")
+        if track_session:
+            try:
+                store.operation(repo, session_id, operation, elapsed, False, error=str(exc))
+            except Exception:
+                pass
+        return memory_core.MemorySearchResult(False, 0, 0, [])
 
 
-def _local_doctor(repo: Any) -> dict:
-    """DESIGN §5.6 shape; reachability probes land with step 5."""
-    return {"ok": True, "status": "ok", "mode": "local", "detail": "local-stack"}
+# ---------------------------------------------------------------- §5.3 flush
+
+
+def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any = None) -> dict:
+    import memory_core
+    from mem0_adapter import capture
+
+    session_id = memory_core._session_id(hook_input)
+    if session_id == "unknown-session":
+        return {"status": "error", "reason": "no-session-id"}
+    repo = store.repo_for_session(session_id, hook_input.get("cwd"))
+    prepared = store.prepare_flush(repo, session_id, reason)
+    if prepared is None:
+        return {"status": "nothing-to-flush"}
+    packet_id, _events = prepared
+
+    if cfg is None:
+        from mem0_adapter import config as _config
+
+        cfg = _config.load_config_safe()
+    result = capture.capture_session(
+        session_id, reason="flush:" + reason, cfg=cfg, repo=repo, store=store,
+        hook_input=hook_input,
+    )
+
+    store.update_flush(
+        packet_id,
+        status=result["status"],
+        semantic_event_id="",
+        error=result.get("reason", ""),
+    )
+    store.operation(
+        repo, session_id, "flush", result.get("duration_ms", 0.0),
+        result["status"].startswith("semantic") or result["status"] == "nothing-to-flush",
+        item_count=result.get("memory_count", 0),
+    )
+    return result
+
+
+# ---------------------------------------------------------------- §5.6 doctor
+
+
+def _probe_tcp(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _local_doctor(repo: Any = None, *, cfg: Any = None) -> dict:
+    """DESIGN §5.6: local health for `status` CLI and MCP health."""
+    if cfg is None:
+        from mem0_adapter import config as _config
+
+        cfg = _config.load_config_safe()
+    qdrant = _probe_tcp(QDRANT_HOST, QDRANT_PORT)
+    llm = _probe_tcp(LLM_HOST, LLM_PORT)
+    return {
+        "ok": bool(qdrant),
+        "status": "ok" if qdrant else "degraded",
+        "mode": "local",
+        "qdrant": qdrant,
+        "llm": llm,
+        "store": str(cfg.data_dir),
+    }
+
+
+# ---------------------------------------------------------------- §5.7 forget
 
 
 def _local_forget_repo(repo: Any, *, include_project_memory: bool = False) -> dict:
-    return {"status": "error", "error": "local-pipeline-not-implemented"}
+    """Delete this user's memories for this repo (DESIGN §5.7). Always tombstones."""
+    from mem0_adapter import config as _config
+
+    cfg = _config.load_config_safe()
+    if not cfg.user_id or not getattr(repo, "project_id", None):
+        return {"status": "error", "error": "Refusing to forget: wildcard scope"}
+    mem = memory(cfg)
+    filters = {"user_id": cfg.user_id, "project_id": repo.project_id}
+    try:
+        found = mem.search("", filters=filters, top_k=200)
+        ids = [m.get("id") for m in found.get("results", []) if m.get("id")]
+        for mid in ids:
+            mem.delete(mid)
+        try:
+            from mem0_adapter.provenance import open_registry
+
+            reg = open_registry(cfg)
+            try:
+                for mid in ids:
+                    reg.tombstone(mid, reason="forget-repo")
+            finally:
+                reg.close()
+        except Exception as exc:  # tombstone best-effort
+            _log(f"forget: tombstone failed: {exc}")
+        return {"status": "ok", "deleted": len(ids)}
+    except Exception as exc:
+        _log(f"forget failed: {exc}")
+        return {"status": "error", "error": str(exc)}
 
 
 REBINDINGS: dict[str, Callable[..., Any]] = {
