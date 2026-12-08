@@ -2,10 +2,10 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
-**Updated:** 2026-12-08 (session 4)
-**Current step:** 7 COMPLETE — recall cold path + ranking + formatting (TC-REC-01..12) — 12 new tests green (full suite 183 passed, 1 skipped LLM-gated)
-**Next step:** 8 — trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW)
-**Last commit:** 9d919bf `feat: mem0-free recall cold path (fastembed + Qdrant REST) wired into search`
+**Updated:** 2026-12-08 (session 5)
+**Current step:** 8 COMPLETE — trigger + conversation MCP + viewer + FTS archive index (TC-OND, TC-MCP, TC-VIW) — 23 new tests green (full suite 206 passed, 1 skipped LLM-gated)
+**Next step:** 9 — warm bridge (TC-BRG)
+**Last commit:** 397e1b0 `feat(step8): conversation MCP server + FTS archive index (DESIGN 14)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -22,7 +22,7 @@
 | 5 | local_swap + capture pipeline (TC-SWP, TC-CAP) | DONE 2026-12-08 (30 tests green; commits 2ff1645, 07199ba) |
 | 6 | dispatcher + hooks template (TC-DIS) | DONE 2026-12-08 (13 tests green; commits 173d9c5, da90d8a) |
 | 7 | recall cold path + ranking + formatting (TC-REC) | DONE 2026-12-08 (12 tests green; commits a5242a0, 9d919bf) |
-| 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | NOT STARTED |
+| 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | DONE 2026-12-08 (23 tests green; commits 8c4f1df, 7e27515, 5946794, 4212726, 607b9bb, 397e1b0) |
 | 9 | warm bridge (TC-BRG) | NOT STARTED |
 | 10 | dedupe post-pass (TC-DDP) | NOT STARTED |
 | 11 | backfill driver, both parsers (TC-BKF) | NOT STARTED |
@@ -47,7 +47,15 @@
 
 ## Next action
 
-Step 8: `trigger.py` (trigger-phrase matcher — mostly already inlined in dispatcher via `cfg.trigger_regex()`; factor it out + TC-OND), `conversation_mcp.py` (stdio MCP server, `conversation_search`/`conversation_open` tools over registry+archive; needs the `<data>\archive-index.db` FTS5 index built incrementally in capture step 4b — check whether capture.py already writes it), `viewer.py` (transcript → Markdown renderer, TC-VIW). Read DESIGN §12.3 (on-demand recall), §14 (conversation MCP, ~lines 585–640), §8 (viewer/archive). TEST-PLAN §13/§14/§15 for TC-OND/TC-MCP/TC-VIW.
+Step 9: warm bridge (DESIGN §13, TC-BRG). Read DESIGN §13 (dedupe/warm bridge) + TEST-PLAN §13/§17 for TC-BRG/TC-DDP. The bridge is a localhost HTTP server (`cfg.bridge_port`, `warm_bridge` bool) that keeps a warm mem0 client so recall avoids cold model load; `bridge_idle_minutes` shutdown, `bridge_fallback` when unreachable. Recall path already degrades gracefully to the cold `recall.Searcher`, so the bridge is an accelerator on top of step 7's contract — keep the same `search_fn` seam and never let bridge failure break a hook (exit 0).
+
+## Step-8 facts worth carrying
+
+- `trigger.py`: `matches(prompt,cfg)` uses `cfg.trigger_regex()`; `should_search(prompt, *, is_first, cfg)` — first prompt searches if `len>=min_query_chars`, later prompts only on a trigger match. Dispatcher `_handle_user_prompt` calls it (dead `_trigger_match` removed).
+- `viewer.py`: `render(parsed, *, include_reasoning, resume_id, session_id)` + `render_archive(cfg, session_id, *, machine_id, include_reasoning, registry)` → `{status,markdown_path,session_id,workspace,session_start,resume_command}`; missing archive → `{status:"not-found", error}` with NO `markdown_path` key (TC-MCP-05). `resume_command` = `copilot --resume <id>` only when `parser=="copilot-events"` AND row machine == `cfg.machine_id` (local/imported exempt → null). **Parse target is parser-dependent:** copilot-events parses the archive *dir*; local-chatsessions parses the *file* (`archive_dir/events.jsonl[.gz]`) — `render_archive` resolves this.
+- `archive_index.py` = `<data>\archive-index.db` FTS5 (verified available in repo venv). Table `conv(session_id,machine,origin,host,workspace,project,session_start,archive_path UNINDEXED; user_text, assistant_text indexed; tokenize='unicode61')`. `ArchiveIndex.upsert` (delete+insert = incremental re-index), `search(query,*,machine,project,date_from,date_to,limit)` → DESIGN §14 record with `matched_excerpt` (snippet from whichever of user_text/assistant_text matched; `bm25(conv)` order). `_fts_query` quotes each term + ORs them (operator-safe). `index_archive(cfg,sid,machine,archive_dir,row)` re-parses the archive and upserts one row — called from **capture step 4b** after archive append (never fails a capture). `rebuild(cfg,registry)` = full fallback.
+- `conversation_mcp.py` = stdio JSON-RPC mirroring vendored `mcp_server.py` (pure `handle_request(message, ctx)`, `_tool_response`, `main()` reads stdin lines). Server name `mem0-companion`. 4 tools: `conversation_search`/`conversation_open`/`conversation_list`/`memory_sources`. `ConversationContext(cfg, *, registry=, archive_index=)` fixes identity server-side (`machine_id` from cfg; every read scoped to it) — **no `user_id`/`machine` arg on search/list/memory_sources** (TC-MCP-07; `conversation_open` may take `machine`). Errors → `isError:true` text, never a traceback. Not yet registered in mcp.json (step 12 install does that).
+- Test basename collision: unit + integration test files must NOT share a basename (no `__init__.py`) — integration file is `test_conversation_mcp_capture.py`.
 
 ## Step-7 facts worth carrying
 
@@ -113,3 +121,4 @@ Step 8: `trigger.py` (trigger-phrase matcher — mostly already inlined in dispa
 - 2026-12-08 (4) — Steps 2–5 done this session. Step 5: `capture.py` + real `local_swap.py` bodies, 30 tests green (full suite 158 passed / 1 skipped LLM-gated). Key correction: DESIGN §5.4 search-filter pseudocode (`{"metadata":{…}}` / `{"AND":[…]}`) is INVALID for mem0 OSS — fixed to top-level metadata keys (recorded in Step-5 facts). Live tests run with `infer=False` (Qdrant only); LLM round-trip gated. No V-items touched.
 - 2026-12-08 (5) — Step 6 done: `dispatcher.py` + `hooks.json.template`, 13 TC-DIS tests green (full suite 171 passed / 1 skipped). Dispatcher reuses vendored `hook_runner`/`memory_core`, owns dialect sniffing + §6.2 recall formatting + trigger routing, all paths exception-contained (exit 0). Import chain verified fastembed-free via subprocess. No V-items touched.
 - 2026-12-08 (6) — Step 7 done: `recall.py` mem0-free cold path (fastembed dense+BM25 over Qdrant REST, ported hybrid scoring), 12 TC-REC tests green (full suite 183 passed / 1 skipped). Parity vs `memory().search` verified exact to 4 decimals (spaCy absent → semantic+BM25 only, max_possible=2.0). `local_search_memories` rewired to a cached `recall.Searcher`; dispatcher gained dialect-aware `recall_output`. No V-items touched.
+- 2026-12-08 (7) — Step 8 done: `trigger.py` (4 TC-OND), `viewer.py` (6 TC-VIW), `archive_index.py` FTS5 + `conversation_mcp.py` stdio server (13 TC-MCP) — 23 tests green, full suite 206 passed / 1 skipped. FTS5 confirmed available in repo venv. Capture step 4b now upserts the session's archive text into `archive-index.db` incrementally. Gates OK (sync_core --check/--audit, fork clean). No V-items touched.
