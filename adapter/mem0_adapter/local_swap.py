@@ -206,6 +206,32 @@ def reset_searcher() -> None:
     _SEARCHER_KEY = None
 
 
+def _retrieve_hits(cfg, query: str, filters: dict, limit: int) -> list[dict]:
+    """Warm-bridge-first retrieval with cold-path fallback (DESIGN §12.2).
+
+    When ``warm_bridge`` is off, this is exactly the cold path. When on, we try the
+    bridge (spawning it lazily if down); any bridge failure falls back to the cold
+    path when ``bridge_fallback`` is true (the default), so a broken bridge can never
+    break a hook.
+    """
+    from mem0_adapter import bridge
+
+    if not cfg.warm_bridge:
+        return searcher(cfg).search(query, filters=filters, limit=limit, threshold=0.1)
+
+    if not bridge.ensure_bridge(cfg):
+        if cfg.bridge_fallback:
+            return searcher(cfg).search(query, filters=filters, limit=limit, threshold=0.1)
+        return []
+
+    hits = bridge.bridge_search(cfg, query, filters=filters, limit=limit, threshold=0.1)
+    if hits is None:
+        if cfg.bridge_fallback:
+            return searcher(cfg).search(query, filters=filters, limit=limit, threshold=0.1)
+        return []
+    return hits
+
+
 def local_search_memories(
     store: Any,
     repo: Any,
@@ -242,10 +268,10 @@ def local_search_memories(
     started = time.perf_counter()
     track_session = store is not None and bool(session_id)
     try:
-        # Cold path (DESIGN §12.1): fastembed + Qdrant REST, no mem0. Over-fetch, then
-        # rank (§5.5) -> same-session dedup -> take top_k.
-        hits = searcher(cfg).search(query, filters=filters, limit=result_limit * 3,
-                                    threshold=0.1)
+        # Retrieval: warm bridge when enabled (DESIGN §12.2), else the cold path
+        # (§12.1). Both return the same memory-dict shape; over-fetch, then rank
+        # (§5.5) -> same-session dedup -> take top_k.
+        hits = _retrieve_hits(cfg, query, filters, result_limit * 3)
         # v1 never writes categories -> category searches return empty (SPEC §8.6 gap).
         if category:
             hits = [m for m in hits
