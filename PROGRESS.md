@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 5)
-**Current step:** 10 COMPLETE — dedupe post-pass (TC-DDP-02..09) — 13 new tests green (full suite 236 passed, 1 skipped LLM-gated)
-**Next step:** 11 — backfill driver, both parsers (TC-BKF) — may take two sessions
-**Last commit:** eab4684 `feat(step10): dedupe post-pass (DESIGN 13, ADR-007)`
+**Current step:** 11 COMPLETE — backfill driver, both parsers (TC-BKF-01..09) — 10 new tests green (full suite 246 passed, 1 skipped LLM-gated)
+**Next step:** 12 — install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS)
+**Last commit:** d58e9a0 `feat(step11): backfill driver (DESIGN 15, ADR-011)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -25,7 +25,7 @@
 | 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | DONE 2026-12-08 (23 tests green; commits 8c4f1df, 7e27515, 5946794, 4212726, 607b9bb, 397e1b0) |
 | 9 | warm bridge (TC-BRG) | DONE 2026-12-08 (17 tests green; commits ea0ef10, e634d83) |
 | 10 | dedupe post-pass (TC-DDP) | DONE 2026-12-08 (13 tests green; commits 814aaff, eab4684) |
-| 11 | backfill driver, both parsers (TC-BKF) | NOT STARTED |
+| 11 | backfill driver, both parsers (TC-BKF) | DONE 2026-12-08 (10 tests green; commits 868e83b, d58e9a0) |
 | 12 | install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS) | NOT STARTED |
 | 13 | fault + perf + eval harness + mini-eval (TC-FLT, TC-PER, TC-EVL) | NOT STARTED |
 | 14 | full backfill 33+144 + 50-question eval gate (TC-BKF, TC-EVL) | NOT STARTED |
@@ -47,7 +47,17 @@
 
 ## Next action
 
-Step 11: backfill driver (DESIGN §15, TC-BKF-01..09) — may take two sessions. `backfill.py` CLI: `--source sessions|chatsessions|bundle --path --limit --dry-run --resume --machine --yes`. Algorithm: discover (`~\.copilot\session-state\*` / `workspaceStorage\*\chatSessions\*.jsonl` / bundle manifest.json) → dedup discovery by composite key (skip if in registry; `--resume` default) → sort by `session_start` asc → per session: parse → archive `origin=backfill` → normalize → `add()` with §11.2 provenance (`origin=backfill`) → registry rows; checkpoint after each session (`<data>\backfill-state.json`); failures recorded+skipped (never abort). Report: processed/skipped/failed, memories added, dup rate, wall time, LLM calls. Bundle manifest is a frozen contract (ADR-011). Reuse `capture.capture_session` but with `origin=backfill` + the right parser (`local-chatsessions` for chatsessions). Read TEST-PLAN §18.
+Step 12: install.ps1 + Installation.md + uninstall.ps1 + run_conformance.py (DESIGN §17/§18, TC-INS). Read DESIGN §17 (install steps 1-9) + §18 (conformance groups) + TEST-PLAN §19 (TC-INS). `scripts/install.ps1` params `-InstallRoot -DataDir -Mem0Install -HookCoverage -WarmBridge -RegisterTask -WhatIf`; pre-flight (qdrant /healthz, LLM /v1/models, venv imports mem0_local, hooks dir), `sync_core --check`, write config.json, render hooks.json.template→`~\.copilot\hooks\mem0-adapter.json` (refuse overwrite w/o -Force), register `mem0-companion` in Code User mcp.json (idempotent + .bak), optional bridge task, smoke `run_conformance.py --group install`, write install-state.json. `uninstall.ps1` removes hooks (marker match only) + MCP entry + bridge task, never touches DataDir. `scripts/run_conformance.py --group {install,smoke,eval,mini,fault,net,perf,dedupe}` → JSON report at `<DataDir>\reports\<ts>.json`, exit code = gate. NOTE: LLM (:3030) is DOWN in this env — install pre-flight + smoke must degrade/skip LLM steps, not hard-fail; keep the network-block audit green.
+
+## Step-11 facts worth carrying
+
+- `backfill.py`: `run_backfill(cfg, *, source, path, limit, dry_run, resume, machine, mem, searcher, registry, roots, infer) -> report`. `discover(cfg, source, *, path, roots, machine)` → items `{session_id, parser, parse_target, transcript_path, workspace_path, session_start, machine_id, source}`. `roots` dict overrides discovery roots for tests (`sessions_root`, `chatsessions_root`). Default roots: `~\.copilot\session-state` (sessions), `~\AppData\Roaming\Code\User\workspaceStorage` glob `*/chatSessions/*.jsonl` (chatsessions).
+- `backfill_session(cfg, item, *, mem, searcher, registry, infer=True)`: parse → `upsert_session(origin=backfill, source_agent=copilot-harness|local-harness)` → `ArchiveStore.append(0..full, origin=backfill)` + `set_archive_path` + `archive_index.index_archive` → `normalizer.to_messages(parsed.records)` → batched `mem.add(..., infer=infer)` + `link_memory` → dedupe post-pass → `advance_cursor`. Returns `{status: ok|empty|no-messages, session_id, memory_count, memory_ids}`.
+- **`infer` param** (default True = production LLM extraction). Live tests pass `infer=False` (Qdrant+fastembed only, LLM down). FakeMem in unit tests ignores it.
+- Dedup: `resume=True` (default) skips items whose `(machine_id, session_id)` is in `backfill-state.json` processed list OR already in registry. Sort by `session_start` asc (None→"9999" last). Checkpoint `save_state` after EVERY session (TC-BKF-07). Failure isolation: per-session try/except → `report.failures` + `state.failures`, continue (TC-BKF-08).
+- Bundle (TC-BKF-09): `manifest.json` `{machine_id,label,exported_at,source_pc,sessions:[{session_id,parser,relative_path,workspace_path?,session_start,checkpoint_files}]}`. Imported under the **source** machine_id (composite key distinct from local). `parse_target` = file for local-chatsessions, parent dir for copilot-events.
+- Backfilled records carry NO `project_id` → recall must use `scope="mine"` (user-only) to find them; repo scope filters by project and misses them.
+- CLI: `python -m mem0_adapter backfill --source ... [--path --limit --dry-run --resume/--no-resume --machine --yes]`. Refuses to write without `--yes` (returns 2).
 
 ## Step-10 facts worth carrying
 
@@ -143,3 +153,4 @@ Step 11: backfill driver (DESIGN §15, TC-BKF-01..09) — may take two sessions.
 - 2026-12-08 (7) — Step 8 done: `trigger.py` (4 TC-OND), `viewer.py` (6 TC-VIW), `archive_index.py` FTS5 + `conversation_mcp.py` stdio server (13 TC-MCP) — 23 tests green, full suite 206 passed / 1 skipped. FTS5 confirmed available in repo venv. Capture step 4b now upserts the session's archive text into `archive-index.db` incrementally. Gates OK (sync_core --check/--audit, fork clean). No V-items touched.
 - 2026-12-08 (8) — Step 9 done: `bridge.py` warm recall bridge (stdlib HTTP on 127.0.0.1, single-instance lock + stale reclaim, idle shutdown, lazy detached spawn) + `local_swap._retrieve_hits` warm-first/cold-fallback wiring — 17 TC-BRG tests green, full suite 223 passed / 1 skipped. End-to-end smoke under stack venv (fastembed+live Qdrant) confirmed /health+/search+lock. Gates OK. No V-items touched.
 - 2026-12-08 (9) — Step 10 done: `dedupe.py` post-pass (band 40-79 mark / 80-100 merge+tombstone), `recall.search_similar` dense-cosine, capture step 8 wiring, recall dup-mark exclusion, `registry.union_event_range` — 13 TC-DDP tests green, full suite 236 passed / 1 skipped. Key fix: age decided by registry `created_at`, not Qdrant payload. Gates OK. No V-items touched.
+- 2026-12-08 (10) — Step 11 done: `backfill.py` driver (discover sessions/chatsessions/bundle, composite-key dedup, chronological sort, per-session archive origin=backfill + index + add + registry, checkpoint after each, failure isolation, CLI) — 10 TC-BKF tests green, full suite 246 passed / 1 skipped. Added `infer` param (live tests use infer=False, LLM down). Gates OK. No V-items touched.
