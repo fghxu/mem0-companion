@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 3)
-**Current step:** 2 COMPLETE — vendoring pipeline + local_swap bindings (24 tests green)
-**Next step:** 3 — transcript parser + normalizer (TC-TRA-*, TC-PAR-*, TC-NRM-*)
-**Last commit:** c6f7be5 `feat: sync_core vendoring + patch pipeline, local_swap bindings`
+**Current step:** 3 COMPLETE — transcript reader + both parsers + normalizer (40 tests green)
+**Next step:** 4 — archive + provenance registry (TC-ARC-*, TC-PRV-*)
+**Last commit:** 524ee5e `feat: transcript reader + copilot-events/local-chatsessions parsers + normalizer`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -17,7 +17,7 @@
 |---|---|---|
 | 1 | repo skeleton + `mem0_adapter\config.py` (TC-CFG) | DONE 2026-12-08 (43 tests green; commits 8696143, 8c63dd0) |
 | 2 | `scripts\sync_core.py` vendoring + patch + audit (TC-VEN, TC-NET-01/02) | DONE 2026-12-08 (24 tests green; commits 9c900dd, c6f7be5) |
-| 3 | transcript parser + normalizer (TC-TRA, TC-PAR, TC-NRM) | NOT STARTED |
+| 3 | transcript parser + normalizer (TC-TRA, TC-PAR, TC-NRM) | DONE 2026-12-08 (40 tests green; commits 6e8d391, 524ee5e) |
 | 4 | archive + provenance registry (TC-ARC, TC-PRV) | NOT STARTED |
 | 5 | local_swap + capture pipeline (TC-SWP, TC-CAP) | NOT STARTED |
 | 6 | dispatcher + hooks template (TC-DIS) | NOT STARTED |
@@ -47,7 +47,16 @@
 
 ## Next action
 
-Step 3: `adapter\mem0_adapter\transcript.py` + `parsers\copilot_events.py` + `normalizer.py`. Read DESIGN §7 (lines ~378–408) + §8 (~409–428), TEST-PLAN §4 TC-TRA (~line 71), §5 TC-PAR, §6 TC-NRM. Build fixtures in `tests\fixtures\` from the *shapes* in SPEC §5.2 (never paste real transcripts). Tests first (red) → implement → commit per green.
+Step 4: `adapter\mem0_adapter\archive.py` + `provenance.py`. Read DESIGN §10 (archive, ~line 458) + §11 (registry DDL/queries, ~line 475–528), TEST-PLAN §8 TC-ARC (~line 118) + §9 TC-PRV (~line 132). The `machines` table already exists (config.py `_MACHINES_DDL`); provenance.py owns the rest of §11.1 DDL. Tests first (red) → implement → commit.
+
+## Step-3 facts worth carrying
+
+- `transcript.read_events(path, start_offset) -> (events, new_offset, ReadStats)`; byte cursor, defers partial trailing line, restarts from 0 if cursor > size (truncation).
+- `parsers.get_parser(name)` / `resolve_parser(name, origin)` — `local-chatsessions` is backfill-only (ValueError for `origin="live"`).
+- `ParsedSession` fields: `session_id` (None for chatsessions; `harness_session_id` carries the stem), `workspace_path`, `selected_model`, `session_start`, `producer`, `host`, `events` (raw, never dropped), `records` (typed `Record(kind,data,event_index,timestamp)`), `new_offset`, `stats`, `suspect`, `parser`, `parser_version`.
+- `normalizer.to_messages(records_or_raw_events, cfg, injected_lines=None)` + `chunk_messages(msgs)`; bounds 2000/2500/24000 est-tokens; compaction is NOT a message source (archive/checkpoint only); subagent records excluded from messages.
+- Real-corpus sanity (scratch/parse_all_check.py, parse_chats_check.py): 34 transcripts / 27,370 events / 0 suspect; 144 chatSessions (48 genuinely empty — kind=0 meta only).
+- Fixtures: `tests\fixtures\copilot_{basic,compaction,reasoning_injected,forward}.jsonl`, `chatsessions_{basic,alt}.jsonl` (regenerate via `scratch/make_fixtures.py`).
 
 ## Step-2 facts worth carrying
 
