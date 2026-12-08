@@ -1,0 +1,10 @@
+{"id":"m1","question":"What is the retry policy in the payments service?","expected_keywords":["backoff","5 seconds"],"expected_session_id":"sess-retry","project":"payments","scenario":"decision"}
+{"id":"m2","question":"Which package manager did we pick and why?","expected_keywords":["pnpm"],"expected_session_id":"sess-retry","project":"payments","scenario":"decision"}
+{"id":"m3","question":"What database does payments use?","expected_keywords":["PostgreSQL"],"expected_session_id":"sess-db","project":"payments","scenario":"fact"}
+{"id":"m4","question":"How are payments migrations managed?","expected_keywords":["Alembic"],"expected_session_id":"sess-db","project":"payments","scenario":"fact"}
+{"id":"m5","question":"How does authentication work?","expected_keywords":["OAuth2","JWT"],"expected_session_id":"sess-auth","project":"identity","scenario":"decision"}
+{"id":"m6","question":"Where are refresh tokens stored and how?","expected_keywords":["encrypted"],"expected_session_id":"sess-auth","project":"identity","scenario":"fact"}
+{"id":"m7","question":"What is the deployment target?","expected_keywords":["Kubernetes","Helm"],"expected_session_id":"sess-deploy","project":"infra","scenario":"fact"}
+{"id":"m8","question":"Where does CI run?","expected_keywords":["GitHub Actions"],"expected_session_id":"sess-deploy","project":"infra","scenario":"fact"}
+{"id":"m9","question":"which chat discussed the retry backoff cap?","expected_keywords":["retry"],"expected_session_id":"sess-retry","project":"payments","scenario":"provenance"}
+{"id":"m10","question":"what project-only fact covers PgBouncer?","expected_keywords":["PgBouncer"],"expected_session_id":"sess-db","project":"payments","scenario":"project-only"}
