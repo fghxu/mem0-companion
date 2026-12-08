@@ -232,6 +232,18 @@ hook payload matrix (both dialects), recall injection lands, capture round-trip 
 | V9 | Local harness `UserPromptSubmit` context-injection support | phase-2 check |
 | V10 | `copilot sessions import` creates a forked vs. identical session id | compare store rows before/after |
 
+> **V7 RESOLVED 2026-12-08 (step 4, `tests\smoke\test_archive_restore.py`):** `copilot
+> sessions import` (CLI 1.0.121) does **not** accept the raw byte-identical
+> `events.jsonl` archive. It requires a *semantic-session* JSONL (first record = a
+> session header; different record types than the harness event stream). A real
+> archived transcript fails `--dry-run` with `missing_session_header` +
+> `unsupported_record_type` on every event. There is no CLI `export` to derive the
+> target schema. **Consequence:** the archive feeds the **viewer** (the guaranteed
+> reopen path per ADR-003), not CLI import; live reopen remains `copilot --resume <id>`
+> against the harness store. A raw→semantic converter would be needed to make
+> archive-only (phase-2) sessions CLI-importable — out of phase-1 scope. **V10 is
+> therefore BLOCKED** on that converter (cannot import, so cannot compare ids).
+
 ---
 
 ## 10. Decision log — the interview (12 questions, 2026-12-07/08)
