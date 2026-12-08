@@ -207,9 +207,30 @@ The adapter adds one entry under the **`servers`** key (VS Code's spelling):
   reports\             conformance/eval JSON reports, one per run
   logs\hooks.jsonl     every hook invocation: action + redacted payload  ← start here when debugging
   logs\bridge.log      warm bridge lifecycle
+  flush-worker.log     output of the detached capture worker (created on first capture)
   evidence.sqlite3     vendored core's evidence store (not ours)
   bridge.lock          single-instance lock for the bridge (stale locks are reclaimed)
 ```
+
+**How capture is actually scheduled:** the `agentStop`/`preCompact` hook writes a handoff
+file and spawns a **detached** `adapter\core\flush_worker.py` subprocess, so the hook returns
+fast and extraction happens in the background. That worker is where the LLM is called — check
+`flush-worker.log` if a session archived but produced no memories. Pending handoffs land in
+`<data_dir>\pending\` and are recovered on the next `sessionStart`
+(`hook_runner.recover_pending_handoffs()`), so a crashed session is not lost.
+
+Two vendored-core knobs control this (env only, no config key):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `MEM0_CODE_AUTO_FLUSH` | `true` | master switch for automatic hand-off. `false` = capture only when you run backfill/flush manually |
+| `MEM0_CODE_IDLE_FLUSH_SECONDS` | `300` | after `agentStop`, an idle handoff is scheduled this many seconds later; `0` disables idle flush (periodic checkpoints still fire) |
+
+The vendored core refuses to auto-flush unless `api_key()` is non-empty. That is **not** a
+problem locally: the adapter's local-swap patch replaces it with the sentinel `local-stack`
+(`local_swap.LOCAL_API_KEY_SENTINEL`), and any real cloud key you set is ignored with a
+warning (no-cloud constraint, SPEC §4). Verified on this PC: `api_key()='local-stack'`,
+`auto_flush=True`, `idle_flush_seconds=300`.
 
 ### 6.6 Source transcripts the adapter reads (read-only)
 - `%USERPROFILE%\.copilot\session-state\<session_id>\events.jsonl` — current Copilot sessions
@@ -219,9 +240,70 @@ The adapter adds one entry under the **`servers`** key (VS Code's spelling):
 ### 6.7 The stack's own config (not ours — but it drives ours)
 `C:\git\ad-hoc\mem0-install\config.json` supplies the Qdrant host/port/collection and the
 embedder (`BAAI/bge-small-en-v1.5`, 384 dims). The adapter reads it at runtime
-(`recall.load_topology`) — it does **not** copy it. Its `.env` holds `MEM0_LLM_MODEL` /
-`MEM0_LLM_BASE_URL`; the API key lives in **Windows Credential Manager** (keyring service
-`mem0`, user `llm-api-key`), not in the file.
+(`recall.load_topology`) — it does **not** copy it. See [§6.8](#68-changing-the-llm-url-model--key)
+for the LLM knobs.
+
+### 6.8 Changing the LLM URL, model, and key
+
+**The adapter's own `config.json` deliberately has no LLM settings.** The LLM belongs to the
+mem0 stack; the adapter never talks to it directly — it calls `mem0_local.get_memory()`, and
+the stack builds the client. So you change it in the **stack**, not in the adapter.
+
+| What | Where | Value on this PC |
+|---|---|---|
+| **Model name** | `C:\git\ad-hoc\mem0-install\.env` → `MEM0_LLM_MODEL` | `deepseek-v4-flash` |
+| **Base URL** | `C:\git\ad-hoc\mem0-install\.env` → `MEM0_LLM_BASE_URL` | `http://127.0.0.1:3030/v1` |
+| **API key** | Windows Credential Manager: service `mem0`, user `llm-api-key` (falls back to `MEM0_LLM_API_KEY` in `.env`) | `sk-local` — a dummy; the local endpoint needs no auth |
+| `temperature`, `max_tokens` | `C:\git\ad-hoc\mem0-install\config.json` → `llm.config` (not env) | `0.1`, `2000` |
+| Embedder model + dims | `C:\git\ad-hoc\mem0-install\config.json` → `embedder.config` | `BAAI/bge-small-en-v1.5`, 384 |
+
+The stack's `config.json` stores **placeholders**, expanded from the environment at load
+time by `mem0_local.load_config()`:
+```json
+"llm": { "provider": "openai",
+         "config": { "model": "${MEM0_LLM_MODEL}",
+                     "openai_base_url": "${MEM0_LLM_BASE_URL}",
+                     "api_key": "${MEM0_LLM_API_KEY}",
+                     "temperature": 0.1, "max_tokens": 2000 } }
+```
+So `.env` is the intended knob — switch models without touching `config.json`. (You *can*
+hardcode a literal in `config.json` by replacing the `${…}` placeholder, but then `.env`
+stops applying to that field.)
+
+Change it:
+```powershell
+# edit the two lines
+notepad C:\git\ad-hoc\mem0-install\.env
+# confirm what the stack actually resolves
+& C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe C:\git\mem0-companion\scratch\llm_config_probe.py
+# the model name must appear in the endpoint's list:
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:3030/v1/models).Content
+```
+
+**When does a change take effect?**
+- **LLM model/URL/key** — used only on the **capture/extraction** path, which runs inside the
+  per-event hook process (`dispatcher.py` → `capture.py` → `mem0_local.get_memory()`). Hooks
+  are fresh processes, so the **next session-end capture** uses the new value. No restart
+  needed. The warm bridge and the `mem0-companion` MCP server never call the LLM, so they are
+  unaffected.
+- **Embedder** — the bridge holds a warm `fastembed` encoder for its process lifetime, and the
+  recall path caches its `Searcher`; restart the bridge (and reload VS Code) after any
+  embedder change.
+- **Qdrant host/port/collection** — read per process by `recall.load_topology`; the bridge
+  caches it, so restart the bridge.
+- `mem0_local._load_dotenv()` uses `os.environ.setdefault`, so a variable already set in the
+  calling process **wins over `.env`**. Handy for a one-off:
+  `$env:MEM0_LLM_MODEL="glm-5.4"` then run backfill — without editing any file.
+
+**Two gotchas worth knowing**
+1. The adapter hardcodes `127.0.0.1:3030` for its **health probes only**
+   (`local_swap.LLM_HOST/LLM_PORT`, used by pre-flight and the doctor). If you move the LLM
+   to a different port, extraction follows the stack's `MEM0_LLM_BASE_URL` fine, but the
+   pre-flight/doctor probe will report the LLM **down** (install still proceeds — LLM is
+   optional). Keep the port at 3030, or expect a cosmetic "llm: false".
+2. Changing the **embedder** model or dims is *not* a config-only change: existing vectors in
+   the `mem0` collection are 384-dim. A new embedder needs a re-embed/backfill, otherwise
+   search silently degrades. The single shared venv (ADR-010) exists to prevent drift here.
 
 ---
 
