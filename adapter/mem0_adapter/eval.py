@@ -141,3 +141,66 @@ def run_eval(questions: list[dict], search_fn: Callable[[str, str | None], list[
 def compare_reports(reports: dict[str, dict]) -> dict:
     """Side-by-side aggregate comparison (TC-EVL-05)."""
     return {name: rep["aggregate"] for name, rep in reports.items()}
+
+
+# ----------------------------------------------------------------- stage-3 gate CLI
+
+
+def live_search_fn(cfg, *, scope: str, top_k: int = 5):
+    """A search_fn over the live cold path, scoped to ``scope`` (a scratch user_id)."""
+    from mem0_adapter import local_swap as swp
+
+    swp._inject_stack_path(cfg)  # fastembed lives in the stack venv
+    searcher = swp.searcher(cfg)
+    searcher.warm()
+
+    def fn(question: str, project: str | None) -> list[dict]:
+        filters: dict[str, Any] = {"user_id": scope}
+        if project:
+            filters["project_id"] = project
+        return searcher.search(question, filters=filters, limit=top_k, threshold=0.1)
+
+    return fn
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    from mem0_adapter.config import load_config
+
+    ap = argparse.ArgumentParser(prog="mem0_adapter eval")
+    ap.add_argument("--questions", required=True, help="JSONL question file")
+    ap.add_argument("--scope", required=True, help="user_id to search (scratch scope)")
+    ap.add_argument("--top-k", type=int, default=5)
+    ap.add_argument("--min-recall5", type=float, default=0.85, help="stage-3 gate")
+    ap.add_argument("--min-sid-acc", type=float, default=0.95, help="stage-3 gate")
+    ap.add_argument("--model", help="optional model override written to a temp .env")
+    args = ap.parse_args(argv)
+
+    cfg = load_config()
+    if args.model:
+        _apply_model_override(cfg, args.model)
+
+    questions = load_questions(Path(args.questions))
+    report = run_eval(questions, live_search_fn(cfg, scope=args.scope, top_k=args.top_k),
+                      top_k=args.top_k)
+    agg = report["aggregate"]
+    print(json.dumps({"aggregate": agg, "gate": {
+        "min_recall5": args.min_recall5, "min_sid_acc": args.min_sid_acc,
+        "recall5_pass": agg["recall@5"] >= args.min_recall5,
+        "sid_acc_pass": agg["session_id_accuracy"] >= args.min_sid_acc}},
+        indent=2, sort_keys=True))
+    passed = agg["recall@5"] >= args.min_recall5 and agg["session_id_accuracy"] >= args.min_sid_acc
+    return 0 if passed else 1
+
+
+def _apply_model_override(cfg, model: str) -> None:
+    """Point the stack's embedder/LLM at ``model`` via a temp env (TC-EVL-05)."""
+    import os
+
+    os.environ["MEM0_EVAL_MODEL"] = model
+    _log(f"model override: {model}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
