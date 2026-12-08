@@ -1,0 +1,435 @@
+"""Config load / merge / precedence, typed accessors, validation, machine id.
+
+Authority: SPEC §6 (config surface + defaults), DESIGN §16 (schema & precedence),
+TEST-PLAN §1 (TC-CFG-*).
+
+Precedence (last write wins):
+    built-in defaults  ->  config.json  ->  environment
+Env knobs: ``PLUGIN_OPTION_<NAME>`` and ``MEM0_CODE_<NAME>`` (NAME = upper-cased key),
+plus ``MEM0_USER_ID`` (identity override) and ``MEM0_CODE_DATA_DIR`` (data dir override).
+
+Failure policy:
+- Unparseable / wrong-shape ``config.json``  -> warning + defaults (never crash a hook).
+- Env value that cannot be coerced to the knob's type -> warning + lower-precedence value.
+- A *loaded* value that violates its domain (enum, range) -> ``ConfigError`` (fail loud).
+- Unknown keys -> warning at load, preserved through ``to_dict()``/``save()``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+DEFAULT_DATA_DIR_NAME = "vscode-copilot-plugin"
+DEFAULT_MEM0_INSTALL = r"C:\git\ad-hoc\mem0-install"
+
+# SPEC §6 verbatim defaults (plus the two bridge knobs named in DESIGN §12.2).
+DEFAULTS: dict[str, Any] = {
+    "data_dir": "",  # resolved at load: <home>\.mem0\vscode-copilot-plugin
+    "mem0_install": DEFAULT_MEM0_INSTALL,
+    "python_exe": "",  # resolved at load: <mem0_install>\.venv\Scripts\python.exe
+    "hook_coverage": "medium",
+    "copilot_memory": "enabled",
+    "warm_bridge": False,
+    "bridge_port": 8791,
+    "bridge_idle_minutes": 30,
+    "bridge_fallback": True,
+    "dedupe": 0,
+    "dedupe_similarity_threshold": None,
+    "user_id": "",  # resolved at load: OS username, lower-cased
+    "top_k": 5,
+    "max_context_chars": 4000,
+    "search_scope": "repo",
+    "min_query_chars": 20,
+    "on_demand_recall": {
+        "enabled": True,
+        "phrases": [
+            "recall",
+            "research memory",
+            "search memory",
+            "search memories",
+            "what did we",
+            "last time",
+            "previous session",
+            "remember when",
+            "do you remember",
+            "memory on",
+            "check memory",
+        ],
+    },
+    "archive": {"enabled": True, "compress": False, "retention_days": None},
+    "exclude": {"reasoning_text": False, "tool_results": False, "injected_spans": True},
+    "backfill": {"batch_size": 1, "llm_concurrency": 1},
+    "eval": {"question_files": ["mini.jsonl", "full-50.jsonl"]},
+    "machine_id": "",  # resolved from the registry `machines` row on first use
+}
+
+# Domains that must fail loud when a loaded value violates them (DESIGN §16).
+ENUMS: dict[str, tuple[str, ...]] = {
+    "hook_coverage": ("full", "medium", "minimum"),
+    "copilot_memory": ("enabled", "disabled"),
+    "search_scope": ("repo", "dir", "mine"),
+}
+
+ENV_PREFIXES = ("PLUGIN_OPTION_", "MEM0_CODE_")
+
+# `machines` DDL is DESIGN §11.1; provenance.py owns the rest of the schema.
+_MACHINES_DDL = """
+CREATE TABLE IF NOT EXISTS machines(
+  id TEXT PRIMARY KEY, label TEXT, first_seen TEXT NOT NULL);
+"""
+
+
+class ConfigError(ValueError):
+    """A loaded config value violates its declared domain."""
+
+
+def default_user_id() -> str:
+    """Machine user, lower-cased. Never a name inferred from conversation content."""
+    for key in ("USERNAME", "USER", "LOGNAME"):
+        v = os.environ.get(key)
+        if v:
+            return v.lower()
+    import getpass
+
+    return getpass.getuser().lower()
+
+
+def _coerce(value: Any, template: Any, key: str, warnings: list[str]) -> Any:
+    """Coerce an env string (or JSON scalar) to the type of the default value."""
+    if isinstance(template, bool):
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        warnings.append(f"config: env knob {key}={value!r} is not boolean; ignored")
+        return None
+    if isinstance(template, int) and not isinstance(template, bool):
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            warnings.append(f"config: env knob {key}={value!r} is not an integer; ignored")
+            return None
+    if isinstance(template, float):
+        try:
+            return float(str(value).strip())
+        except (TypeError, ValueError):
+            warnings.append(f"config: env knob {key}={value!r} is not a number; ignored")
+            return None
+    if isinstance(template, (list, dict)):
+        if isinstance(value, (list, dict)):
+            return value
+        try:
+            parsed = json.loads(str(value))
+        except (TypeError, ValueError):
+            warnings.append(f"config: env knob {key}={value!r} is not JSON; ignored")
+            return None
+        return parsed
+    if template is None or isinstance(template, str):
+        return str(value)
+    return value
+
+
+def _deep_merge(base: dict, overlay: Mapping) -> dict:
+    out = dict(base)
+    for k, v in overlay.items():
+        if isinstance(v, Mapping) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _env_overrides(env: Mapping[str, str], warnings: list[str]) -> dict[str, Any]:
+    """Collect PLUGIN_OPTION_* / MEM0_CODE_* / MEM0_USER_ID into a merged-mapping."""
+    found: dict[str, Any] = {}
+    for name, raw in env.items():
+        key: str | None = None
+        for prefix in ENV_PREFIXES:
+            if name.upper().startswith(prefix):
+                key = name[len(prefix) :].lower()
+                break
+        if key is None and name.upper() == "MEM0_USER_ID":
+            key = "user_id"
+        if key is None:
+            continue
+        if key not in DEFAULTS:
+            warnings.append(f"config: unknown env knob {name} (ignored)")
+            continue
+        value = _coerce(raw, DEFAULTS[key], key, warnings)
+        if value is not None:
+            found[key] = value
+    return found
+
+
+def _warn_unknown_keys(raw_file: Mapping[str, Any], warnings: list[str]) -> None:
+    for key in raw_file:
+        if key not in DEFAULTS:
+            warnings.append(f"config: unknown key {key!r} in config.json (preserved)")
+
+
+def _validate(raw: Mapping[str, Any]) -> None:
+    for key, allowed in ENUMS.items():
+        val = raw.get(key)
+        if key in raw and val not in allowed:
+            raise ConfigError(
+                f"config: {key}={val!r} is invalid; expected one of {list(allowed)}"
+            )
+    dedupe = raw.get("dedupe")
+    if isinstance(dedupe, bool) or not isinstance(dedupe, int) or not 0 <= dedupe <= 100:
+        raise ConfigError(
+            f"config: dedupe={dedupe!r} is invalid; expected an integer in [0, 100]"
+        )
+    thr = raw.get("dedupe_similarity_threshold")
+    if thr is not None and (isinstance(thr, bool) or not isinstance(thr, (int, float)) or not 0.0 <= thr <= 1.0):
+        raise ConfigError(
+            f"config: dedupe_similarity_threshold={thr!r} is invalid; expected null or a float in [0, 1]"
+        )
+    for key in ("top_k", "max_context_chars", "min_query_chars", "bridge_port", "bridge_idle_minutes"):
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ConfigError(f"config: {key}={val!r} is invalid; expected a non-negative integer")
+    for key in ("warm_bridge", "bridge_fallback"):
+        if not isinstance(raw.get(key), bool):
+            raise ConfigError(f"config: {key}={raw.get(key)!r} is invalid; expected a boolean")
+
+
+class Config:
+    """Typed view over the merged config mapping."""
+
+    def __init__(self, raw: dict[str, Any], *, data_dir: Path, warnings: list[str]) -> None:
+        self._raw = raw
+        self.warnings = warnings
+        self.data_dir: Path = data_dir
+        self.config_path: Path = data_dir / "config.json"
+        self.registry_path: Path = Path(raw["registry_path"])
+        self.machine_id: str = raw["machine_id"]
+        self.mem0_install: str = raw["mem0_install"]
+        self.python_exe: str = raw["python_exe"]
+        self.user_id: str = raw["user_id"]
+        self.hook_coverage: str = raw["hook_coverage"]
+        self.copilot_memory: str = raw["copilot_memory"]
+        self.warm_bridge: bool = raw["warm_bridge"]
+        self.bridge_port: int = raw["bridge_port"]
+        self.bridge_idle_minutes: int = raw["bridge_idle_minutes"]
+        self.bridge_fallback: bool = raw["bridge_fallback"]
+        self.dedupe: int = raw["dedupe"]
+        self.dedupe_similarity_threshold = raw["dedupe_similarity_threshold"]
+        self.top_k: int = raw["top_k"]
+        self.max_context_chars: int = raw["max_context_chars"]
+        self.search_scope: str = raw["search_scope"]
+        self.min_query_chars: int = raw["min_query_chars"]
+        self.on_demand_recall: dict = raw["on_demand_recall"]
+        self.archive: dict = raw["archive"]
+        self.exclude: dict = raw["exclude"]
+        self.backfill: dict = raw["backfill"]
+        self.eval: dict = raw["eval"]
+        self._trigger_regex: re.Pattern[str] | None = None
+        self._trigger_built = False
+
+    # -- generic access ------------------------------------------------------
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._raw.get(key, default)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Merged view including unknown keys (never dropped)."""
+        out = {k: v for k, v in self._raw.items() if k not in ("data_dir", "registry_path")}
+        out["data_dir"] = str(self.data_dir)
+        return out
+
+    def save(self) -> Path:
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        return self.config_path
+
+    # -- trigger phrases (TC-CFG-10) ----------------------------------------
+    def trigger_regex(self) -> re.Pattern[str] | None:
+        if not self._trigger_built:
+            self._trigger_regex = _build_trigger_regex(self.on_demand_recall)
+            self._trigger_built = True
+        return self._trigger_regex
+
+
+def _build_trigger_regex(odr: Mapping[str, Any]) -> re.Pattern[str] | None:
+    if not odr.get("enabled", True):
+        return None
+    phrases = [p for p in odr.get("phrases", []) if isinstance(p, str) and p.strip()]
+    if not phrases:
+        return None
+    parts = []
+    for p in sorted(phrases, key=len, reverse=True):
+        body = re.escape(p.strip()).replace("\\ ", " ")
+        lead = r"\b" if p.strip()[0].isalnum() or p.strip()[0] == "_" else ""
+        tail = r"\b" if p.strip()[-1].isalnum() or p.strip()[-1] == "_" else ""
+        parts.append(f"{lead}{body}{tail}")
+    return re.compile("(?:%s)" % "|".join(parts), re.IGNORECASE)
+
+
+def _machine_id(data_dir: Path, override: str, warnings: list[str]) -> tuple[str, Path]:
+    """Registry `machines` row: created on first use, reused thereafter (DESIGN §16)."""
+    registry = data_dir / "provenance.db"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        con = sqlite3.connect(str(registry))
+    except sqlite3.Error as exc:  # pragma: no cover - unreadable data dir
+        warnings.append(f"config: cannot open registry {registry}: {exc}")
+        return (override or default_user_id()), registry
+    try:
+        con.execute(_MACHINES_DDL)
+        rows = con.execute("SELECT id FROM machines ORDER BY first_seen").fetchall()
+        if override:
+            mid = override
+        elif rows:
+            mid = rows[0][0]
+        else:
+            mid = _new_machine_id()
+        con.execute(
+            "INSERT OR IGNORE INTO machines(id, label, first_seen) VALUES(?,?,?)",
+            (mid, _machine_label(), _now_iso()),
+        )
+        con.commit()
+    except sqlite3.Error as exc:  # pragma: no cover
+        warnings.append(f"config: registry machine_id unavailable: {exc}")
+        mid = override or default_user_id()
+    finally:
+        con.close()
+    return mid, registry
+
+
+def _new_machine_id() -> str:
+    import platform
+    import uuid
+
+    node = re.sub(r"[^a-z0-9-]+", "-", platform.node().lower()).strip("-")
+    suffix = uuid.uuid4().hex[:8]
+    return f"{node or 'machine'}-{suffix}"
+
+
+def _machine_label() -> str:
+    import platform
+
+    return f"{platform.system()} {platform.release()} ({platform.machine()})"
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_config(
+    *,
+    data_dir: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | str | None = None,
+) -> Config:
+    """Load, merge, validate. Raises ``ConfigError`` only for domain violations."""
+    env = os.environ if env is None else env
+    warnings: list[str] = []
+
+    # 1. data dir: env > config.json > argument > default(<home>\.mem0\...)
+    home_path = Path(home) if home else Path.home()
+    default_dir = home_path / ".mem0" / DEFAULT_DATA_DIR_NAME
+    arg_dir = Path(data_dir) if data_dir else None
+    file_dir = None
+    raw_file: dict[str, Any] = {}
+    read_dir = arg_dir or default_dir
+    cfg_file = read_dir / "config.json"
+    if cfg_file.exists():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            warnings.append(f"config: cannot parse {cfg_file} ({exc}); using defaults")
+            loaded = None
+        if isinstance(loaded, dict):
+            raw_file = loaded
+            if isinstance(raw_file.get("data_dir"), str) and raw_file["data_dir"].strip():
+                file_dir = Path(raw_file["data_dir"])
+        elif loaded is not None:
+            warnings.append(f"config: {cfg_file} is not a JSON object; using defaults")
+    env_dir = None
+    for prefix in ENV_PREFIXES:
+        v = _env_get(env, prefix + "DATA_DIR")
+        if v:
+            env_dir = Path(v)
+            break
+    data = env_dir or file_dir or arg_dir or default_dir
+    if not data.is_absolute():
+        data = (arg_dir or default_dir) / data
+    data = data.resolve()
+
+    # 2. merge: defaults <- config.json <- env
+    raw = _deep_merge(DEFAULTS, raw_file)
+    raw = _deep_merge(raw, _env_overrides(env, warnings))
+    _warn_unknown_keys(raw_file, warnings)
+    raw["data_dir"] = str(data)
+
+    # 3. validate domains (fail loud)
+    _validate(raw)
+
+    # 4. normalize paths
+    install = str(raw["mem0_install"] or DEFAULT_MEM0_INSTALL)
+    install_path = Path(install)
+    if not install_path.is_absolute():
+        install_path = data / install_path
+    raw["mem0_install"] = str(install_path)
+
+    exe = str(raw["python_exe"] or "").strip()
+    if exe:
+        exe_path = Path(exe)
+        if not exe_path.is_absolute():
+            exe_path = data / exe_path
+        if not exe_path.exists():
+            # Explicit operator choice: keep it, warn (it may appear later).
+            warnings.append(f"config: python_exe {exe_path} not found (kept as configured)")
+    else:
+        default_exe = install_path / ".venv" / "Scripts" / "python.exe"
+        if default_exe.exists():
+            exe_path = default_exe
+        else:
+            warnings.append(
+                f"config: stack venv {default_exe} not found; using python_exe={sys.executable}"
+            )
+            exe_path = Path(sys.executable)
+    raw["python_exe"] = str(exe_path)
+
+    if not str(raw["user_id"] or "").strip():
+        raw["user_id"] = default_user_id()
+
+    raw["machine_id"], registry = _machine_id(
+        data, str(raw["machine_id"] or "").strip(), warnings
+    )
+    raw["registry_path"] = str(registry)
+
+    return Config(raw, data_dir=data, warnings=warnings)
+
+
+def _env_get(env: Mapping[str, str], name: str) -> str | None:
+    if name in env:
+        return env[name]
+    upper = {k.upper(): v for k, v in env.items()}
+    return upper.get(name)
+
+
+def load_config_safe(warnings_sink: Callable[[Iterable[str]], None] | None = None, **kwargs) -> Config:
+    """Entry-point helper (DESIGN §16): a domain violation degrades to defaults, never raises."""
+    try:
+        return load_config(**kwargs)
+    except ConfigError as exc:
+        data = Path(kwargs.get("data_dir") or (Path.home() / ".mem0" / DEFAULT_DATA_DIR_NAME))
+        raw = dict(DEFAULTS)
+        raw["registry_path"] = str(data / "provenance.db")
+        raw["machine_id"] = ""
+        cfg = Config(raw, data_dir=data, warnings=[str(exc)])
+        if warnings_sink:
+            warnings_sink(cfg.warnings)
+        return cfg
