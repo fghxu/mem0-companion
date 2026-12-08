@@ -172,7 +172,38 @@ def _rank(memories: list[dict], *, current_project: str | None) -> list[dict]:
     return [m for _, m in scored]
 
 
-# ---------------------------------------------------------------- §5.4 search
+# ---------------------------------------------------------------- §5.4 search (cold path)
+
+
+_SEARCHER_SINGLETON: Any = None
+_SEARCHER_KEY: tuple | None = None
+
+
+def searcher(cfg=None) -> Any:
+    """Cached cold-path :class:`recall.Searcher` (fastembed loaded once per process).
+
+    Keyed on the stack topology so a config change rebuilds it. Never imports mem0.
+    """
+    global _SEARCHER_SINGLETON, _SEARCHER_KEY
+    from mem0_adapter import recall
+
+    if cfg is None:
+        from mem0_adapter import config as _config
+
+        cfg = _config.load_config_safe()
+    topo = recall.load_topology(cfg)
+    key = (topo["host"], topo["port"], topo["collection"], topo["embed_model"], topo["dims"])
+    if _SEARCHER_SINGLETON is None or _SEARCHER_KEY != key:
+        _SEARCHER_SINGLETON = recall.Searcher(topology=topo)
+        _SEARCHER_KEY = key
+    return _SEARCHER_SINGLETON
+
+
+def reset_searcher() -> None:
+    """Test seam: drop the cached searcher."""
+    global _SEARCHER_SINGLETON, _SEARCHER_KEY
+    _SEARCHER_SINGLETON = None
+    _SEARCHER_KEY = None
 
 
 def local_search_memories(
@@ -190,6 +221,7 @@ def local_search_memories(
     cfg: Any = None,
 ) -> Any:
     import memory_core
+    from mem0_adapter import recall
 
     if not query or not query.strip():
         return memory_core.MemorySearchResult(False, 0, 0, [])
@@ -210,14 +242,16 @@ def local_search_memories(
     started = time.perf_counter()
     track_session = store is not None and bool(session_id)
     try:
-        results = memory(cfg).search(query, filters=filters, top_k=result_limit * 3,
-                                     threshold=0.1)
-        memories = results.get("results", [])
+        # Cold path (DESIGN §12.1): fastembed + Qdrant REST, no mem0. Over-fetch, then
+        # rank (§5.5) -> same-session dedup -> take top_k.
+        hits = searcher(cfg).search(query, filters=filters, limit=result_limit * 3,
+                                    threshold=0.1)
         # v1 never writes categories -> category searches return empty (SPEC §8.6 gap).
         if category:
-            memories = [m for m in memories
-                        if category in ((m.get("metadata") or {}).get("categories") or [])]
-        ranked = _rank(memories, current_project=getattr(repo, "project_id", None))[:result_limit]
+            hits = [m for m in hits
+                    if category in ((m.get("metadata") or {}).get("categories") or [])]
+        ranked = recall.rank(hits, current_project=getattr(repo, "project_id", None), cfg=cfg)
+        ranked = recall.dedupe_same_session(ranked)[:result_limit]
         if track_session:
             returned = store.unseen(session_id, repo.identity, ranked)
             store.mark_injected(session_id, repo.identity, returned)
@@ -229,7 +263,7 @@ def local_search_memories(
             store.operation(repo, session_id, operation, elapsed, True,
                             item_count=len(returned))
         return memory_core.MemorySearchResult(
-            succeeded=True, matched_count=len(memories),
+            succeeded=True, matched_count=len(hits),
             already_shown_count=already_shown, memories=returned,
         )
     except Exception as exc:  # graceful degrade, logged

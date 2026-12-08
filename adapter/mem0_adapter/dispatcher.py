@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -35,10 +34,12 @@ import hook_runner
 import memory_core
 from memory_core import bounded
 
+from mem0_adapter import recall as _recall
 from mem0_adapter.config import load_config_safe
 
-RECALL_HEADING = "Mem0 recalled memories from earlier work:"
-RESUME_FOOTER = "Reopen a source chat: copilot --resume {full_id}"
+# The §6.2 output contract lives in recall.format_recall (single source of truth).
+RECALL_HEADING = _recall.RECALL_HEADING
+RESUME_FOOTER = _recall.RESUME_FOOTER
 
 ACTIONS = ("session-start", "user-prompt", "stop", "flush")
 
@@ -90,38 +91,24 @@ def _log_failure(cfg, exc: Exception) -> None:
 # ----------------------------------------------------------------- recall formatting
 
 
-def _collapse(text: str) -> str:
-    return re.sub(r"\s+", " ", memory_core.redact(text or "")).strip()
-
-
 def format_recall(memories: list[dict], cfg) -> str:
-    """Render the §6.2 contract within ``max_context_chars`` (footer included)."""
-    budget = min(max(cfg.max_context_chars, 1000), 10000)
-    if not memories:
-        return ""
-    full_id: str | None = None
-    body_lines: list[str] = []
-    for m in memories:
-        text = _collapse(m.get("memory") or m.get("text") or "")
-        if not text:
-            continue
-        meta = m.get("metadata") or {}
-        sid = str(meta.get("session_id") or "")
-        short = (sid[:8] + "…") if sid else "unknown"
-        date = str(meta.get("session_start") or "")[:10] or "unknown"
-        project = str(meta.get("project_id") or "unknown")
-        entry = f"• {text}\n  [session {short} · {date} · project {project}]"
-        tentative = "\n".join([RECALL_HEADING, *body_lines, entry])
-        footer = RESUME_FOOTER.format(full_id=full_id or sid or "unknown")
-        if len(tentative) + 1 + len(footer) > budget:
-            break
-        body_lines.append(entry)
-        if full_id is None and sid:
-            full_id = sid
-    if not body_lines:
-        return ""
-    footer = RESUME_FOOTER.format(full_id=full_id or "unknown")
-    return "\n".join([RECALL_HEADING, *body_lines]) + "\n" + footer
+    """§6.2 contract text (delegates to recall.format_recall — single source of truth)."""
+    return _recall.format_recall(memories, cfg)
+
+
+def recall_output(memories: list[dict], cfg, *, dialect: str = "copilot") -> dict | None:
+    """Emit the recall payload in the harness's expected injection form (§6.2, §6.3).
+
+    Copilot harness: top-level ``{"additionalContext": ...}``. Local harness: the
+    Claude-plugin ``hookSpecificOutput`` envelope (VERIFY V2/V9). No results -> None.
+    """
+    ctx = _recall.format_recall(memories, cfg)
+    if not ctx:
+        return None
+    if dialect == "local":
+        return {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": ctx}}
+    return {"additionalContext": ctx}
 
 
 # ----------------------------------------------------------------- search seam
@@ -140,7 +127,7 @@ def _trigger_match(prompt: str, cfg) -> bool:
     return bool(rx and rx.search(prompt))
 
 
-def _handle_user_prompt(store, payload, cfg, search_fn) -> dict | None:
+def _handle_user_prompt(store, payload, cfg, search_fn, *, dialect: str = "copilot") -> dict | None:
     repo, session_id, prompt, is_first = memory_core.record_user_prompt(store, payload)
     query: str | None = None
     if is_first and len(prompt) >= max(cfg.min_query_chars, 1):
@@ -153,10 +140,10 @@ def _handle_user_prompt(store, payload, cfg, search_fn) -> dict | None:
     memories = getattr(result, "memories", None) or []
     if not memories:
         return None
-    ctx = format_recall(memories, cfg)
-    if not ctx:
-        return None
-    return {"additionalContext": ctx}
+    # Redact memory text at the boundary (the cold path reads raw Qdrant payloads).
+    memories = [{**m, "memory": memory_core.redact(m.get("memory") or m.get("text") or "")}
+                for m in memories]
+    return recall_output(memories, cfg, dialect=dialect)
 
 
 # ----------------------------------------------------------------- routing
@@ -172,6 +159,7 @@ def run(action: str, payload: dict, *, cfg, store=None,
     try:
         log_payload(cfg, action, payload)
         session_id = str(payload.get("session_id") or "unknown-session")
+        dialect = sniff_dialect(payload)
 
         if action == "session-start":
             hook_runner.recover_pending_handoffs()
@@ -179,7 +167,7 @@ def run(action: str, payload: dict, *, cfg, store=None,
             return None
 
         if action == "user-prompt":
-            return _handle_user_prompt(store, payload, cfg, search_fn)
+            return _handle_user_prompt(store, payload, cfg, search_fn, dialect=dialect)
 
         if action == "stop":
             repo, sid = hook_runner.default_record_stop(store, payload)

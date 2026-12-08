@@ -1,0 +1,384 @@
+"""Recall cold path (DESIGN §12.1). Minimal imports: fastembed (dense + BM25 sparse),
+urllib (Qdrant REST), sqlite3 (via the caller's store). **Never imports mem0.**
+
+The scoring is a faithful port of the installed stack's hybrid retrieval
+(``mem0.utils.scoring`` + ``Memory._search_vector_store``) so results match
+``memory().search`` to within float noise (TC-REC-01). Because spaCy is not installed in
+the stack, ``lemmatize_for_bm25`` is a passthrough and ``extract_entities`` returns no
+entities — so the active signals are semantic + BM25 only (max_possible = 2.0), which is
+exactly what this module reproduces. If spaCy is ever added to the stack, parity drifts;
+TC-REC-01 is the guard.
+"""
+from __future__ import annotations
+
+import json
+import math
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# ----------------------------------------------------------------- stack topology
+
+
+def load_topology(cfg) -> dict:
+    """Read the mem0-install ``config.json`` for the Qdrant + embedder topology.
+
+    Returns ``{host, port, collection, embed_model, dims}``. Never imports mem0.
+    """
+    root = Path(getattr(cfg, "mem0_install", "") or "")
+    cfg_path = root / "config.json"
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    vs = raw["vector_store"]["config"]
+    emb = raw["embedder"]["config"]
+    return {
+        "host": vs.get("host", "127.0.0.1"),
+        "port": int(vs.get("port", 6333)),
+        "collection": vs.get("collection_name", "mem0"),
+        "embed_model": emb.get("model", "BAAI/bge-small-en-v1.5"),
+        "dims": int(emb.get("embedding_dims") or vs.get("embedding_model_dims") or 384),
+    }
+
+
+# ----------------------------------------------------------------- filter port (REST)
+
+
+def _field_condition(key: str, value) -> dict | None:
+    """Port of Qdrant._build_field_condition -> REST-JSON condition dict."""
+    if not isinstance(value, dict):
+        if value == "*":
+            return None
+        if isinstance(value, list):
+            return {"key": key, "match": {"any": value}}
+        return {"key": key, "match": {"value": value}}
+
+    ops = set(value.keys())
+    range_ops = ops & {"gt", "gte", "lt", "lte"}
+    if range_ops:
+        rng = {op: value[op] for op in range_ops}
+        return {"key": key, "range": rng}
+    if "eq" in value:
+        return {"key": key, "match": {"value": value["eq"]}}
+    if "ne" in value:
+        return {"key": key, "match": {"except": [value["ne"]]}}
+    if "in" in value:
+        return {"key": key, "match": {"any": value["in"]}}
+    if "nin" in value:
+        return {"key": key, "match": {"except": value["nin"]}}
+    if "contains" in value or "icontains" in value:
+        text = value.get("icontains", value.get("contains"))
+        return {"key": key, "match": {"text": text}}
+    raise ValueError(f"Unsupported filter operator(s) for field '{key}': {ops}")
+
+
+def build_qdrant_filter(filters: dict) -> dict | None:
+    """Port of Qdrant._create_filter -> REST-JSON filter (must/should/must_not)."""
+    if not filters:
+        return None
+    key_map = {"$or": "OR", "$not": "NOT", "$and": "AND"}
+    normalized: dict[str, Any] = {}
+    for k, v in filters.items():
+        normalized.setdefault(key_map.get(k, k), v)
+
+    must: list[dict] = []
+    should: list[dict] = []
+    must_not: list[dict] = []
+    for key, value in normalized.items():
+        if key == "AND":
+            for sub in value:
+                built = build_qdrant_filter(sub)
+                if built:
+                    must.append(built)
+        elif key == "OR":
+            for sub in value:
+                built = build_qdrant_filter(sub)
+                if built:
+                    should.append(built)
+        elif key == "NOT":
+            for sub in value:
+                built = build_qdrant_filter(sub)
+                if built:
+                    must_not.append(built)
+        else:
+            cond = _field_condition(key, value)
+            if cond is not None:
+                must.append(cond)
+
+    if not (must or should or must_not):
+        return None
+    out: dict[str, Any] = {}
+    if must:
+        out["must"] = must
+    if should:
+        out["should"] = should
+    if must_not:
+        out["must_not"] = must_not
+    return out
+
+
+# ----------------------------------------------------------------- scoring port
+
+
+def get_bm25_params(num_terms: int) -> tuple[float, float]:
+    """Port of mem0.utils.scoring.get_bm25_params (query-length-adaptive sigmoid)."""
+    if num_terms <= 3:
+        return 5.0, 0.7
+    elif num_terms <= 6:
+        return 7.0, 0.6
+    elif num_terms <= 9:
+        return 9.0, 0.5
+    elif num_terms <= 15:
+        return 10.0, 0.5
+    return 12.0, 0.5
+
+
+def normalize_bm25(raw_score: float, midpoint: float, steepness: float) -> float:
+    """Port of mem0.utils.scoring.normalize_bm25 (logistic sigmoid to [0,1])."""
+    return 1.0 / (1.0 + math.exp(-steepness * (raw_score - midpoint)))
+
+
+def score_and_rank(semantic_results: list[dict], *, bm25_scores: dict[str, float],
+                   threshold: float, top_k: int,
+                   entity_boosts: dict[str, float] | None = None) -> list[dict]:
+    """Port of mem0.utils.scoring.score_and_rank (additive hybrid).
+
+    ``threshold`` gates the *semantic* score before combining. combined =
+    (semantic + bm25 + entity) / max_possible, where max_possible adapts to active
+    signals (1.0 / 2.0 / 2.5). With spaCy absent, entity_boosts is empty.
+    """
+    entity_boosts = entity_boosts or {}
+    has_bm25 = bool(bm25_scores)
+    has_entity = bool(entity_boosts)
+    max_possible = 1.0
+    if has_bm25:
+        max_possible += 1.0
+    if has_entity:
+        max_possible += 0.5
+
+    scored: list[dict] = []
+    for result in semantic_results:
+        mem_id = result.get("id")
+        if mem_id is None:
+            continue
+        semantic_score = result.get("score") or 0.0
+        if semantic_score < threshold:
+            continue
+        mid = str(mem_id)
+        raw_combined = semantic_score + bm25_scores.get(mid, 0.0) + entity_boosts.get(mid, 0.0)
+        combined = min(raw_combined / max_possible, 1.0)
+        scored.append({"id": mid, "score": combined, "payload": result.get("payload")})
+
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    return scored[:top_k]
+
+
+# ----------------------------------------------------------------- §5.5 ranking
+
+
+def _age_days(meta: dict, created_at: str | None) -> float:
+    raw = meta.get("session_start") or created_at
+    if not raw:
+        return 3650.0
+    try:
+        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return 3650.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - when).total_seconds() / 86400.0)
+
+
+def rank(memories: list[dict], *, current_project: str | None, cfg=None) -> list[dict]:
+    """final = 0.65*vector + 0.25*recency + 0.10*project (DESIGN §5.5).
+
+    ``vector`` is the hybrid score from :func:`score_and_rank`. Recency uses
+    ``metadata.session_start`` (ADR-011: never ``created_at`` when session_start exists).
+    """
+    scored: list[tuple[float, dict]] = []
+    for m in memories:
+        try:
+            vector = min(max(float(m.get("score", 0.0)), 0.0), 1.0)
+        except (TypeError, ValueError):
+            vector = 0.0
+        meta = m.get("metadata") or {}
+        recency = math.exp(-_age_days(meta, m.get("created_at")) / 365.0)
+        project = 1.0 if current_project and meta.get("project_id") == current_project else 0.0
+        scored.append((0.65 * vector + 0.25 * recency + 0.10 * project, m))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return [m for _, m in scored]
+
+
+def dedupe_same_session(memories: list[dict]) -> list[dict]:
+    """Keep the best-ranked memory per source session (DESIGN §12.1).
+
+    Input is assumed already ranked (descending). The first hit for a session wins;
+    later same-session hits are dropped so the top_k fills across distinct sessions.
+    """
+    seen: set[str] = set()
+    out: list[dict] = []
+    for m in memories:
+        sid = str((m.get("metadata") or {}).get("session_id") or m.get("run_id") or "")
+        if sid and sid in seen:
+            continue
+        if sid:
+            seen.add(sid)
+        out.append(m)
+    return out
+
+
+# ----------------------------------------------------------------- §6.2 output contract
+
+
+RECALL_HEADING = "Mem0 recalled memories from earlier work:"
+RESUME_FOOTER = "Reopen a source chat: copilot --resume {full_id}"
+
+
+def _collapse(text: str) -> str:
+    import re
+
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def format_recall(memories: list[dict], cfg) -> str:
+    """Render the §6.2 contract within ``max_context_chars`` (footer included)."""
+    budget = min(max(getattr(cfg, "max_context_chars", 4000), 1000), 10000)
+    if not memories:
+        return ""
+    full_id: str | None = None
+    body_lines: list[str] = []
+    for m in memories:
+        text = _collapse(m.get("memory") or m.get("text") or "")
+        if not text:
+            continue
+        meta = m.get("metadata") or {}
+        sid = str(meta.get("session_id") or "")
+        short = (sid[:8] + "…") if sid else "unknown"
+        date = str(meta.get("session_start") or "")[:10] or "unknown"
+        project = str(meta.get("project_id") or "unknown")
+        entry = f"• {text}\n  [session {short} · {date} · project {project}]"
+        tentative = "\n".join([RECALL_HEADING, *body_lines, entry])
+        footer = RESUME_FOOTER.format(full_id=full_id or sid or "unknown")
+        if len(tentative) + 1 + len(footer) > budget:
+            break
+        body_lines.append(entry)
+        if full_id is None and sid:
+            full_id = sid
+    if not body_lines:
+        return ""
+    footer = RESUME_FOOTER.format(full_id=full_id or "unknown")
+    return "\n".join([RECALL_HEADING, *body_lines]) + "\n" + footer
+
+
+# ----------------------------------------------------------------- Searcher
+
+
+_CORE_KEYS = {"data", "hash", "created_at", "updated_at", "id", "text_lemmatized",
+              "attributed_to"}
+_PROMOTED_KEYS = {"user_id", "agent_id", "run_id", "actor_id", "role", "expiration_date"}
+
+
+class Searcher:
+    """Hybrid searcher: one fastembed dense + BM25 encoder, Qdrant REST.
+
+    Encoders load lazily on first use and are kept warm for the process lifetime (the
+    warm bridge, step 9, holds one of these and calls :meth:`warm` to pre-load).
+    """
+
+    def __init__(self, *, topology: dict, timeout: float = 5.0):
+        self.topology = topology
+        self.timeout = timeout
+        self._dense = None
+        self._sparse = None
+
+    def _load_models(self) -> None:
+        if self._dense is not None:
+            return
+        from fastembed import SparseTextEmbedding, TextEmbedding
+
+        self._dense = TextEmbedding(model_name=self.topology["embed_model"])
+        self._sparse = SparseTextEmbedding(model_name="Qdrant/bm25")
+
+    def warm(self) -> None:
+        """Pre-load the encoders (bridge startup) so the first search is not penalized."""
+        self._load_models()
+
+    def _embed_dense(self, text: str) -> list[float]:
+        text = text.replace("\n", " ")
+        return list(self._dense.embed(text))[0].tolist()
+
+    def _embed_sparse(self, text: str) -> dict:
+        enc = list(self._sparse.embed([text.replace("\n", " ")]))[0]
+        return {"indices": enc.indices.tolist(), "values": enc.values.tolist()}
+
+    def _rest(self, body: dict, deadline: float) -> list[dict]:
+        remaining = max(0.05, deadline - time.monotonic())
+        url = f"http://{self.topology['host']}:{self.topology['port']}" \
+              f"/collections/{self.topology['collection']}/points/search"
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=remaining) as resp:
+            return json.loads(resp.read().decode())["result"]
+
+    def _to_memory(self, scored: dict) -> dict:
+        payload = scored.get("payload") or {}
+        mem: dict[str, Any] = {
+            "id": scored["id"],
+            "memory": payload.get("data", ""),
+            "hash": payload.get("hash"),
+            "created_at": payload.get("created_at"),
+            "updated_at": payload.get("updated_at"),
+            "score": scored["score"],
+        }
+        for key in _PROMOTED_KEYS:
+            if key in payload:
+                mem[key] = payload[key]
+        extra = {k: v for k, v in payload.items()
+                 if k not in _CORE_KEYS and k not in _PROMOTED_KEYS}
+        if extra:
+            mem["metadata"] = extra
+        return mem
+
+    def search(self, query: str, *, filters: dict, limit: int,
+               threshold: float = 0.1) -> list[dict]:
+        """Hybrid retrieval mirroring ``Memory._search_vector_store``.
+
+        Returns memory dicts (id/memory/score/metadata/...), already threshold-gated and
+        top-k'd by the *hybrid* score. Graceful degrade: any transport error -> [].
+        """
+        deadline = time.monotonic() + self.timeout
+        try:
+            self._load_models()
+            flt = build_qdrant_filter(filters)
+            internal = max(limit * 4, 60)
+            dense_vec = self._embed_dense(query)
+            sem = self._rest(
+                {"vector": dense_vec, "filter": flt, "limit": internal, "with_payload": True},
+                deadline,
+            )
+            semantic_results = [{"id": str(p["id"]), "score": p["score"],
+                                 "payload": p.get("payload")} for p in sem]
+
+            bm25_scores: dict[str, float] = {}
+            try:
+                sparse_vec = self._embed_sparse(query)
+                kw = self._rest(
+                    {"vector": {"name": "bm25", "vector": sparse_vec},
+                     "filter": flt, "limit": internal, "with_payload": True},
+                    deadline,
+                )
+                mid, steep = get_bm25_params(len(query.split()))
+                for p in kw:
+                    if p.get("score") and p["score"] > 0:
+                        bm25_scores[str(p["id"])] = normalize_bm25(p["score"], mid, steep)
+            except Exception:
+                bm25_scores = {}  # keyword leg optional
+
+            scored = score_and_rank(semantic_results, bm25_scores=bm25_scores,
+                                    threshold=threshold, top_k=limit)
+            return [self._to_memory(s) for s in scored]
+        except Exception:
+            return []
