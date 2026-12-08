@@ -2,10 +2,10 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
-**Updated:** 2026-12-08 (session 5)
-**Current step:** 12 COMPLETE — install/uninstall + conformance harness (TC-INS-01..06) — 12 new tests green (full suite 258 passed, 1 skipped LLM-gated)
-**Next step:** 13 — fault + perf + eval harness + mini-eval (TC-FLT, TC-PER, TC-EVL)
-**Last commit:** 4d0936c `feat(step12): install/uninstall + conformance harness (DESIGN 17/18)`
+**Updated:** 2026-12-08 (session 5 — ALL 14 BUILD STEPS COMPLETE)
+**Current step:** 14 COMPLETE (mechanism) — stage-3 eval gate + package CLI (TC-BKF-10, TC-EVL-04) — full suite 282 passed, 2 skipped (both LLM-gated). ALL 8 conformance groups green (install/smoke/net/dedupe/fault/perf/mini/eval).
+**Next step:** NONE — all 14 build steps done. Remaining is the USER-DRIVEN stage-3 production run: start the LLM (:3030), author `tests/eval/questions/full50.jsonl` (50 questions over the real 177-session corpus), then `python -m mem0_adapter eval --questions tests/eval/questions/full50.jsonl --scope <scratch-uid>` (or run `pytest tests/eval/test_full_eval_gate.py`). The gate test skips until those prerequisites exist.
+**Last commit:** eb20f0b `feat(step14): stage-3 eval gate + package CLI (DESIGN 15/18, SPEC 7 stage 3)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -27,8 +27,8 @@
 | 10 | dedupe post-pass (TC-DDP) | DONE 2026-12-08 (13 tests green; commits 814aaff, eab4684) |
 | 11 | backfill driver, both parsers (TC-BKF) | DONE 2026-12-08 (10 tests green; commits 868e83b, d58e9a0) |
 | 12 | install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS) | DONE 2026-12-08 (12 tests green; commits a1abcf9, 4d0936c) |
-| 13 | fault + perf + eval harness + mini-eval (TC-FLT, TC-PER, TC-EVL) | NOT STARTED |
-| 14 | full backfill 33+144 + 50-question eval gate (TC-BKF, TC-EVL) | NOT STARTED |
+| 13 | fault + perf + eval harness + mini-eval (TC-FLT, TC-PER, TC-EVL) | DONE 2026-12-08 (22 tests green; commits e10adfe, 60ce09b) |
+| 14 | full backfill 33+144 + 50-question eval gate (TC-BKF, TC-EVL) | DONE (mechanism) 2026-12-08 (commits e10adfe, 60ce09b, eb20f0b). Stage-3 gate wired + skips until LLM up + full50.jsonl authored — the actual run is user-driven. |
 
 ## Verification items (SPEC §9) — record each result ONCE, never re-verify
 
@@ -47,7 +47,28 @@
 
 ## Next action
 
-Step 13: fault + perf + eval harness + mini-eval (DESIGN §18, TEST-PLAN §19/§20/§22; TC-FLT, TC-PER, TC-EVL). Create `tests/fault/` (Qdrant/LLM refused drills — bind an ephemeral port as a fake refused endpoint, never external net), `tests/perf/` (TC-PER-01..05 latency budgets: first-prompt cold ≤1.5s, no-op ≤150ms zero heavy imports, capture enqueue ≤100ms, bridge ≤500ms, backfill throughput report), `tests/eval/` (question files `tests/eval/questions/*.jsonl` schema {id,question,expected_keywords,expected_session_id,project,scenario}; runner computing Recall@1/@5, session-ID accuracy, keyword hit-rate, latency; TC-EVL-01 schema, TC-EVL-02 metrics math unit, TC-EVL-03 mini-eval 10-20q on 33-session corpus). Wire groups into `run_conformance.py` GROUPS (fault/perf/mini already point at tests/fault|perf|eval — create those dirs). LLM down → eval recall uses cold path (Qdrant+fastembed) with infer=False seeds; author mini questions against scratch-captured fixtures, not the real frank corpus.
+**All 14 build steps are complete.** The adapter is fully implemented and every offline-testable gate is green (282 passed / 2 LLM-gated skips; all 8 conformance groups pass; sync_core --check/--audit clean; fork clean).
+
+The only remaining work is the **user-driven stage-3 production run** (SPEC §7 stage 3), which cannot be done unattended because it (a) needs the local LLM at `127.0.0.1:3030` started — KICKOFF forbids starting Unsloth Studio unattended — and (b) reads the user's real 177-session corpus. To run it:
+1. Start the LLM (`:3030`).
+2. Author `tests/eval/questions/full50.jsonl` — 50 questions over the real corpus, schema `{id,question,expected_keywords[],expected_session_id,project,scenario}` (see `tests/eval/questions/mini.jsonl` for the format; the schema validator in `eval.load_questions` enforces it).
+3. Run the gate: `python -m mem0_adapter eval --questions tests/eval/questions/full50.jsonl --scope <scratch-user-id> --min-recall5 0.85 --min-sid-acc 0.95` (exit 0 = pass), or `pytest tests/eval/test_full_eval_gate.py` (auto-skips until LLM up + the file exists; it backfills into a scratch scope + isolated data dir, never the real `frank` scope).
+4. Model comparison (TC-EVL-05): `eval.compare_reports({name: run_eval(...) for ...})` over two model configs.
+
+## Step-14 facts worth carrying
+
+- `eval.py` gained `live_search_fn(cfg, *, scope, top_k=5)` (injects the stack path for fastembed, warms the searcher, returns a `search_fn(question, project)`) and a `main()` CLI: `--questions --scope --top-k --min-recall5 --min-sid-acc --model`. Prints aggregate + gate dict; exit 0 iff recall@5 ≥ min AND sid-acc ≥ min. Verified end-to-end on a scratch corpus (recall@5=1.0, rc=0).
+- `__main__.py`: `python -m mem0_adapter {backfill|eval|install|bridge|conversation-mcp} [args]` dispatches to each module's `main(rest)`. Unknown verb → exit 2. The exact command forms in DESIGN docs now work verbatim.
+- TC-BKF-10 dry-run: `run_backfill(..., dry_run=True)` returns candidates but adds nothing (0 LLM calls, no registry rows). Real-corpus dry-run found 34 session-state dirs.
+- TC-EVL-04 stage-3 gate = `tests/eval/test_full_eval_gate.py`, `pytest.mark.skipif(not (LLM_UP and QDRANT_UP and full50.jsonl.is_file()))`. Backfills sessions+chatsessions into a scratch uid under an isolated data dir, runs the 50 questions, asserts recall@5≥0.85 + sid_acc≥0.95. Skips loudly until prerequisites exist (LLM down in this env).
+- `run_conformance.py` GROUPS now all resolve to real dirs: install/smoke/net/dedupe/fault/perf/mini/eval — all 8 verified green.
+
+## Step-13 facts worth carrying
+
+- `eval.py` (module name shadows the builtin; import as `from mem0_adapter import eval as ev` or via importlib). Pure: `load_questions` (JSONL, validates REQUIRED_FIELDS = id/question/expected_keywords[list[str]]/expected_session_id/project/scenario, rejects dup ids), `recall_at_k`, `keyword_hit_rate`, `score_answer` (session_id read from `m["session_id"]` OR `m["metadata"]["session_id"]` — recall promotes only user_id/agent_id/run_id/actor_id/role, so session_id lives in metadata), `aggregate`, `run_eval(questions, search_fn, top_k=5)`, `compare_reports`.
+- `tests/fault/test_fault_drills.py` (TC-FLT-01/06/07/08): refused-port drills (`_refused_port` bind-then-release), dispatcher subprocess exit-0 + no-Traceback, WAL busy_timeout recovery, corrupt-config exit 0, both-endpoints-down full session. Complements existing unit degrade tests (TC-REC-11, TC-DIS-10, TC-CFG-07, TC-TRA-07) — do not duplicate those.
+- `tests/perf/test_perf.py` (TC-PER-01..05): budgets measure **handler work in-process**, not interpreter startup (a fresh subprocess pays ~200ms import that is NOT part of the contract). TC-PER-02 no-op ≤150ms + zero heavy imports MUST run in a subprocess probe (other tests import fastembed/mem0) — probe times 20 in-process `dispatcher.run` calls and reports heavy modules. TC-PER-01/05 need fastembed → `swp._inject_stack_path(cfg)` first. Measured: cold recall p95=152ms, no-op well under 150ms.
+- `tests/eval/questions/mini.jsonl` = 10-question mini set (data-driven; `test_evl_01_shipped_questions_valid` validates it; `test_evl_03` loads it + seeds a scratch corpus with infer=False, recall@5=1.0).
 
 ## Step-12 facts worth carrying
 
@@ -164,3 +185,4 @@ Step 13: fault + perf + eval harness + mini-eval (DESIGN §18, TEST-PLAN §19/§
 - 2026-12-08 (9) — Step 10 done: `dedupe.py` post-pass (band 40-79 mark / 80-100 merge+tombstone), `recall.search_similar` dense-cosine, capture step 8 wiring, recall dup-mark exclusion, `registry.union_event_range` — 13 TC-DDP tests green, full suite 236 passed / 1 skipped. Key fix: age decided by registry `created_at`, not Qdrant payload. Gates OK. No V-items touched.
 - 2026-12-08 (10) — Step 11 done: `backfill.py` driver (discover sessions/chatsessions/bundle, composite-key dedup, chronological sort, per-session archive origin=backfill + index + add + registry, checkpoint after each, failure isolation, CLI) — 10 TC-BKF tests green, full suite 246 passed / 1 skipped. Added `infer` param (live tests use infer=False, LLM down). Gates OK. No V-items touched.
 - 2026-12-08 (11) — Step 12 done: `install.py` (hooks render/coverage, idempotent MCP register, config/state write, pre-flight, surgical uninstall + CLI subcommands) + `install.ps1`/`uninstall.ps1` drivers + `run_conformance.py` (--group gate + JSON report) + `docs/Installation.md` — 12 TC-INS tests green, full suite 258 passed / 1 skipped. Conformance net/install/dedupe groups verified green. LLM-down tolerated by pre-flight. Gates OK. No V-items touched.
+- 2026-12-08 (12) — Steps 13+14 done: `tests/fault` (5 TC-FLT refused-port drills), `tests/perf` (5 TC-PER budgets, in-process handler timing), `eval.py` harness + `tests/eval` (12 TC-EVL incl. mini-eval recall@5=1.0 + shipped mini.jsonl), stage-3 gate (TC-EVL-04, skips until LLM+full50) + `__main__.py` package CLI + TC-BKF-10 dry-run — full suite 282 passed / 2 LLM-gated skips. ALL 8 conformance groups green. Gates OK. No V-items touched. **All 14 build steps complete.**
