@@ -1,0 +1,2 @@
+{"id": "sf", "parentId": null, "timestamp": "2026-12-01T11:00:00.000Z", "type": "session.start", "data": {"sessionId": "22222222-2222-2222-2222-222222222222", "producer": "copilot-agent", "startTime": "2026-12-01T11:00:00.000Z", "selectedModel": "future-model", "context": {"cwd": "c:\\git\\demo"}, "newTopLevelThing": true}}
+{"id": "af", "parentId": null, "timestamp": "2026-12-01T11:00:00.000Z", "type": "assistant.message", "data": {"content": "future model output", "messageId": "mf", "model": "x", "turnId": "0", "brandNewFieldV2": {"nested": [1, 2, 3]}}}
