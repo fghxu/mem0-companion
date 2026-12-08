@@ -2,6 +2,8 @@
 
 Automatic capture + recall of Copilot sessions into a **local-only** Mem0 stack.
 
+- **End-user + support guide: [docs/User-Manual.md](docs/User-Manual.md)**
+- Install / uninstall: [docs/Installation.md](docs/Installation.md)
 - Requirements & decisions: [docs/SPEC.md](docs/SPEC.md)
 - Architecture: [docs/DESIGN.md](docs/DESIGN.md)
 - Test plan (197 TC-* cases): [docs/TEST-PLAN.md](docs/TEST-PLAN.md)

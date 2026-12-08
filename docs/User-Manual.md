@@ -1,0 +1,349 @@
+# Mem0 VS Code Copilot Adapter — User & Support Manual
+
+*Written 2026-12-08. For end users first, then a support/admin reference. If you only
+want the dependency answer, jump to [§9](#9-does-it-depend-on-the-mem0-code-do-i-need-the-repo-on-the-target-pc).*
+
+---
+
+## 1. What this is, in one paragraph
+
+Your VS Code Copilot sessions are **automatically remembered**. When a session ends, the
+adapter reads its transcript, archives it as searchable Markdown, and extracts durable
+facts ("we chose SQLite", "the user prefers uv") into a **local** Mem0 store. On your next
+session, relevant memories are injected back into the agent's context automatically, and
+you can also ask for them on demand ("what did we do last time about X?"). Nothing ever
+leaves your machine: Qdrant on `127.0.0.1:6333`, your LLM on `127.0.0.1:3030`, no cloud
+calls (enforced by an automated audit).
+
+```mermaid
+graph LR
+  A[Copilot session] -->|agentStop hook| B[dispatcher]
+  B --> C[archive: Markdown + FTS5 index]
+  B --> D[capture: extract facts via LLM]
+  D --> E[(Qdrant mem0)]
+  A -->|sessionStart / userPromptSubmitted| F[recall]
+  E --> F
+  F -->|additionalContext| A
+  C --> G[conversation MCP server]
+```
+
+Two separate MCP servers coexist and must not be confused:
+
+| Server | What it is for |
+|---|---|
+| `mem0-local` | the **pre-existing** stack server (add/search/list/update/delete memories) — the adapter never modifies it |
+| `mem0-companion` | **this adapter's** server (search/open/list *archived conversations*, trace a memory back to its session) |
+
+---
+
+## 2. Prerequisites (what must already be true)
+
+1. The **mem0 local stack** installed and running — on this PC: `C:\git\ad-hoc\mem0-install`
+   with its own `.venv` (mem0ai 2.2.1, qdrant-client, fastembed, openai, mcp), plus
+   `config.json` and `mem0_local.py`.
+2. **Qdrant** listening on `127.0.0.1:6333` (`/healthz` returns `healthz check passed`).
+   Required — install aborts without it.
+3. **An OpenAI-compatible LLM** on `127.0.0.1:3030/v1`. *Optional.* With it down, capture
+   cannot extract facts, but recall, archive, and the MCP tools all still work.
+4. Windows PowerShell 5.1 or pwsh 7.
+
+---
+
+## 3. Install / upgrade / remove
+
+```powershell
+cd C:\git\mem0-companion
+.\scripts\install.ps1 -HookCoverage medium   # add -WhatIf to preview
+```
+
+Then **reload the VS Code window** so it picks up the hooks and the `mem0-companion` MCP
+server. Full parameter reference: [Installation.md](./Installation.md).
+
+Remove it (leaves your data intact):
+
+```powershell
+.\scripts\uninstall.ps1            # -PurgeData also deletes the data dir (destructive)
+```
+
+Re-running `install.ps1` is safe and idempotent: the hooks file is only overwritten with
+`-Force`, and the MCP entry is replaced in place (a `mcp.json.mem0-companion.bak` backup is
+kept).
+
+---
+
+## 4. Using it as an end user
+
+### 4.1 Automatic recall
+Nothing to do. At session start (and on your first prompt) the adapter searches memory and
+injects a short block of relevant recollections into the agent's context, each line tagged
+with its source session and a `copilot --resume <id>` footer.
+
+### 4.2 On-demand recall
+Just ask naturally. These phrases trigger a memory search mid-session (configurable, §6.4):
+
+> `recall` · `search memory` · `search memories` · `what did we` · `last time` ·
+> `previous session` · `remember when` · `do you remember` · `memory on` · `check memory` ·
+> `research memory`
+
+### 4.3 Searching past *conversations* (not facts)
+Ask the agent to use the `mem0-companion` tools, or use them from any MCP client:
+
+| Tool | Purpose | Key arguments |
+|---|---|---|
+| `conversation_search` | full-text search over archived session text | `query` (required), `project`, `date_from`, `date_to`, `limit` (1–50) |
+| `conversation_open` | reopen an archived session as Markdown; returns the file path and a resume command | `session_id` (required), `machine` |
+| `conversation_list` | list archived sessions, newest first | `limit`, `project`, `origin` (`live`/`backfill`), `date_from`, `date_to` |
+| `memory_sources` | trace a memory id back to its session, event range, archive path | `memory_id` (required) |
+
+`conversation_open` is the **guaranteed** reopen path — it renders from the archive, so it
+works even when VS Code's own session store has been pruned.
+
+### 4.4 Importing your history (backfill)
+To teach the adapter about sessions that predate the install:
+
+```powershell
+$env:PYTHONPATH = "C:\git\mem0-companion\adapter"
+$Py = "C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe"
+
+# preview first (writes nothing)
+& $Py -m mem0_adapter backfill --source sessions --dry-run
+# then actually run (the CLI refuses to write without --yes)
+& $Py -m mem0_adapter backfill --source sessions --yes
+```
+`--source` is one of `sessions` (current Copilot session-state), `chatsessions` (older
+`workspaceStorage/*/chatSessions`), or `bundle` (an exported bundle). `--limit N` caps the
+run; it resumes from its checkpoint by default (`--no-resume` to start over).
+
+### 4.5 A reusable prompt button (optional)
+Drop this in `%APPDATA%\Code\User\prompts\recall.prompt.md`:
+
+> Search the memory store (mem0-local `search_memory`) for: $ARGUMENTS; summarize results
+> with their source sessions.
+
+---
+
+## 5. Where everything lives (quick map)
+
+| What | Path |
+|---|---|
+| Product code | `C:\git\mem0-companion\adapter\` |
+| Installers | `C:\git\mem0-companion\scripts\install.ps1`, `uninstall.ps1` |
+| **Adapter config** | **`%USERPROFILE%\.mem0\vscode-copilot-plugin\config.json`** |
+| All state/data | `%USERPROFILE%\.mem0\vscode-copilot-plugin\` |
+| Hooks wiring | `%USERPROFILE%\.copilot\hooks\mem0-adapter.json` |
+| MCP registration | `%APPDATA%\Code\User\mcp.json` |
+| Stack config (not ours) | `C:\git\ad-hoc\mem0-install\config.json` |
+
+---
+
+## 6. Support reference — files you can tweak
+
+### 6.1 The adapter config file
+**`%USERPROFILE%\.mem0\vscode-copilot-plugin\config.json`** — plain JSON, read by every
+entry point. After install it holds only what the installer set:
+
+```json
+{ "hook_coverage": "medium", "mem0_install": "C:\\git\\ad-hoc\\mem0-install", "warm_bridge": false }
+```
+
+**Any key below can be added to that file.** Precedence: built-in defaults ← `config.json`
+← environment variables (last write wins). Unknown keys are warned about but preserved,
+never dropped. A corrupt file falls back to defaults rather than crashing a hook.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mem0_install` | `C:\git\ad-hoc\mem0-install` | where the mem0 stack lives (drives `python_exe` + topology) |
+| `python_exe` | `<mem0_install>\.venv\Scripts\python.exe` | runtime used for hooks/MCP/bridge |
+| `data_dir` | `%USERPROFILE%\.mem0\vscode-copilot-plugin` | all state |
+| `user_id` | OS username, lower-cased | memory identity scope. **Never** chosen by the model |
+| `hook_coverage` | `medium` | `minimum` (sessionStart+agentStop) / `medium` (+userPromptSubmitted, preCompact) / `full` (+PostToolUse, subagents, sessionEnd) |
+| `copilot_memory` | `enabled` | master switch for the adapter's memory behaviour |
+| `search_scope` | `repo` | `repo` (this project + yours) / `dir` / `mine` (everything of yours) |
+| `top_k` | `5` | how many memories are injected |
+| `max_context_chars` | `4000` | cap on injected recall text |
+| `min_query_chars` | `20` | prompts shorter than this don't trigger a search |
+| `dedupe` | `0` | 0–100 post-pass aggressiveness: 40–79 marks duplicates, 80–100 merges + tombstones |
+| `warm_bridge` | `false` | use the warm daemon for faster first-prompt recall |
+| `bridge_port` | `8791` | loopback port for the bridge |
+| `bridge_idle_minutes` | `30` | bridge self-shutdown after idle |
+| `bridge_fallback` | `true` | fall back to the cold path if the bridge can't start |
+| `archive.enabled` / `.compress` / `.retention_days` | `true` / `false` / `null` | archive behaviour; `null` = keep forever |
+| `exclude.reasoning_text` / `.tool_results` / `.injected_spans` | `false` / `false` / `true` | what is left out of captured messages |
+| `backfill.batch_size` / `.llm_concurrency` | `1` / `1` | backfill pacing |
+| `on_demand_recall.enabled` / `.phrases` | `true` / (list in §4.2) | trigger phrases |
+
+### 6.2 Environment overrides (no file edit needed)
+- `PLUGIN_OPTION_<NAME>` or `MEM0_CODE_<NAME>` — override key `NAME` (upper-cased), e.g.
+  `MEM0_CODE_TOP_K=8`, `PLUGIN_OPTION_DEDUPE=60`.
+- `MEM0_USER_ID` — override the memory identity.
+- `MEM0_CODE_DATA_DIR` — relocate the whole data dir.
+
+### 6.3 Hooks wiring — `%USERPROFILE%\.copilot\hooks\mem0-adapter.json`
+Generated; edit only to change timeouts. Every command is
+`<python_exe> "...\dispatcher.py" <action>` and carries a `_mem0-adapter` marker so
+uninstall recognises its own file and never deletes yours. To change which events fire,
+re-run `install.ps1 -HookCoverage full -Force`.
+
+### 6.4 MCP registration — `%APPDATA%\Code\User\mcp.json`
+The adapter adds one entry under the **`servers`** key (VS Code's spelling):
+
+```json
+"mem0-companion": {
+  "command": "C:\\git\\ad-hoc\\mem0-install\\.venv\\Scripts\\python.exe",
+  "args": ["C:\\git\\mem0-companion\\adapter\\mem0_adapter\\conversation_mcp.py"]
+}
+```
+
+### 6.5 Data-dir contents (what each file is)
+```
+%USERPROFILE%\.mem0\vscode-copilot-plugin\
+  config.json          your settings (§6.1)
+  install-state.json   version + params recorded at install time
+  provenance.db        SQLite (WAL): machines, sessions, memories, dup_marks, tombstones, sync_log
+                       ← the authoritative record of what was captured and why
+  archive-index.db     SQLite FTS5 full-text index over archived conversations
+  archive\             archived sessions as Markdown (created on first capture)
+  renders\             on-demand Markdown renderings from conversation_open
+  reports\             conformance/eval JSON reports, one per run
+  logs\hooks.jsonl     every hook invocation: action + redacted payload  ← start here when debugging
+  logs\bridge.log      warm bridge lifecycle
+  evidence.sqlite3     vendored core's evidence store (not ours)
+  bridge.lock          single-instance lock for the bridge (stale locks are reclaimed)
+```
+
+### 6.6 Source transcripts the adapter reads (read-only)
+- `%USERPROFILE%\.copilot\session-state\<session_id>\events.jsonl` — current Copilot sessions
+- `%APPDATA%\Code\User\workspaceStorage\<hash>\chatSessions\*.jsonl` — older chat sessions (backfill)
+- `%APPDATA%\Code\User\workspaceStorage\<hash>\GitHub.copilot-chat\transcripts\<id>.jsonl` — transcript path passed in the hook payload
+
+### 6.7 The stack's own config (not ours — but it drives ours)
+`C:\git\ad-hoc\mem0-install\config.json` supplies the Qdrant host/port/collection and the
+embedder (`BAAI/bge-small-en-v1.5`, 384 dims). The adapter reads it at runtime
+(`recall.load_topology`) — it does **not** copy it. Its `.env` holds `MEM0_LLM_MODEL` /
+`MEM0_LLM_BASE_URL`; the API key lives in **Windows Credential Manager** (keyring service
+`mem0`, user `llm-api-key`), not in the file.
+
+---
+
+## 7. Investigating a problem
+
+### 7.1 First 5 minutes
+```powershell
+# 1. Is the stack up?
+Invoke-WebRequest -UseBasicParsing http://127.0.0.1:6333/healthz    # Qdrant (required)
+Invoke-WebRequest -UseBasicParsing http://127.0.0.1:3030/v1/models   # LLM (optional)
+
+# 2. Are the hooks firing at all? (newest lines = live traffic)
+Get-Content "$env:USERPROFILE\.mem0\vscode-copilot-plugin\logs\hooks.jsonl" -Tail 5
+
+# 3. Did anything get captured?
+#    provenance.db `sessions` / `memories` counts, and Qdrant point count:
+Invoke-WebRequest -UseBasicParsing http://127.0.0.1:6333/collections/mem0
+
+# 4. Is the MCP server alive? (expect a serverInfo line naming mem0-companion)
+'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"p","version":"0"}}}' |
+  & C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe C:\git\mem0-companion\adapter\mem0_adapter\conversation_mcp.py
+```
+
+### 7.2 Symptom table
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| No recall appears in new sessions | VS Code not reloaded after install | Reload window; confirm `mem0-companion` is under `servers` in `mcp.json` |
+| `hooks.jsonl` not growing | hooks file missing/stale, or wrong python_exe | Re-run `install.ps1 -Force`; check the command in `mem0-adapter.json` resolves |
+| Sessions archived but **no facts extracted** | LLM down at capture time | Start `:3030`; re-run capture/backfill for the affected sessions |
+| Recall finds nothing for old work | never backfilled | `python -m mem0_adapter backfill --source sessions` |
+| Backfilled memories missing in a repo | backfilled records carry **no** `project_id` | set `search_scope: "mine"` |
+| Bridge won't start / port busy | stale `bridge.lock` | it is reclaimed automatically (>60 s stale); delete `bridge.lock` if stuck |
+| First prompt feels slow | cold path (no bridge) | `-WarmBridge $true` and/or `-RegisterTask` |
+| Duplicate memories | dedupe off by default | raise `dedupe` (40–79 marks, 80–100 merges) |
+| Suspect a wrong/leaked memory | — | `memory_sources <id>` → session + event range; `provenance.db` `tombstones` |
+| Install aborts at pre-flight | Qdrant down, hooks dir missing, or vendor drift | read the `failed` list in the message; see §9 for the fork requirement |
+| Install prints a Python `>>>` banner or `JSONDecodeError` | known PS 5.1 driver bugs | already fixed (D1–D13); see [Installation-Findings.md](./Installation-Findings.md) |
+
+### 7.3 Run the test gates
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\unit -q --tb=short          # no stack needed
+.\.venv\Scripts\python.exe scripts\run_conformance.py --group install  # install logic
+.\.venv\Scripts\python.exe scripts\run_conformance.py --group smoke    # end-to-end
+```
+Groups: `install`, `smoke`, `net`, `dedupe`, `fault`, `perf`, `mini`, `eval`. Each writes a
+JSON report to `<data_dir>\reports\`.
+
+### 7.4 Safety rules support staff must respect
+- **Never** write to the real `frank` scope when probing. Use a throwaway `user_id`
+  (`smoke-probe-<ts>`) and delete by **point id** via Qdrant REST — `Memory.delete_user()`
+  does **not** exist in mem0ai 2.2.1 and `get_all()` now requires a user/agent/run filter.
+  `scratch\stack_probe.py` and `scratch\llm_roundtrip_probe.py` are the known-good patterns.
+- Baseline of the real collection on this PC: **`alex` 6, `conc` 3, `frank` 1 = 10 points.**
+- The upstream fork `C:\git\github\mem0-oss` is **read-only**; upstream code enters this repo
+  only through `scripts\sync_core.py`.
+
+---
+
+## 8. CLI verbs
+```powershell
+$env:PYTHONPATH = "C:\git\mem0-companion\adapter"
+& C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe -m mem0_adapter <verb> [args]
+```
+`backfill` · `eval` · `install <subcmd>` · `bridge` · `conversation-mcp`
+
+---
+
+## 9. Does it depend on the mem0 code? Do I need the repo on the target PC?
+
+**Short answer: you need the mem0 *stack* (installed + running). You do not need the mem0
+*repo clone* at runtime — but `install.ps1` currently asks for it, and that is a
+portability caveat, not a runtime need.**
+
+Three distinct things get confused as "the mem0 code":
+
+| Thing | Needed at **runtime**? | Needed at **install** time? |
+|---|---|---|
+| **mem0 local stack** — `C:\git\ad-hoc\mem0-install` (its `.venv` with mem0ai/qdrant-client/fastembed/openai/mcp, `config.json`, `mem0_local.py`) + Qdrant on `:6333` | **Yes, required.** The adapter deliberately reuses this venv (ADR-010, "single shared venv") instead of duplicating dependencies | **Yes** |
+| **mem0 upstream repo clone** — `C:\git\github\mem0-oss` | **No.** The 6 upstream modules it needs are already **vendored and committed** in `adapter\core\` (`memory_core`, `hook_runner`, `flush_worker`, `mcp_server`, `memory_cli`, `telemetry`; plus the generated `_harness_id.py`) with `.sync-manifest.json` pinning commit `cae3d8cd` + per-file hashes | **Yes, as written** — `install.ps1` step 1 runs `sync_core.py --check`, which rebuilds from the fork and exits 1 if it's absent (verified: `upstream source dir not found`) |
+| **repo's own test venv** — `C:\git\mem0-companion\.venv` (pytest) | No | **Yes** — the step 8 smoke gate (`run_conformance.py`) hardcodes it, and the stack venv has no pytest |
+
+So on a fresh PC you need: the mem0 stack installed and running, this repo checked out, a
+repo `.venv` with pytest, **and** (only because of the vendor-drift gate) a clone of the
+fork at the path `sync_core.py` expects.
+
+Why the gate exists: it proves the vendored `adapter\core\` still matches upstream and that
+the URL-neutralising patches still apply — i.e. it is a *supply-chain* check, run at install
+so drift fails loudly rather than silently.
+
+To install on a machine **without** the fork, either:
+```powershell
+# simplest: put the clone where the tool already looks
+git clone git@github.com:fghxu/mem0 C:\git\github\mem0-oss   # then install normally
+```
+`sync_core.py` itself accepts `--upstream D:\path\to\mem0-oss`, but **`install.ps1` does not
+expose that parameter** — it always runs `sync_core.py --check` with the built-in default
+(`C:\git\github\mem0-oss`). So on a fresh PC today, the clone must exist at that default
+path (or `DEFAULT_UPSTREAM` in `scripts\sync_core.py:33` must be edited).
+
+There is deliberately no `-SkipVendorCheck` switch: DESIGN §17 step 3 requires the check to
+"fail loudly on drift", so bypassing it would be a design deviation and should be an
+explicit decision. If supporting other machines becomes routine, the clean change is to add
+a `-Mem0Upstream` parameter to `install.ps1` that forwards to `--upstream` — that keeps the
+drift guarantee while removing the hardcoded path.
+
+Also worth knowing: the adapter's own package is **Python 3.11 stdlib only**
+(`adapter\requirements.txt` says so) — every third-party import (`mem0`, `mem0_local`,
+`fastembed`) is reached through the stack venv, either directly (hooks/MCP/bridge run on
+that venv) or via `local_swap._inject_stack_path`, which prepends the stack root and its
+site-packages to `sys.path`. That is why changing `-Mem0Install` is a one-parameter move
+rather than a re-vendoring exercise.
+
+---
+
+## 10. Known limitations
+- Capture happens at **session end** (`agentStop`) or pre-compact — a crashed session may
+  not be captured until the next `flush`.
+- Backfilled records have no `project_id`, so repo-scoped recall won't surface them.
+- spaCy is not installed in the stack venv, so lemma-based BM25 scoring is semantic+BM25
+  only (parity with the stack, not a defect).
+- Stage-3 eval (50-question set over the full corpus) is not yet authored; the gate test
+  skips until it exists.
+- Windows PowerShell 5.1 has several native-argument quoting traps; the install drivers are
+  now verified on both 5.1 and pwsh 7 (see [Installation-Findings.md](./Installation-Findings.md)).
