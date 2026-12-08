@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 3)
-**Current step:** 1 COMPLETE — repo skeleton + `adapter\mem0_adapter\config.py` (43 TC-CFG tests green)
-**Next step:** 2 — `scripts\sync_core.py` vendoring + patch + static audit (TC-VEN-*, TC-NET-01/02)
-**Last commit:** 8c63dd0 `feat: config load/merge/precedence with validation (TC-CFG-01..10)`
+**Current step:** 2 COMPLETE — vendoring pipeline + local_swap bindings (24 tests green)
+**Next step:** 3 — transcript parser + normalizer (TC-TRA-*, TC-PAR-*, TC-NRM-*)
+**Last commit:** c6f7be5 `feat: sync_core vendoring + patch pipeline, local_swap bindings`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -16,7 +16,7 @@
 | # | Step | Status |
 |---|---|---|
 | 1 | repo skeleton + `mem0_adapter\config.py` (TC-CFG) | DONE 2026-12-08 (43 tests green; commits 8696143, 8c63dd0) |
-| 2 | `scripts\sync_core.py` vendoring + patch + audit (TC-VEN, TC-NET-01/02) | NOT STARTED |
+| 2 | `scripts\sync_core.py` vendoring + patch + audit (TC-VEN, TC-NET-01/02) | DONE 2026-12-08 (24 tests green; commits 9c900dd, c6f7be5) |
 | 3 | transcript parser + normalizer (TC-TRA, TC-PAR, TC-NRM) | NOT STARTED |
 | 4 | archive + provenance registry (TC-ARC, TC-PRV) | NOT STARTED |
 | 5 | local_swap + capture pipeline (TC-SWP, TC-CAP) | NOT STARTED |
@@ -47,7 +47,15 @@
 
 ## Next action
 
-Step 2: `scripts\sync_core.py` — vendor `C:\git\github\mem0-oss\integrations\agent-plugin-core\python` → `adapter\core\`, append the two patch blocks (DESIGN §4 lines ~186–208), generate `_harness_id.py`, static no-cloud audit; `--check` = drift mode. Read DESIGN §4 + §5.1, TEST-PLAN §2 (TC-VEN) + §3 (TC-NET). Tests first (red), then implement, then commit.
+Step 3: `adapter\mem0_adapter\transcript.py` + `parsers\copilot_events.py` + `normalizer.py`. Read DESIGN §7 (lines ~378–408) + §8 (~409–428), TEST-PLAN §4 TC-TRA (~line 71), §5 TC-PAR, §6 TC-NRM. Build fixtures in `tests\fixtures\` from the *shapes* in SPEC §5.2 (never paste real transcripts). Tests first (red) → implement → commit per green.
+
+## Step-2 facts worth carrying
+
+- `adapter\core\` is committed generated output. Regenerate only via `.\.venv\Scripts\python.exe scripts\sync_core.py`; `--check` = drift gate, `--audit` = no-cloud gate.
+- Upstream @ `cae3d8cd` has 3 cloud URL literals; `URL_NEUTRALIZATIONS` in sync_core.py rewrites them (fails loudly if upstream drifts). See the dated note in DESIGN §4.
+- `local_flush_session` / `local_search_memories` / `_local_forget_repo` are **degrade stubs** until step 5 (TC-SWP-*, TC-CAP-*).
+- `flush_session` is reached through `memory_core.checkpoint_session`'s globals, not a `hook_runner` import (dated note in TEST-PLAN §2).
+- Vendored modules import each other flat (`import telemetry`, `from memory_core import …`) → tests must put `adapter\core` AND `adapter` on `sys.path`.
 
 ## Session notes (append-only)
 
