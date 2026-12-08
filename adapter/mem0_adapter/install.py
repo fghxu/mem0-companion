@@ -1,0 +1,297 @@
+"""Install/uninstall logic (DESIGN §17) — the testable core behind install.ps1.
+
+PowerShell drives the flow (params, task registration, elevation), but every decision
+that must be correct — hooks rendering, idempotent MCP registration, surgical uninstall,
+pre-flight checks — lives here as pure, unit-testable functions. install.ps1 calls
+``python -m mem0_adapter.install <subcommand>`` so the same code is exercised by the
+conformance harness (TC-INS-*).
+
+The rendered hooks file carries a ``_mem0-adapter`` marker key; uninstall removes the
+file ONLY when that marker matches (TC-INS-04/05), so a user's own hooks files are never
+touched.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+MARKER_KEY = "_mem0-adapter"
+MARKER = {"managed_by": "mem0-vscode-copilot-adapter", "version": 1}
+
+TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "hooks" / "hooks.json.template"
+
+# coverage -> which event pairs to render (DESIGN §6.1)
+_COVERAGE_EVENTS = {
+    "minimum": [
+        ("sessionStart", "SessionStart", "session-start", 6),
+        ("agentStop", "Stop", "stop", 3),
+    ],
+    "medium": [
+        ("sessionStart", "SessionStart", "session-start", 6),
+        ("userPromptSubmitted", "UserPromptSubmit", "user-prompt", 6),
+        ("agentStop", "Stop", "stop", 3),
+        ("preCompact", "PreCompact", "flush --reason pre-compact", 3),
+    ],
+    "full": [
+        ("sessionStart", "SessionStart", "session-start", 6),
+        ("userPromptSubmitted", "UserPromptSubmit", "user-prompt", 6),
+        ("PostToolUse", "postToolUse", "post-tool-use", 3),
+        ("SubagentStart", "subagentStart", "subagent-start", 3),
+        ("SubagentStop", "subagentStop", "subagent-stop", 3),
+        ("agentStop", "Stop", "stop", 3),
+        ("preCompact", "PreCompact", "flush --reason pre-compact", 3),
+        ("sessionEnd", "SessionEnd", "session-end", 3),
+    ],
+}
+
+
+def _log(msg: str) -> None:
+    print(f"[mem0-adapter] install: {msg}", file=sys.stderr)
+
+
+# ----------------------------------------------------------------- hooks rendering
+
+
+def render_hooks(python_exe: str, dispatcher_path: str, coverage: str = "medium") -> dict:
+    """Render the hooks.json object for the chosen coverage (both dialects)."""
+    if coverage not in _COVERAGE_EVENTS:
+        raise ValueError(f"unknown hook_coverage {coverage!r}")
+    hooks: dict[str, Any] = {}
+    for camel, pascal, action, timeout in _COVERAGE_EVENTS[coverage]:
+        cmd = f'{python_exe} "{dispatcher_path}" {action}'
+        entry = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
+        hooks[camel] = entry
+        hooks[pascal] = entry
+    return {
+        MARKER_KEY: MARKER,
+        "version": 1,
+        "hooks": hooks,
+    }
+
+
+def write_hooks_file(target: Path, obj: dict, *, force: bool = False) -> dict:
+    """Write the rendered hooks file. Refuse to overwrite a *different* managed file
+    without ``force`` (DESIGN §17 step 5). A non-managed file is never overwritten."""
+    target = Path(target)
+    if target.is_file():
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = None
+        if existing is not None and MARKER_KEY not in existing:
+            return {"status": "refused", "reason": "not-managed",
+                    "path": str(target)}  # a user's own file -> never touch
+        if existing != obj and not force:
+            return {"status": "refused", "reason": "exists-differs",
+                    "path": str(target)}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+    return {"status": "written", "path": str(target)}
+
+
+# ----------------------------------------------------------------- MCP registration
+
+
+def register_mcp(mcp_json_path: Path, server_name: str, server_entry: dict,
+                 *, backup: bool = True) -> dict:
+    """Idempotently add/replace ``server_name`` in an mcp.json ``mcpServers`` map.
+
+    Never duplicates the entry; leaves every other server (e.g. ``mem0-local``) byte-
+    identical in meaning (TC-INS-01/05). Backs up to ``<path>.<server_name>.bak``.
+    """
+    mcp_json_path = Path(mcp_json_path)
+    if mcp_json_path.is_file():
+        try:
+            data = json.loads(mcp_json_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            return {"status": "error", "reason": f"mcp.json unparseable: {exc}"}
+    else:
+        data = {}
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        return {"status": "error", "reason": "mcpServers is not an object"}
+
+    changed = servers.get(server_name) != server_entry
+    if backup and mcp_json_path.is_file():
+        shutil.copy2(mcp_json_path, mcp_json_path.with_suffix(
+            mcp_json_path.suffix + f".{server_name}.bak"))
+    servers[server_name] = server_entry
+    mcp_json_path.parent.mkdir(parents=True, exist_ok=True)
+    mcp_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return {"status": "added" if changed else "unchanged", "path": str(mcp_json_path)}
+
+
+def unregister_mcp(mcp_json_path: Path, server_name: str) -> dict:
+    """Remove only ``server_name`` from mcp.json; leave other servers untouched."""
+    mcp_json_path = Path(mcp_json_path)
+    if not mcp_json_path.is_file():
+        return {"status": "absent"}
+    try:
+        data = json.loads(mcp_json_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return {"status": "error", "reason": f"mcp.json unparseable: {exc}"}
+    servers = data.get("mcpServers") or {}
+    removed = servers.pop(server_name, None) is not None
+    if removed:
+        mcp_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return {"status": "removed" if removed else "absent"}
+
+
+# ----------------------------------------------------------------- config write
+
+
+def write_config(data_dir: Path, params: dict) -> dict:
+    """Write ``<data_dir>\\config.json`` from install params (DESIGN §17 step 4)."""
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / "config.json"
+    path.write_text(json.dumps(params, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {"status": "written", "path": str(path)}
+
+
+# ----------------------------------------------------------------- pre-flight
+
+
+def pre_flight(*, qdrant_ok: bool, llm_ok: bool, venv_import_ok: bool,
+               hooks_dir_ok: bool, vendor_check_ok: bool, llm_required: bool = True) -> dict:
+    """Aggregate pre-flight results. Any hard failure -> ok=False (install aborts before
+    writing anything, TC-INS-02). ``llm_required=False`` lets an LLM-down env proceed
+    (recall/capture degrade gracefully; only extraction is unavailable)."""
+    checks = {
+        "qdrant": qdrant_ok,
+        "llm": llm_ok,
+        "venv_import": venv_import_ok,
+        "hooks_dir": hooks_dir_ok,
+        "vendor_check": vendor_check_ok,
+    }
+    hard = [k for k, v in checks.items()
+            if not v and not (k == "llm" and not llm_required)]
+    return {"ok": not hard, "checks": checks, "failed": hard}
+
+
+# ----------------------------------------------------------------- install-state
+
+
+def write_install_state(data_dir: Path, *, version: str, params: dict) -> dict:
+    path = Path(data_dir) / "install-state.json"
+    from datetime import datetime, timezone
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "version": version,
+        "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "params": params,
+    }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {"status": "written", "path": str(path)}
+
+
+# ----------------------------------------------------------------- uninstall
+
+
+def uninstall(*, hooks_file: Path, mcp_json: Path, server_name: str = "mem0-companion",
+              data_dir: Path | None = None, purge_data: bool = False) -> dict:
+    """Remove exactly what install wrote (DESIGN §17). Never touches the data dir
+    unless ``purge_data`` (which still requires an explicit confirmation upstream)."""
+    result: dict[str, Any] = {"removed": [], "skipped": []}
+
+    hooks_file = Path(hooks_file)
+    if hooks_file.is_file():
+        try:
+            obj = json.loads(hooks_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            obj = None
+        if obj is not None and obj.get(MARKER_KEY) == MARKER:
+            hooks_file.unlink()
+            result["removed"].append(str(hooks_file))
+        else:
+            result["skipped"].append({"path": str(hooks_file), "reason": "not-managed"})
+
+    r = unregister_mcp(mcp_json, server_name)
+    result["mcp"] = r
+
+    if data_dir is not None and purge_data:
+        shutil.rmtree(Path(data_dir), ignore_errors=True)
+        result["removed"].append(str(data_dir))
+    elif data_dir is not None:
+        result["skipped"].append({"path": str(data_dir), "reason": "data-preserved"})
+    return result
+
+
+# ----------------------------------------------------------------- CLI (drives install.ps1)
+
+
+def _bool(v: str) -> bool:
+    return str(v).strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="mem0_adapter install")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("pre-flight")
+    p.add_argument("--qdrant"); p.add_argument("--llm"); p.add_argument("--venv")
+    p.add_argument("--hooks-dir"); p.add_argument("--vendor")
+    p.add_argument("--llm-required", default="true")
+
+    p = sub.add_parser("render-write")
+    p.add_argument("--python", required=True); p.add_argument("--dispatcher", required=True)
+    p.add_argument("--coverage", default="medium"); p.add_argument("--target", required=True)
+    p.add_argument("--force", default="false")
+
+    p = sub.add_parser("register-mcp")
+    p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
+    p.add_argument("--entry", required=True)
+
+    p = sub.add_parser("unregister-mcp")
+    p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
+
+    p = sub.add_parser("write-config")
+    p.add_argument("--data-dir", required=True); p.add_argument("--params", required=True)
+
+    p = sub.add_parser("write-state")
+    p.add_argument("--data-dir", required=True); p.add_argument("--version", required=True)
+    p.add_argument("--params", required=True)
+
+    p = sub.add_parser("uninstall")
+    p.add_argument("--hooks-file", required=True); p.add_argument("--mcp-json", required=True)
+    p.add_argument("--name", default="mem0-companion")
+    p.add_argument("--data-dir"); p.add_argument("--purge-data", default="false")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "pre-flight":
+        res = pre_flight(qdrant_ok=_bool(args.qdrant), llm_ok=_bool(args.llm),
+                         venv_import_ok=_bool(args.venv), hooks_dir_ok=_bool(args.hooks_dir),
+                         vendor_check_ok=_bool(args.vendor),
+                         llm_required=_bool(args.llm_required))
+    elif args.cmd == "render-write":
+        obj = render_hooks(args.python, args.dispatcher, coverage=args.coverage)
+        res = write_hooks_file(Path(args.target), obj, force=_bool(args.force))
+    elif args.cmd == "register-mcp":
+        res = register_mcp(Path(args.mcp_json), args.name, json.loads(args.entry))
+    elif args.cmd == "unregister-mcp":
+        res = unregister_mcp(Path(args.mcp_json), args.name)
+    elif args.cmd == "write-config":
+        res = write_config(Path(args.data_dir), json.loads(args.params))
+    elif args.cmd == "write-state":
+        res = write_install_state(Path(args.data_dir), version=args.version,
+                                  params=json.loads(args.params))
+    elif args.cmd == "uninstall":
+        res = uninstall(hooks_file=Path(args.hooks_file), mcp_json=Path(args.mcp_json),
+                        server_name=args.name,
+                        data_dir=Path(args.data_dir) if args.data_dir else None,
+                        purge_data=_bool(args.purge_data))
+    else:  # pragma: no cover
+        ap.error("unknown command")
+
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 0 if res.get("status") != "error" and res.get("ok", True) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
