@@ -210,6 +210,17 @@ POSTHOG_BATCH_URL = "http://127.0.0.1:1/"
 
 **Static no-cloud audit** (step 5, also run by conformance): scan every `*.py` under `adapter\` for string-literal URLs (`https?://…`); every match must have host in {`127.0.0.1`, `localhost`}; additionally assert the literal `api.mem0.ai` does not occur outside comments. `sync_core.py --check` re-runs the whole pipeline into a temp dir and diffs against `adapter\core\` (drift detection, mirroring upstream `build.py --check`).
 
+> **Note 2026-12-08 (step 2 implementation):** the audit as written is unsatisfiable against the
+> upstream sources as they exist at `cae3d8cd` — the vendored files themselves carry the literals
+> `DEFAULT_API_URL = "https://api.mem0.ai"` (memory_core.py:31) and the two PostHog URLs
+> (telemetry.py:95-96). Resolution implemented in `scripts\sync_core.py`: an explicit,
+> reviewable **URL-neutralization table** (`URL_NEUTRALIZATIONS`) rewrites exactly those three
+> literals to `http://127.0.0.1:1/…` during vendoring (pipeline step 3), and the audit then runs
+> over the *generated* tree. Behaviorally the rewrite is redundant (the appended telemetry block
+> re-binds the same constants, and `local_swap` replaces every caller of `DEFAULT_API_URL`), but it
+> keeps TC-NET-01 a true static gate. If upstream changes those lines, `sync_core.py` fails loudly
+> rather than silently skipping the substitution.
+
 **Upstream updates:** pull `mem0ai/mem0` into the fork (`C:\git\github\mem0-oss`; origin is `git@github.com:fghxu/mem0` — add an `upstream` remote pointing at `mem0ai/mem0` once, then `git pull upstream main`) → re-run `sync_core.py` → review the (small) diff of vendored files → run conformance. Upstream changes to `flush_session`/`search_memories` signatures are absorbed by `local_swap` version checks (see §5.9).
 
 ---

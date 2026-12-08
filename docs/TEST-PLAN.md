@@ -36,6 +36,12 @@ Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `
 | TC-VEN-02 | Patch block appended once | unit | `memory_core.py` contains exactly one `BEGIN LOCAL-SWAP PATCH` marker; re-run sync → still one |
 | TC-VEN-03 | Patched bindings visible | unit | `import memory_core; memory_core.api_key() == "local-stack"`; `memory_core.search_memories.__module__` starts `mem0_adapter` |
 | TC-VEN-04 | Consumers bind patched names | unit | `import hook_runner` **after** `memory_core` → `hook_runner.search_memories is memory_core.search_memories` (patched) |
+
+> **Note 2026-12-08 (step 2 implementation):** upstream `hook_runner` does **not** import
+> `flush_session` — it imports `checkpoint_session`, which calls `flush_session` through
+> `memory_core`'s module globals. So the flush path is patched via global lookup, not a consumer
+> binding. TC-VEN-04 asserts both halves: `hook_runner.search_memories`/`api_key` identity, and
+> `memory_core.checkpoint_session.__globals__["flush_session"] is memory_core.flush_session`.
 | TC-VEN-05 | Worker process patched too | integration | Run `python adapter/core/flush_worker.py <handoff>` standalone → log shows local path, no URL fetch |
 | TC-VEN-06 | Drift check | integration | Mutate a vendored file → `sync_core.py --check` exits non-zero with the differing file listed |
 | TC-VEN-07 | Upstream-drift guard | unit | Delete `flush_session` from a fixture copy of memory_core → import raises `LocalSwapError` |
