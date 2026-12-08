@@ -35,6 +35,7 @@ import memory_core
 from memory_core import bounded
 
 from mem0_adapter import recall as _recall
+from mem0_adapter import trigger
 from mem0_adapter.config import load_config_safe
 
 # The §6.2 output contract lives in recall.format_recall (single source of truth).
@@ -122,20 +123,11 @@ def _default_search(store, repo, session_id, query, *, cfg):
     )
 
 
-def _trigger_match(prompt: str, cfg) -> bool:
-    rx = cfg.trigger_regex()
-    return bool(rx and rx.search(prompt))
-
-
 def _handle_user_prompt(store, payload, cfg, search_fn, *, dialect: str = "copilot") -> dict | None:
     repo, session_id, prompt, is_first = memory_core.record_user_prompt(store, payload)
-    query: str | None = None
-    if is_first and len(prompt) >= max(cfg.min_query_chars, 1):
-        query = prompt
-    elif not is_first and _trigger_match(prompt, cfg):
-        query = prompt
-    if query is None:
+    if not trigger.should_search(prompt, is_first=is_first, cfg=cfg):
         return None
+    query = prompt
     result = search_fn(store, repo, session_id, bounded(query, 6000), cfg=cfg)
     memories = getattr(result, "memories", None) or []
     if not memories:
