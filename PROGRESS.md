@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 5)
-**Current step:** 11 COMPLETE — backfill driver, both parsers (TC-BKF-01..09) — 10 new tests green (full suite 246 passed, 1 skipped LLM-gated)
-**Next step:** 12 — install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS)
-**Last commit:** d58e9a0 `feat(step11): backfill driver (DESIGN 15, ADR-011)`
+**Current step:** 12 COMPLETE — install/uninstall + conformance harness (TC-INS-01..06) — 12 new tests green (full suite 258 passed, 1 skipped LLM-gated)
+**Next step:** 13 — fault + perf + eval harness + mini-eval (TC-FLT, TC-PER, TC-EVL)
+**Last commit:** 4d0936c `feat(step12): install/uninstall + conformance harness (DESIGN 17/18)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -26,7 +26,7 @@
 | 9 | warm bridge (TC-BRG) | DONE 2026-12-08 (17 tests green; commits ea0ef10, e634d83) |
 | 10 | dedupe post-pass (TC-DDP) | DONE 2026-12-08 (13 tests green; commits 814aaff, eab4684) |
 | 11 | backfill driver, both parsers (TC-BKF) | DONE 2026-12-08 (10 tests green; commits 868e83b, d58e9a0) |
-| 12 | install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS) | NOT STARTED |
+| 12 | install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS) | DONE 2026-12-08 (12 tests green; commits a1abcf9, 4d0936c) |
 | 13 | fault + perf + eval harness + mini-eval (TC-FLT, TC-PER, TC-EVL) | NOT STARTED |
 | 14 | full backfill 33+144 + 50-question eval gate (TC-BKF, TC-EVL) | NOT STARTED |
 
@@ -47,7 +47,16 @@
 
 ## Next action
 
-Step 12: install.ps1 + Installation.md + uninstall.ps1 + run_conformance.py (DESIGN §17/§18, TC-INS). Read DESIGN §17 (install steps 1-9) + §18 (conformance groups) + TEST-PLAN §19 (TC-INS). `scripts/install.ps1` params `-InstallRoot -DataDir -Mem0Install -HookCoverage -WarmBridge -RegisterTask -WhatIf`; pre-flight (qdrant /healthz, LLM /v1/models, venv imports mem0_local, hooks dir), `sync_core --check`, write config.json, render hooks.json.template→`~\.copilot\hooks\mem0-adapter.json` (refuse overwrite w/o -Force), register `mem0-companion` in Code User mcp.json (idempotent + .bak), optional bridge task, smoke `run_conformance.py --group install`, write install-state.json. `uninstall.ps1` removes hooks (marker match only) + MCP entry + bridge task, never touches DataDir. `scripts/run_conformance.py --group {install,smoke,eval,mini,fault,net,perf,dedupe}` → JSON report at `<DataDir>\reports\<ts>.json`, exit code = gate. NOTE: LLM (:3030) is DOWN in this env — install pre-flight + smoke must degrade/skip LLM steps, not hard-fail; keep the network-block audit green.
+Step 13: fault + perf + eval harness + mini-eval (DESIGN §18, TEST-PLAN §19/§20/§22; TC-FLT, TC-PER, TC-EVL). Create `tests/fault/` (Qdrant/LLM refused drills — bind an ephemeral port as a fake refused endpoint, never external net), `tests/perf/` (TC-PER-01..05 latency budgets: first-prompt cold ≤1.5s, no-op ≤150ms zero heavy imports, capture enqueue ≤100ms, bridge ≤500ms, backfill throughput report), `tests/eval/` (question files `tests/eval/questions/*.jsonl` schema {id,question,expected_keywords,expected_session_id,project,scenario}; runner computing Recall@1/@5, session-ID accuracy, keyword hit-rate, latency; TC-EVL-01 schema, TC-EVL-02 metrics math unit, TC-EVL-03 mini-eval 10-20q on 33-session corpus). Wire groups into `run_conformance.py` GROUPS (fault/perf/mini already point at tests/fault|perf|eval — create those dirs). LLM down → eval recall uses cold path (Qdrant+fastembed) with infer=False seeds; author mini questions against scratch-captured fixtures, not the real frank corpus.
+
+## Step-12 facts worth carrying
+
+- `install.py` = testable install core; `install.ps1`/`uninstall.ps1` are thin drivers calling `python -m mem0_adapter.install <subcmd>`. Subcommands: `pre-flight --qdrant --llm --venv --hooks-dir --vendor --llm-required`, `render-write --python --dispatcher --coverage --target --force`, `register-mcp --mcp-json --name --entry`, `unregister-mcp`, `write-config --data-dir --params`, `write-state --data-dir --version --params`, `uninstall --hooks-file --mcp-json --name --data-dir --purge-data`. Each prints a JSON result; exit 0 unless status=error/ok=false.
+- Hooks render: `_COVERAGE_EVENTS` minimum=2 pairs(4 keys), medium=4 pairs(8 keys), full=8 pairs(16 keys). Rendered object carries `MARKER_KEY="_mem0-adapter"` → `MARKER={managed_by,version:1}`. `write_hooks_file` refuses a non-managed file (no marker) ALWAYS, and a differing managed file without `force`.
+- MCP register: idempotent add/replace of `mcpServers[name]`, backup `<path>.<name>.bak`, other servers (mem0-local) untouched. `uninstall` removes hooks only if marker matches, unregisters only our server, preserves data dir unless purge_data.
+- Pre-flight: hard-fail on qdrant/venv_import/hooks_dir/vendor_check; LLM is soft (skippable via `llm_required=False`) — this env has LLM DOWN so install must not hard-fail on it.
+- `run_conformance.py --group {install,smoke,net,dedupe,fault,perf,mini,eval}` → runs pytest selectors (GROUPS map) + inline audits (`sync_core --audit` for net/install, `--check` vendor for most), writes `<data>\reports\<ts>-<group>.json`, exit code = gate. Verified green: net, install, dedupe. fault/perf/mini/eval point at `tests/fault|perf|eval` (not yet created → report "not implemented yet").
+- TC-INS-06 doc-lint: parses `param(...)` block of install.ps1 (regex `\[.*?\]\$(\w+)`) and asserts each has a `### -Name` heading in Installation.md. Params: InstallRoot,DataDir,Mem0Install,HookCoverage,WarmBridge,RegisterTask,Force,WhatIf.
 
 ## Step-11 facts worth carrying
 
@@ -154,3 +163,4 @@ Step 12: install.ps1 + Installation.md + uninstall.ps1 + run_conformance.py (DES
 - 2026-12-08 (8) — Step 9 done: `bridge.py` warm recall bridge (stdlib HTTP on 127.0.0.1, single-instance lock + stale reclaim, idle shutdown, lazy detached spawn) + `local_swap._retrieve_hits` warm-first/cold-fallback wiring — 17 TC-BRG tests green, full suite 223 passed / 1 skipped. End-to-end smoke under stack venv (fastembed+live Qdrant) confirmed /health+/search+lock. Gates OK. No V-items touched.
 - 2026-12-08 (9) — Step 10 done: `dedupe.py` post-pass (band 40-79 mark / 80-100 merge+tombstone), `recall.search_similar` dense-cosine, capture step 8 wiring, recall dup-mark exclusion, `registry.union_event_range` — 13 TC-DDP tests green, full suite 236 passed / 1 skipped. Key fix: age decided by registry `created_at`, not Qdrant payload. Gates OK. No V-items touched.
 - 2026-12-08 (10) — Step 11 done: `backfill.py` driver (discover sessions/chatsessions/bundle, composite-key dedup, chronological sort, per-session archive origin=backfill + index + add + registry, checkpoint after each, failure isolation, CLI) — 10 TC-BKF tests green, full suite 246 passed / 1 skipped. Added `infer` param (live tests use infer=False, LLM down). Gates OK. No V-items touched.
+- 2026-12-08 (11) — Step 12 done: `install.py` (hooks render/coverage, idempotent MCP register, config/state write, pre-flight, surgical uninstall + CLI subcommands) + `install.ps1`/`uninstall.ps1` drivers + `run_conformance.py` (--group gate + JSON report) + `docs/Installation.md` — 12 TC-INS tests green, full suite 258 passed / 1 skipped. Conformance net/install/dedupe groups verified green. LLM-down tolerated by pre-flight. Gates OK. No V-items touched.
