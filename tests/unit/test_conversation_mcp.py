@@ -1,0 +1,159 @@
+"""Conversation MCP unit tests (DESIGN §14). TC-MCP-02, TC-MCP-05, TC-MCP-07.
+
+These exercise the pure JSON-RPC layer + tool dispatch against a scratch cfg/registry/
+index (no LLM, no Qdrant). The archive index is populated directly.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+for p in (ROOT / "adapter", ROOT / "adapter" / "core"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from mem0_adapter import archive_index as ai
+from mem0_adapter import conversation_mcp as mcp
+from mem0_adapter.config import load_config
+
+
+def _cfg(tmp_path):
+    return load_config(data_dir=tmp_path / "data", env={"MEM0_USER_ID": "smoke-test"})
+
+
+def _ctx(tmp_path):
+    cfg = _cfg(tmp_path)
+    idx = ai.ArchiveIndex(ai.index_path(cfg))
+    idx.upsert(session_id="s-alpha", machine=cfg.machine_id,
+               user_text="how do we configure the retry policy",
+               assistant_text="we use exponential backoff capped at five seconds",
+               origin="live", host="vscode", workspace="C:/proj/alpha", project="projA",
+               session_start="2026-01-05T00:00:00Z", archive_path="C:/arch/s-alpha")
+    idx.upsert(session_id="s-beta", machine=cfg.machine_id,
+               user_text="migrate the database to postgres",
+               assistant_text="ran the alembic migration against postgres 16",
+               origin="backfill", host="vscode", workspace="C:/proj/beta", project="projB",
+               session_start="2026-03-10T00:00:00Z", archive_path="C:/arch/s-beta")
+    from mem0_adapter.provenance import open_registry
+    reg = open_registry(cfg)
+    return mcp.ConversationContext(cfg, registry=reg, archive_index=idx)
+
+
+# ---------------------------------------------------------------- TC-MCP-02 filters
+
+
+def test_mcp_02_project_filter(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        res = mcp.call_conversation_search(ctx, {"query": "postgres", "project": "projB"})
+        assert [r["session_id"] for r in res["results"]] == ["s-beta"]
+        # wrong project -> nothing
+        res2 = mcp.call_conversation_search(ctx, {"query": "postgres", "project": "projA"})
+        assert res2["results"] == []
+    finally:
+        ctx.close()
+
+
+def test_mcp_02_date_range_filter(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        res = mcp.call_conversation_search(
+            ctx, {"query": "retry OR postgres",
+                  "date_from": "2026-02-01T00:00:00Z", "date_to": "2026-12-31T00:00:00Z"})
+        ids = {r["session_id"] for r in res["results"]}
+        assert ids == {"s-beta"}  # s-alpha (Jan) excluded by date_from
+    finally:
+        ctx.close()
+
+
+# ---------------------------------------------------------------- TC-MCP-05 missing
+
+
+def test_mcp_05_open_missing_names_archive(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        with pytest.raises(mcp.ToolInputError) as ei:
+            mcp.call_conversation_open(ctx, {"session_id": "does-not-exist"})
+        msg = str(ei.value).lower()
+        assert "archive" in msg
+    finally:
+        ctx.close()
+
+
+def test_mcp_05_missing_never_fabricates_path(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        resp = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "conversation_open",
+                        "arguments": {"session_id": "nope"}}}, ctx)
+        assert resp["result"]["isError"] is True
+        text = resp["result"]["content"][0]["text"]
+        assert "markdown_path" not in text  # never a fake path
+    finally:
+        ctx.close()
+
+
+# ---------------------------------------------------------------- TC-MCP-07 identity
+
+
+def test_mcp_07_no_user_id_argument_on_any_tool():
+    for tool in mcp.TOOL_DEFS:
+        props = set(tool["inputSchema"].get("properties", {}))
+        assert "user_id" not in props
+        assert "machine" not in props or tool["name"] == "conversation_open"
+    # conversation_search/list/memory_sources never accept a scope-choosing param
+    for tool in mcp.TOOL_DEFS:
+        if tool["name"] in ("conversation_search", "conversation_list", "memory_sources"):
+            assert "user_id" not in tool["inputSchema"]["properties"]
+            assert "machine" not in tool["inputSchema"]["properties"]
+
+
+def test_mcp_07_reads_default_to_machine(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        # seed a foreign-machine row that must NOT surface
+        ctx.archive_index.upsert(session_id="s-foreign", machine="other-pc",
+                                 user_text="postgres on the other machine",
+                                 assistant_text="postgres there too")
+        res = mcp.call_conversation_search(ctx, {"query": "postgres"})
+        assert all(r["machine"] == ctx.machine_id for r in res["results"])
+        assert "s-foreign" not in [r["session_id"] for r in res["results"]]
+    finally:
+        ctx.close()
+
+
+# ---------------------------------------------------------------- protocol plumbing
+
+
+def test_tools_list_and_initialize(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        init = mcp.handle_request({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                   "params": {"protocolVersion": "2024-11-05"}}, ctx)
+        assert init["result"]["serverInfo"]["name"] == "mem0-companion"
+        listing = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, ctx)
+        names = {t["name"] for t in listing["result"]["tools"]}
+        assert names == {"conversation_search", "conversation_open",
+                         "conversation_list", "memory_sources"}
+        assert mcp.handle_request({"method": "notifications/initialized"}, ctx) is None
+    finally:
+        ctx.close()
+
+
+def test_unknown_method_and_bad_args(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        err = mcp.handle_request({"jsonrpc": "2.0", "id": 9, "method": "bogus/method"}, ctx)
+        assert err["error"]["code"] == -32601
+        bad = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+             "params": {"name": "conversation_search", "arguments": {"query": "x", "user_id": "z"}}},
+            ctx)
+        assert bad["result"]["isError"] is True
+    finally:
+        ctx.close()
