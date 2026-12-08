@@ -382,3 +382,29 @@ class Searcher:
             return [self._to_memory(s) for s in scored]
         except Exception:
             return []
+
+    def search_similar(self, text: str, *, filters: dict, limit: int,
+                       threshold: float = 0.0) -> list[dict]:
+        """Dense-cosine neighbours of ``text`` (DESIGN §13 dedupe scan).
+
+        Unlike :meth:`search`, the score is the raw **cosine** similarity (no BM25 blend),
+        which is what the dedupe threshold is defined against. Returns memory dicts with a
+        ``score`` = cosine, threshold-gated at ``threshold``. Graceful degrade -> [].
+        """
+        deadline = time.monotonic() + self.timeout
+        try:
+            self._load_models()
+            flt = build_qdrant_filter(filters)
+            sem = self._rest(
+                {"vector": self._embed_dense(text), "filter": flt,
+                 "limit": max(limit, 1), "with_payload": True},
+                deadline,
+            )
+            out = []
+            for p in sem:
+                if p["score"] >= threshold:
+                    out.append(self._to_memory({"id": str(p["id"]), "score": p["score"],
+                                                "payload": p.get("payload")}))
+            return out
+        except Exception:
+            return []

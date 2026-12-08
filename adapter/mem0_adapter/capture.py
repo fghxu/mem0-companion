@@ -217,6 +217,7 @@ def capture_session(
         # 6. add() in batches (serial), link each ADD to provenance
         mem = local_swap.memory()
         memory_ids: list[str] = []
+        new_memories: list[dict[str, Any]] = []
         msg_index = 0
         for batch in normalizer.chunk_messages(messages):
             event_range = (msg_index, msg_index + len(batch) - 1)
@@ -236,6 +237,7 @@ def capture_session(
             for item in res.get("results", []):
                 if item.get("event") == "ADD" and item.get("id"):
                     memory_ids.append(item["id"])
+                    new_memories.append({"id": item["id"], "text": item.get("memory") or ""})
                     registry.link_memory(
                         item["id"], cfg.machine_id, session_id,
                         event_range=list(event_range),
@@ -250,6 +252,24 @@ def capture_session(
             status="suspect" if parsed.suspect else "ok",
         )
 
+        # 8. dedupe post-pass over this flush's memories (DESIGN §13, ADR-007).
+        #      Runs only when cfg.dedupe >= 40; never fails the capture.
+        dedupe_stats = {"marked": 0, "merged": 0, "dup_rate": 0.0, "band": cfg.dedupe}
+        if new_memories:
+            try:
+                from mem0_adapter import dedupe as dedupe_mod
+
+                dedupe_stats = dedupe_mod.run_post_pass(
+                    cfg, registry,
+                    new_memories=new_memories,
+                    searcher=local_swap.searcher(cfg),
+                    mem=mem,
+                    user_id=cfg.user_id,
+                    project_id=getattr(repo, "project_id", None) if repo else None,
+                )
+            except Exception as exc:
+                _log(f"dedupe post-pass failed for {session_id}: {exc}")
+
         duration_ms = (time.perf_counter() - started) * 1000
         return {
             "status": "semantic-succeeded",
@@ -257,6 +277,8 @@ def capture_session(
             "memory_ids": memory_ids,
             "archived_bytes": archived_bytes,
             "duration_ms": duration_ms,
+            "dedupe": dedupe_stats,
+            "dup_rate": dedupe_stats["dup_rate"],
         }
     finally:
         if registry is not None:

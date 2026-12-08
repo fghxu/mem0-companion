@@ -206,6 +206,20 @@ def reset_searcher() -> None:
     _SEARCHER_KEY = None
 
 
+def _dup_marked_ids(cfg) -> set[str]:
+    """Memory ids marked as duplicates (DESIGN §13). Empty set on any registry error."""
+    try:
+        from mem0_adapter.provenance import open_registry
+
+        reg = open_registry(cfg)
+        try:
+            return reg.dup_marked_ids()
+        finally:
+            reg.close()
+    except Exception:
+        return set()
+
+
 def _retrieve_hits(cfg, query: str, filters: dict, limit: int) -> list[dict]:
     """Warm-bridge-first retrieval with cold-path fallback (DESIGN §12.2).
 
@@ -276,6 +290,11 @@ def local_search_memories(
         if category:
             hits = [m for m in hits
                     if category in ((m.get("metadata") or {}).get("categories") or [])]
+        # Exclude memories marked as duplicates by the dedupe post-pass (DESIGN §13).
+        # Band 40-79 keeps the Qdrant record but suppresses it from recall via the registry.
+        marked = _dup_marked_ids(cfg)
+        if marked:
+            hits = [m for m in hits if m.get("id") not in marked]
         ranked = recall.rank(hits, current_project=getattr(repo, "project_id", None), cfg=cfg)
         ranked = recall.dedupe_same_session(ranked)[:result_limit]
         if track_session:

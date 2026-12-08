@@ -181,6 +181,18 @@ class Registry:
         )
         self.con.commit()
 
+    def union_event_range(self, memory_id: str, start: int | None, end: int | None) -> None:
+        """Widen a survivor's event range to cover a merged-in record (DESIGN §13)."""
+        if start is None and end is None:
+            return
+        self.con.execute(
+            "UPDATE memories SET event_range_start=MIN(COALESCE(event_range_start,?), ?), "
+            "event_range_end=MAX(COALESCE(event_range_end,?), ?), updated_at=? "
+            "WHERE memory_id=?",
+            (start, start, end, end, _now_iso(), memory_id),
+        )
+        self.con.commit()
+
     def get_memory(self, memory_id: str) -> dict | None:
         row = self.con.execute(
             "SELECT * FROM memories WHERE memory_id=? AND sync_state!='tombstoned'", (memory_id,)
