@@ -1,0 +1,188 @@
+# Installation findings — `scripts\install.ps1` verified against this PC
+
+**Date:** 2026-12-08
+**Scope:** Verification only. `install.ps1` was **not executed**; no tracked file was
+modified by the probes. Every defect below was reproduced with a read-only command.
+**Verdict:** `.\scripts\install.ps1` **will not run correctly on this PC as written.**
+It aborts at the pre-flight step, and two of the artifacts it *would* register are
+broken at runtime.
+
+Related: [Installation.md](./Installation.md) (the install doc), DESIGN §17.
+
+---
+
+## 1. What is correct (paths / settings match this PC)
+
+| Item | Value on this PC | Result |
+|---|---|---|
+| `-Mem0Install` default | `C:\git\ad-hoc\mem0-install` | exists |
+| Stack venv (`$VenvPy`) | `C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe` (3.11.15) | exists; `fastembed` + `mem0` import OK |
+| Repo venv | `C:\git\mem0-companion\.venv\Scripts\python.exe` (3.11.15) | exists; has `pytest 9.2.0`, lacks `fastembed` |
+| `adapter\mem0_adapter\dispatcher.py` | present | runs via direct path, exit 0 |
+| `scripts\sync_core.py` | present | `--check` → `OK (adapter\core matches upstream C:\git\github\mem0-oss)` |
+| `scripts\run_conformance.py` | present | hardcodes the **repo** venv (line 30) |
+| `%USERPROFILE%\.copilot\hooks` | present (only `pre-tool-hook.json`) | no `mem0-adapter.json` yet → no overwrite conflict |
+| `%APPDATA%\Code\User\mcp.json` | present (`mineru-local`, `mem0-local`) | writable; `mem0-local` must stay untouched |
+| `-DataDir` default | `%USERPROFILE%\.mem0\vscode-copilot-plugin` | exists, no `config.json` yet |
+| Qdrant `127.0.0.1:6333/healthz` | **UP** | pre-flight `qdrant=true` |
+| LLM `127.0.0.1:3030/v1/models` | **DOWN** | pre-flight `llm=false` (KICKOFF forbids starting the LLM unattended) |
+
+---
+
+## 2. Defects
+
+### D1 — Wrong interpreter for `-m mem0_adapter.*` (fatal, first blocker)
+`install.ps1:21` sets `$VenvPy` to the **stack** venv, and lines 43/50/53/58/70 invoke
+`-m mem0_adapter.install`. The stack venv has no `mem0_adapter` on its path and the
+script never sets `PYTHONPATH`.
+
+```
+C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe: Error while finding module
+specification for 'mem0_adapter.install' (ModuleNotFoundError: No module named 'mem0_adapter')
+exit=1
+```
+`Invoke-Adapter` throws on `exit != 0` → install dies at step 2.
+
+Note: the stack venv is the *intended* runtime (DESIGN §5/§16, ADR-010 "single shared
+venv"; `config.py` resolves `python_exe` to `<mem0_install>\.venv\Scripts\python.exe`).
+The bug is the **missing import path**, not the choice of venv. The repo venv is a test
+runtime only (it has `pytest`; the stack venv has no `pytest`/`pip`) and cannot itself run
+the adapter's heavy path (`import fastembed` → `ModuleNotFoundError`) because it reaches
+the stack through `local_swap._inject_stack_path`.
+
+### D2 — Pre-flight venv probe can never pass (`install.ps1:41`)
+`& $VenvPy -c "import mem0_local"` fails: `mem0_local.py` lives at the stack **root**
+(`C:\git\ad-hoc\mem0-install\mem0_local.py`), not in the venv's `site-packages`.
+
+```
+ModuleNotFoundError: No module named 'mem0_local'
+```
+So `$venvOk = $false`, which alone fails pre-flight. It passes when the probe's cwd is
+the stack root (`cd C:\git\ad-hoc\mem0-install; python -c "import mem0_local"` → OK).
+
+### D3 — Adapter output is never parsed as JSON (fatal even after D1/D2)
+`Invoke-Adapter` (`install.ps1:26-29`) returns raw stdout, but lines 44 and 54 read
+`$pf.ok` / `$render.status` as object properties. Reproduced with a working interpreter:
+
+```
+TYPE: Object[]        # array of output lines, not one JSON object
+pf.ok => []           # property access on a string array -> $null
+(-not pf.ok) => True  # -> Write-Error "Pre-flight failed" + exit 1
+```
+Fix: collect the whole output and `ConvertFrom-Json` it.
+
+### D4 — A down LLM aborts the install (contradicts the doc)
+`install.ps1:43` never passes `--llm-required`, and `install.py:239` defaults it to
+`"true"` (`pre_flight(..., llm_required=True)`, `install.py:159`). With the LLM down,
+`pre_flight` returns `ok=false` → exit 1.
+
+[Installation.md](./Installation.md) step 2 states: *"A down LLM does **not** abort
+(extraction is unavailable but recall/capture degrade gracefully)"* — the code supports
+that (`llm_required=False`), the driver does not request it. Doc-vs-script contradiction.
+
+Verified working combination:
+```
+python -m mem0_adapter.install pre-flight --qdrant true --llm false --venv true \
+       --hooks-dir true --vendor true --llm-required false
+→ {"ok": true, "failed": []}   exit=0
+```
+
+### D5 — Registered MCP entry would fail at runtime (`install.ps1:57`)
+```powershell
+$serverEntry = @{ command = $VenvPy; args = @('-m','mem0_adapter.conversation_mcp') }
+```
+VS Code would launch the stack venv with `-m mem0_adapter.conversation_mcp` and no
+`PYTHONPATH` → the `mem0-companion` server never starts (same cause as D1). The existing
+`mem0-local` server is unaffected.
+
+The server itself is healthy when reachable — verified handshake (with `PYTHONPATH` set):
+```
+{"jsonrpc":"2.0","id":1,"result":{...,"serverInfo":{"name":"mem0-companion","version":"0.1.0"}}}
+```
+
+### D6 — `bridge.py` and `conversation_mcp.py` lack the `sys.path` bootstrap
+`dispatcher.py:27-31` self-bootstraps (`sys.path.insert` for `adapter\` and
+`adapter\core`), so direct-path invocation works with **no** `PYTHONPATH`. The two other
+entry points do not, so they fail on their first deferred import:
+
+```
+File "...\adapter\mem0_adapter\bridge.py", line 327, in main
+    from mem0_adapter.config import load_config
+ModuleNotFoundError: No module named 'mem0_adapter'      exit=1
+```
+Same at `conversation_mcp.py:329`. Consequence: the `-RegisterTask` scheduled task
+(`install.ps1:63`, `"$VenvPy" "...\bridge.py"` at logon) would crash on every sign-in.
+
+Verified: with `PYTHONPATH=C:\git\mem0-companion\adapter`, `conversation_mcp.py` answers
+the MCP handshake and `bridge.py` starts.
+
+### D7 — `install.py` works by direct path (the cheap fix for D1)
+```
+python C:\git\mem0-companion\adapter\mem0_adapter\install.py pre-flight ... → exit 0
+```
+`install.py` imports only stdlib, so direct-path invocation needs no `PYTHONPATH`. The
+`-m` form is what requires the path.
+
+### D8 — Smoke gate runs on a different interpreter than the rest of the install
+`install.ps1:67` calls `run_conformance.py`, which hardcodes the **repo** venv
+(`run_conformance.py:30`, `VENV_PY = ROOT/.venv/Scripts/python.exe`). So the gate passes
+in an environment the hooks/MCP/bridge do not use — it cannot catch D1/D5/D6. This is why
+the install group was green while the driver is broken.
+
+### D9 — Minor: `-Force` / boolean rendering is fine, but `-WhatIf` shadows a common parameter
+`[switch]$WhatIf` is explicitly declared in both `install.ps1:15` and `uninstall.ps1:14`
+while the scripts are `[CmdletBinding()]`. It binds correctly (probed: `whatif=True`), so
+this is a style note, not a defect. Boolean/switch values reach Python as `True`/`False`,
+which `install.py:_bool()` accepts.
+
+---
+
+## 3. Recommended fix set (not applied — verification was the request)
+
+1. **Give every adapter invocation an import path.** Either
+   `$env:PYTHONPATH = $Adapter` at the top of `install.ps1` (and `uninstall.ps1`), or use
+   direct-path `.py` files for all subcommands (D7). Keep `$VenvPy` = stack venv — that is
+   the design runtime (ADR-010).
+2. **Fix the venv probe** (`install.ps1:41`): run it with cwd = `$Mem0Install`, or probe
+   `import mem0, fastembed` plus a `sys.path`-injected `mem0_local` check.
+3. **Parse the JSON**: `Invoke-Adapter` should
+   `($out | Out-String) | ConvertFrom-Json` and return the object.
+4. **Tolerate LLM-down**: pass `--llm-required false` (or make it a parameter, default
+   `false`) so the driver matches Installation.md step 2.
+5. **Bootstrap the two entry points**: copy the `dispatcher.py:27-31` `sys.path` block
+   into `bridge.py` and `conversation_mcp.py` (module-level, before their deferred
+   imports). This also makes the MCP entry and the bridge task work without `PYTHONPATH`.
+6. **MCP entry**: `command = $VenvPy`, `args = @('-m','mem0_adapter.conversation_mcp')`
+   is fine once (1)/(5) hold; alternatively use the direct path to `conversation_mcp.py`.
+7. **Make the smoke gate honest**: run `run_conformance.py` with the stack venv, or add a
+   driver-level check that the *registered* MCP command and hooks command actually start.
+
+Suggested order: 5 → 1 → 3 → 4 → 2 → 6 → 7, then re-run this verification and
+`run_conformance.py --group install`.
+
+---
+
+## 4. Probe log (read-only commands used)
+
+| Probe | Command shape | Result |
+|---|---|---|
+| paths exist | `Test-Path` on venvs, scripts, hooks dir, mcp.json, data dir | all True |
+| vendor check | stack venv `sync_core.py --check` | OK, exit 0 |
+| D1 | stack venv `-m mem0_adapter.install pre-flight …` | ModuleNotFoundError, exit 1 |
+| D1 (repo venv) | repo venv `-m mem0_adapter.install …` (no PYTHONPATH) | ModuleNotFoundError |
+| D1 (fixed) | stack venv + `PYTHONPATH=adapter` | exit 0 |
+| D2 | stack venv `-c "import mem0_local"` | ModuleNotFoundError |
+| D2 (fixed) | same, cwd = `C:\git\ad-hoc\mem0-install` | OK, exit 0 |
+| D3 | `$pf = <json lines>`; `$pf.ok`; `-not $pf.ok` | `[]` / `True` |
+| D4 | `pre-flight … --llm-required false` | `ok=true`, exit 0 |
+| D5/D6 | `conversation_mcp.py` direct path, no PYTHONPATH | ModuleNotFoundError at line 329 |
+| D5 (fixed) | `conversation_mcp.py` + `PYTHONPATH`, `initialize` over stdin | handshake JSON, serverInfo `mem0-companion 0.1.0` |
+| D6 | `bridge.py` direct path, no PYTHONPATH | ModuleNotFoundError at line 327 |
+| D7 | `install.py` direct path, stack venv, no PYTHONPATH | `ok=true`, exit 0 |
+| hooks render | `render-write --target scratch\pf\hooks.json` | `status=written`; commands use stack venv + `dispatcher.py` |
+| hooks runtime | stack venv `dispatcher.py session-start` (fake payload, no PYTHONPATH) | exit 0 |
+| deps | stack venv `import fastembed, mem0` / repo venv `import fastembed` | OK / ModuleNotFoundError |
+| pytest | stack venv / repo venv | none / `9.2.0` |
+| endpoints | `:6333/healthz`, `:3030/v1/models` | UP / DOWN |
+
+Scratch artifacts written during probing: `scratch\pf\` (throwaway, untracked).

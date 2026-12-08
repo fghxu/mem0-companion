@@ -83,6 +83,11 @@ Switch. Print the plan and exit without writing anything.
 2. Pre-flight: Qdrant `/healthz`, LLM `/v1/models`, venv imports `mem0_local`, hooks dir
    exists. A down LLM does **not** abort (extraction is unavailable but recall/capture
    degrade gracefully); a down Qdrant does.
+
+   > **2026-12-08 note:** verified against this PC — `scripts\install.ps1` as written does
+   > **not** satisfy this section (it aborts at pre-flight, and the LLM-down tolerance above
+   > is not requested by the driver). Nine findings with reproduction commands and a fix
+   > order are in [Installation-Findings.md](./Installation-Findings.md). No fix applied yet.
 3. Write `<DataDir>\config.json`.
 4. Render the hooks file (idempotent; `-Force` to overwrite a differing managed file).
 5. Register the `mem0-companion` MCP server in `%APPDATA%\Code\User\mcp.json` (idempotent,
