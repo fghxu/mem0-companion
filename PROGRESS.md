@@ -3,9 +3,9 @@
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 **Updated:** 2026-12-08 (session 5)
-**Current step:** 8 COMPLETE — trigger + conversation MCP + viewer + FTS archive index (TC-OND, TC-MCP, TC-VIW) — 23 new tests green (full suite 206 passed, 1 skipped LLM-gated)
-**Next step:** 9 — warm bridge (TC-BRG)
-**Last commit:** 397e1b0 `feat(step8): conversation MCP server + FTS archive index (DESIGN 14)`
+**Current step:** 9 COMPLETE — warm recall bridge (TC-BRG-01..08) — 17 new tests green (full suite 223 passed, 1 skipped LLM-gated)
+**Next step:** 10 — dedupe post-pass (TC-DDP)
+**Last commit:** e634d83 `feat(step9): warm recall bridge (stdlib HTTP, single-instance lock, cold fallback)`
 **Repo:** `C:\git\mem0-companion` is now a git repo (`main`, no remote). Commits: 8696143 skeleton, 8c63dd0 config.
 **Test runner:** repo venv `C:\git\mem0-companion\.venv\Scripts\python.exe -m pytest tests\<category> -q --tb=short -x`
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
@@ -23,7 +23,7 @@
 | 6 | dispatcher + hooks template (TC-DIS) | DONE 2026-12-08 (13 tests green; commits 173d9c5, da90d8a) |
 | 7 | recall cold path + ranking + formatting (TC-REC) | DONE 2026-12-08 (12 tests green; commits a5242a0, 9d919bf) |
 | 8 | trigger phrases + conversation MCP + viewer (TC-OND, TC-MCP, TC-VIW) | DONE 2026-12-08 (23 tests green; commits 8c4f1df, 7e27515, 5946794, 4212726, 607b9bb, 397e1b0) |
-| 9 | warm bridge (TC-BRG) | NOT STARTED |
+| 9 | warm bridge (TC-BRG) | DONE 2026-12-08 (17 tests green; commits ea0ef10, e634d83) |
 | 10 | dedupe post-pass (TC-DDP) | NOT STARTED |
 | 11 | backfill driver, both parsers (TC-BKF) | NOT STARTED |
 | 12 | install.ps1 + Installation.md + uninstall + run_conformance.py (TC-INS) | NOT STARTED |
@@ -47,7 +47,16 @@
 
 ## Next action
 
-Step 9: warm bridge (DESIGN §13, TC-BRG). Read DESIGN §13 (dedupe/warm bridge) + TEST-PLAN §13/§17 for TC-BRG/TC-DDP. The bridge is a localhost HTTP server (`cfg.bridge_port`, `warm_bridge` bool) that keeps a warm mem0 client so recall avoids cold model load; `bridge_idle_minutes` shutdown, `bridge_fallback` when unreachable. Recall path already degrades gracefully to the cold `recall.Searcher`, so the bridge is an accelerator on top of step 7's contract — keep the same `search_fn` seam and never let bridge failure break a hook (exit 0).
+Step 10: dedupe post-pass (DESIGN §13, ADR-007, TC-DDP). Runs in `capture.py` step 8 after a successful flush, only over the memories added by that flush. Bands: `dedupe=0` none; 1–39 guard-only (nothing here); 40–79 scan (`memory().search(text, filters={user_id}, limit=10)`, cosine ≥ `thr=0.97-(dedupe-40)/39*0.07`, `id!=self` → `dup_marks` row `dup_of`=older, excluded from recall via registry join, NEVER delete); 80–100 + merge (survivor=older, `memory().update(survivor, longer-text union)`, union event ranges, `memory().delete(loser)`, `tombstones(loser, reason='dedupe-merge', replaced_by=survivor)`, `thr`→0.85 at 100, user-wide scan at ≥90). dup_rate metric always: `marked_or_merged/added` → `sync_log`. Recall exclusion already partly wired via `memories_for_session`/tombstone joins — verify `local_search_memories`/`recall` excludes `dup_marks`-marked ids. Read TEST-PLAN §17 for TC-DDP.
+
+## Step-9 facts worth carrying
+
+- `bridge.py` = stdlib `http.server` (`ThreadingHTTPServer`) on `127.0.0.1:cfg.bridge_port` ONLY (TC-BRG-07). Endpoints `GET /health` → `{ok,uptime_s,model}`; `POST /search` body `{query,filters?,limit?,threshold?}` → `{"results":[...]}` (same shape as `recall.Searcher.search`). Holds one warm `recall.Searcher` (`warm()` pre-loads fastembed). Never imports mem0.
+- Single-instance lock `<data>\bridge.lock` = `os.open(O_CREAT|O_EXCL)` writing the serving pid. `acquire_lock` reclaims a stale lock: dead pid (`_pid_alive` — Windows `OpenProcess`/`GetExitCodeProcess==STILL_ACTIVE`, POSIX `os.kill(pid,0)`) OR mtime older than `LOCK_STALE_SECONDS=60`. `serve()` returns 0 quietly if it can't acquire (TC-BRG-02). Idle shutdown: monitor thread `touch_lock` heartbeat + `BridgeServer.idle_expired()` after `bridge_idle_minutes*60`. NOTE: Windows `TerminateProcess` skips `finally` so the lock can persist after a kill — the dead-pid reclaim is the safety net (verified in scratch smoke).
+- Client helpers: `bridge_health(cfg)` / `bridge_search(...)` return `None` on any transport/HTTP error (caller falls back). `spawn_bridge(cfg)` = detached `Popen([cfg.python_exe, bridge.py])` (Windows `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` + hidden STARTUPINFO; POSIX `start_new_session`). `ensure_bridge(cfg)` = health-check → spawn → poll up to ~4s.
+- `local_swap._retrieve_hits(cfg, query, filters, limit)` is the new retrieval seam inside `local_search_memories`: `warm_bridge=false` → cold `searcher(cfg).search(...)` directly (bridge never touched); `warm_bridge=true` → `ensure_bridge` then `bridge_search`, and on spawn-fail or `bridge_search is None` fall back to cold when `bridge_fallback=true` (default) else `[]`. Ranking/dedupe/injection-marking unchanged (still done client-side after retrieval).
+- Config knobs already exist: `warm_bridge` (bool, default False), `bridge_port` (int), `bridge_idle_minutes` (int, default 30), `bridge_fallback` (bool, default True). Env override `PLUGIN_OPTION_WARM_BRIDGE=true` / `MEM0_CODE_BRIDGE_PORT`.
+- Tests: unit `test_bridge.py` (lock/payload/idle/fallback wiring, fake searcher), integration `test_bridge_live.py` (real in-process HTTP on ephemeral loopback port, fake searcher). Basename collision rule: integration file is `test_bridge_live.py` (NOT `test_bridge.py`).
 
 ## Step-8 facts worth carrying
 
@@ -122,3 +131,4 @@ Step 9: warm bridge (DESIGN §13, TC-BRG). Read DESIGN §13 (dedupe/warm bridge)
 - 2026-12-08 (5) — Step 6 done: `dispatcher.py` + `hooks.json.template`, 13 TC-DIS tests green (full suite 171 passed / 1 skipped). Dispatcher reuses vendored `hook_runner`/`memory_core`, owns dialect sniffing + §6.2 recall formatting + trigger routing, all paths exception-contained (exit 0). Import chain verified fastembed-free via subprocess. No V-items touched.
 - 2026-12-08 (6) — Step 7 done: `recall.py` mem0-free cold path (fastembed dense+BM25 over Qdrant REST, ported hybrid scoring), 12 TC-REC tests green (full suite 183 passed / 1 skipped). Parity vs `memory().search` verified exact to 4 decimals (spaCy absent → semantic+BM25 only, max_possible=2.0). `local_search_memories` rewired to a cached `recall.Searcher`; dispatcher gained dialect-aware `recall_output`. No V-items touched.
 - 2026-12-08 (7) — Step 8 done: `trigger.py` (4 TC-OND), `viewer.py` (6 TC-VIW), `archive_index.py` FTS5 + `conversation_mcp.py` stdio server (13 TC-MCP) — 23 tests green, full suite 206 passed / 1 skipped. FTS5 confirmed available in repo venv. Capture step 4b now upserts the session's archive text into `archive-index.db` incrementally. Gates OK (sync_core --check/--audit, fork clean). No V-items touched.
+- 2026-12-08 (8) — Step 9 done: `bridge.py` warm recall bridge (stdlib HTTP on 127.0.0.1, single-instance lock + stale reclaim, idle shutdown, lazy detached spawn) + `local_swap._retrieve_hits` warm-first/cold-fallback wiring — 17 TC-BRG tests green, full suite 223 passed / 1 skipped. End-to-end smoke under stack venv (fastembed+live Qdrant) confirmed /health+/search+lock. Gates OK. No V-items touched.
