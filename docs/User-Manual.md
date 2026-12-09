@@ -67,8 +67,15 @@ Remove it (leaves your data intact):
 ```
 
 Re-running `install.ps1` is safe and idempotent: the hooks file is only overwritten with
-`-Force`, and the MCP entry is replaced in place (a `mcp.json.mem0-companion.bak` backup is
-kept).
+`-Force`, the MCP entry is replaced in place (a `mcp.json.mem0-companion.bak` backup is
+kept), and `config.json` is **merged** — keys you added by hand (`stack_topology`, a tuned
+`top_k`) survive an upgrade.
+
+**Installing on a different PC?** Read
+[Installation.md → Installing on a second machine](./Installation.md#installing-on-a-second-machine)
+first. Four things differ per machine — the stack path (`-Mem0Install`), the memory factory
+name (`-Mem0Factory`, auto-detected), a stack with no `config.json` (`stack_topology`), and
+VS Code vs Copilot CLI (`-McpJson`).
 
 ---
 
@@ -424,40 +431,37 @@ $env:PYTHONPATH = "C:\git\mem0-companion\adapter"
 ## 9. Does it depend on the mem0 code? Do I need the repo on the target PC?
 
 **Short answer: you need the mem0 *stack* (installed + running). You do not need the mem0
-*repo clone* at runtime — but `install.ps1` currently asks for it, and that is a
-portability caveat, not a runtime need.**
+*repo clone* at runtime — `install.ps1` asks for it once, for the vendor-drift gate, and
+`-Mem0Upstream` points it at wherever your clone lives.**
 
 Three distinct things get confused as "the mem0 code":
 
 | Thing | Needed at **runtime**? | Needed at **install** time? |
 |---|---|---|
 | **mem0 local stack** — `C:\git\ad-hoc\mem0-install` (its `.venv` with mem0ai/qdrant-client/fastembed/openai/mcp, an optional `config.json`, and a memory factory such as `mem0_local.get_memory` — see [§6.7a](#67a-a-stack-that-isnt-shaped-like-this-pcs-mem0_factory)) + Qdrant on `:6333` | **Yes, required.** The adapter deliberately reuses this venv (ADR-010, "single shared venv") instead of duplicating dependencies | **Yes** |
-| **mem0 upstream repo clone** — `C:\git\github\mem0-oss` | **No.** The 6 upstream modules it needs are already **vendored and committed** in `adapter\core\` (`memory_core`, `hook_runner`, `flush_worker`, `mcp_server`, `memory_cli`, `telemetry`; plus the generated `_harness_id.py`) with `.sync-manifest.json` pinning commit `cae3d8cd` + per-file hashes | **Yes, as written** — `install.ps1` step 1 runs `sync_core.py --check`, which rebuilds from the fork and exits 1 if it's absent (verified: `upstream source dir not found`) |
-| **repo's own test venv** — `C:\git\mem0-companion\.venv` (pytest) | No | **Yes** — the step 8 smoke gate (`run_conformance.py`) hardcodes it, and the stack venv has no pytest |
+| **mem0 upstream repo clone** — default `C:\git\github\mem0-oss`, override with `-Mem0Upstream` | **No.** The 6 upstream modules it needs are already **vendored and committed** in `adapter\core\` (`memory_core`, `hook_runner`, `flush_worker`, `mcp_server`, `memory_cli`, `telemetry`; plus the generated `_harness_id.py`) with `.sync-manifest.json` pinning commit `cae3d8cd` + per-file hashes | **Yes** — `install.ps1` step 1 runs `sync_core.py --check --upstream <Mem0Upstream>`, which rebuilds from the fork and exits 1 if it's absent (`upstream source dir not found`). Any location works; nothing at runtime reads it |
+| **repo's own test venv** — `<repo>\.venv` (pytest) | No | **Yes** — the step 7 smoke gate (`run_conformance.py`) runs pytest from it, and the stack venv has no pytest. Install now checks for it **before** writing anything and prints the `py -3.11 -m venv .venv` command if missing |
 
-So on a fresh PC you need: the mem0 stack installed and running, this repo checked out, a
-repo `.venv` with pytest, **and** (only because of the vendor-drift gate) a clone of the
-fork at the path `sync_core.py` expects.
+So on a fresh PC you need: the mem0 stack installed and running, this repo checked out with
+a `.venv` containing pytest, **and** (only because of the vendor-drift gate) a clone of the
+fork — at any path you pass to `-Mem0Upstream`.
 
 Why the gate exists: it proves the vendored `adapter\core\` still matches upstream and that
 the URL-neutralising patches still apply — i.e. it is a *supply-chain* check, run at install
 so drift fails loudly rather than silently.
 
-To install on a machine **without** the fork, either:
+On a machine that keeps the clone elsewhere, point at it — no path editing needed:
 ```powershell
-# simplest: put the clone where the tool already looks
-git clone git@github.com:fghxu/mem0 C:\git\github\mem0-oss   # then install normally
+git clone git@github.com:fghxu/mem0 D:\src\mem0-oss
+.\scripts\install.ps1 -Mem0Upstream D:\src\mem0-oss -Mem0Install D:\stacks\CopilotMemory
 ```
-`sync_core.py` itself accepts `--upstream D:\path\to\mem0-oss`, but **`install.ps1` does not
-expose that parameter** — it always runs `sync_core.py --check` with the built-in default
-(`C:\git\github\mem0-oss`). So on a fresh PC today, the clone must exist at that default
-path (or `DEFAULT_UPSTREAM` in `scripts\sync_core.py:33` must be edited).
+`-Mem0Upstream` (added 2026-12-09) forwards to `sync_core.py --upstream` and is also passed
+to the step-7 smoke gate via `run_conformance.py --upstream`, so both vendor checks look at
+the same clone.
 
 There is deliberately no `-SkipVendorCheck` switch: DESIGN §17 step 3 requires the check to
-"fail loudly on drift", so bypassing it would be a design deviation and should be an
-explicit decision. If supporting other machines becomes routine, the clean change is to add
-a `-Mem0Upstream` parameter to `install.ps1` that forwards to `--upstream` — that keeps the
-drift guarantee while removing the hardcoded path.
+"fail loudly on drift", so bypassing it would be a design deviation. The parameter removes
+the hardcoded *path* without weakening the guarantee.
 
 Also worth knowing: the adapter's own package is **Python 3.11 stdlib only**
 (`adapter\requirements.txt` says so) — every third-party import (`mem0`, `mem0_local`,

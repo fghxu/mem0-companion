@@ -270,3 +270,30 @@ def test_write_config_and_state(tmp_path):
     st = install.write_install_state(tmp_path / "data", version="0.1.0", params={"a": 1})
     doc = json.loads(Path(st["path"]).read_text(encoding="utf-8"))
     assert doc["version"] == "0.1.0" and "installed_at" in doc
+
+
+def test_write_config_preserves_hand_added_keys(tmp_path):
+    """A re-install must not wipe settings the installer does not manage (a second
+    machine's stack_topology, a tuned top_k) -- params win on conflict, others survive."""
+    data = tmp_path / "data"
+    install.write_config(data, {"mem0_install": "C:\\a", "hook_coverage": "medium"})
+    first = json.loads((data / "config.json").read_text(encoding="utf-8"))
+    first["stack_topology"] = {"collection": "copilot_memory", "dims": 1024}
+    first["top_k"] = 8
+    (data / "config.json").write_text(json.dumps(first), encoding="utf-8")
+
+    install.write_config(data, {"mem0_install": "C:\\b", "mem0_factory": "mem0_mcp:build_memory"})
+    cfg = json.loads((data / "config.json").read_text(encoding="utf-8"))
+    assert cfg["stack_topology"] == {"collection": "copilot_memory", "dims": 1024}
+    assert cfg["top_k"] == 8
+    assert cfg["mem0_install"] == "C:\\b" and cfg["mem0_factory"] == "mem0_mcp:build_memory"
+
+
+def test_write_config_survives_corrupt_existing_file(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text("{ not json", encoding="utf-8")
+    assert install.write_config(data, {"hook_coverage": "full"})["status"] == "written"
+    assert json.loads((data / "config.json").read_text(encoding="utf-8")) == {
+        "hook_coverage": "full"
+    }

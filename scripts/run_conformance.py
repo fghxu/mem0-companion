@@ -59,19 +59,23 @@ def _audit_net() -> dict:
     return {"name": "no-cloud-audit", "passed": rc == 0, "detail": out.splitlines()[-1:]}
 
 
-def _audit_vendor() -> dict:
-    rc, out = _run([str(VENV_PY), "scripts/sync_core.py", "--check"])
+def _audit_vendor(upstream: str | None = None) -> dict:
+    cmd = [str(VENV_PY), "scripts/sync_core.py", "--check"]
+    if upstream:
+        cmd += ["--upstream", upstream]
+    rc, out = _run(cmd)
     return {"name": "vendor-drift", "passed": rc == 0, "detail": out.splitlines()[-1:]}
 
 
-def run_group(group: str, *, data_dir: Path | None = None) -> dict:
+def run_group(group: str, *, data_dir: Path | None = None,
+              upstream: str | None = None) -> dict:
     started = time.perf_counter()
     checks: list[dict] = []
 
     if group in ("net", "install"):
         checks.append(_audit_net())
     if group in ("install", "smoke", "dedupe", "fault", "perf", "mini", "eval"):
-        checks.append(_audit_vendor())
+        checks.append(_audit_vendor(upstream))
 
     targets = GROUPS.get(group)
     if targets is None:
@@ -102,10 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--group", required=True,
                     choices=["install", "smoke", "eval", "mini", "fault", "net", "perf", "dedupe"])
     ap.add_argument("--data-dir", help="override the data dir for the report location")
+    ap.add_argument("--upstream", help="path to the mem0 fork clone for the vendor-drift gate")
     args = ap.parse_args(argv)
 
     data_dir = Path(args.data_dir) if args.data_dir else (Path.home() / ".mem0" / "vscode-copilot-plugin")
-    report = run_group(args.group, data_dir=data_dir)
+    report = run_group(args.group, data_dir=data_dir, upstream=args.upstream)
 
     reports = data_dir / "reports"
     reports.mkdir(parents=True, exist_ok=True)

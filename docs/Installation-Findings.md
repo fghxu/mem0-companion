@@ -315,3 +315,35 @@ Two PowerShell gotchas surfaced while verifying the fix (both in `install.ps1`, 
 (or pass it explicitly with `-Mem0Factory`). Because that stack has no `config.json`, add
 `stack_topology` to the adapter's `config.json` to point recall at the right Qdrant
 collection/dims. No mem0 repo clone is needed at runtime either way (see User-Manual §9).
+
+---
+
+## 2026-12-09 (same day): D15–D17 — three more machine-specific hardcodes
+
+Writing the second-machine instructions surfaced three further places where the installer
+assumed the original dev PC. Each was a hard failure with no documented workaround, i.e. a
+target machine could not have completed the install even with D14 fixed.
+
+| # | Defect | Fix |
+|---|---|---|
+| D15 | The vendor-drift gate required the fork clone at the hard-coded `C:\git\github\mem0-oss`. `sync_core.py` accepted `--upstream` but neither `install.ps1` nor `run_conformance.py` exposed it, so a machine storing the clone elsewhere could not install at all | New `-Mem0Upstream` parameter, forwarded to `sync_core.py --check` **and** to `run_conformance.py --upstream` (new flag) so both vendor checks use the same clone |
+| D16 | MCP registration was hard-wired to VS Code's `%APPDATA%\Code\User\mcp.json`. The target machine's servers live in `~/.copilot/mcp-config.json` (Copilot **CLI**) — the entry would have been written to a file that machine's host never reads | New `-McpJson` on `install.ps1` and `uninstall.ps1` (must match at uninstall). The `servers`/`mcpServers` key is still auto-detected |
+| D17 | A missing repo `.venv` (pytest) was only discovered at step 8 — *after* config, hooks and the MCP entry were written, leaving a half-installed machine | Existence check moved to step 1b with the exact `py -3.11 -m venv .venv ; pip install pytest` command; the smoke gate now invokes the repo interpreter directly instead of relying on `Invoke-Adapter`'s stack-venv binding |
+
+Also fixed while documenting the upgrade path: **`write_config` clobbered hand-added keys.**
+It wrote only the installer's own params, so a `stack_topology` block added for a
+code-configured stack — or any tuned knob — was silently erased by the next `install.ps1`
+run. It now merges into the existing file (params win on conflict, a corrupt file falls back
+to params only). Two tests added.
+
+### Verification
+- `tests/unit/test_install.py` — 18 tests green, including the two new merge cases
+  (`test_write_config_preserves_hand_added_keys`, `test_write_config_survives_corrupt_existing_file`);
+  TC-INS-06 doc-lint passes with the two new parameter headings in place.
+- `install.ps1 -WhatIf -Mem0Upstream <good> -McpJson <alt>` → exit 0 (PS 5.1);
+  `-Mem0Upstream C:\nope\mem0` → exit 1 with `upstream source dir not found`, before writes.
+- `run_conformance.py --group install --upstream <path>` → `ok: true`.
+- `uninstall.ps1 -WhatIf -McpJson <alt>` → exit 0.
+- **Real** `install.ps1` on this PC → exit 0, and a hand-added `top_k: 7` in `config.json`
+  **survived** the run (D17/merge proven against the live install, not just fakes). Test key
+  removed afterwards; `dispatcher.py session-start` still exits 0.

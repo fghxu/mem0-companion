@@ -14,6 +14,14 @@ param(
     # auto-detect from the stack folder -- that bootstrap file is NOT part of mem0,
     # so its name differs per install (mem0_local:get_memory, mem0_mcp:build_memory, ...).
     [string]$Mem0Factory = '',
+    # The upstream fork clone is only needed by the vendor-drift gate (step 1). The
+    # default is this project's dev path; point it elsewhere on a machine that keeps
+    # the clone somewhere else.
+    [string]$Mem0Upstream = 'C:\git\github\mem0-oss',
+    # MCP registration target. VS Code's user file is %APPDATA%\Code\User\mcp.json;
+    # the Copilot CLI uses %USERPROFILE%\.copilot\mcp-config.json. Resolve in the body
+    # (D10: $PSScriptRoot/env composition in a default is fragile under 5.1).
+    [string]$McpJson = '',
     [ValidateSet('full','medium','minimum')][string]$HookCoverage = 'medium',
     [bool]$WarmBridge = $false,
     [switch]$RegisterTask,
@@ -31,7 +39,9 @@ $env:PYTHONPATH = $Adapter
 $VenvPy = Join-Path $Mem0Install '.venv\Scripts\python.exe'
 $HooksDir = Join-Path $env:USERPROFILE '.copilot\hooks'
 $HooksFile = Join-Path $HooksDir 'mem0-adapter.json'
-$McpJson = Join-Path $env:APPDATA 'Code\User\mcp.json'
+if (-not $McpJson) { $McpJson = Join-Path $env:APPDATA 'Code\User\mcp.json' }
+# The smoke gate runs pytest from the REPO venv (the stack venv has no pytest).
+$RepoPy = Join-Path $InstallRoot '.venv\Scripts\python.exe'
 
 # NB: the parameter is NOT named $args — that is a PowerShell automatic variable and
 # cannot be used as a parameter name, so every call silently bound nothing and
@@ -51,8 +61,15 @@ function Invoke-AdapterJson($cmdArgs) {
 
 Write-Host "== Mem0 Copilot Adapter install =="
 
+# 1b. Fail early with an actionable message if the repo venv (pytest, used by the smoke
+#     gate) is missing, rather than dying at step 8 after everything is written.
+if (-not (Test-Path $RepoPy)) {
+    Write-Error "Repo venv not found: $RepoPy`nCreate it first:  py -3.11 -m venv .venv ; .\.venv\Scripts\pip install pytest"
+    exit 1
+}
+
 # 3. Vendor check (fail loudly on drift) BEFORE writing anything (TC-INS-02).
-Invoke-Adapter @((Join-Path $InstallRoot 'scripts\sync_core.py'), '--check')
+Invoke-Adapter @((Join-Path $InstallRoot 'scripts\sync_core.py'), '--check', '--upstream', $Mem0Upstream)
 
 # 2. Pre-flight probes.
 $qdrant = $false; $llm = $false
@@ -147,8 +164,9 @@ finally {
     if ($savePp) { $env:PYTHONPATH = $savePp }
 }
 
-# 8. Smoke gate.
-Invoke-Adapter @((Join-Path $InstallRoot 'scripts\run_conformance.py'), '--group','install','--data-dir',$DataDir)
+# 8. Smoke gate (runs pytest from the repo venv; the stack venv has none).
+& $RepoPy (Join-Path $InstallRoot 'scripts\run_conformance.py') '--group' 'install' '--data-dir' $DataDir '--upstream' $Mem0Upstream
+if ($LASTEXITCODE -ne 0) { throw "smoke gate failed (run_conformance --group install)" }
 
 # 9. install-state.json.
 Invoke-AdapterJson @('-m','mem0_adapter.install','write-state','--data-dir',$DataDir,'--version','0.1.0','--params-file',$paramsFile)

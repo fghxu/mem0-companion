@@ -7,6 +7,8 @@ param(
     [string]$InstallRoot = '',
     [string]$DataDir = (Join-Path $env:USERPROFILE '.mem0\vscode-copilot-plugin'),
     [string]$Mem0Install = 'C:\git\ad-hoc\mem0-install',
+    # Must match the -McpJson used at install time (VS Code vs Copilot CLI).
+    [string]$McpJson = '',
     [switch]$PurgeData,
     [switch]$WhatIf
 )
@@ -18,7 +20,7 @@ $VenvPy = Join-Path $Mem0Install '.venv\Scripts\python.exe'
 # the adapter root importable (Installation-Findings D1 fix).
 $env:PYTHONPATH = Join-Path $InstallRoot 'adapter'
 $HooksFile = Join-Path $env:USERPROFILE '.copilot\hooks\mem0-adapter.json'
-$McpJson = Join-Path $env:APPDATA 'Code\User\mcp.json'
+if (-not $McpJson) { $McpJson = Join-Path $env:APPDATA 'Code\User\mcp.json' }
 
 if ($WhatIf) { Write-Host "[WhatIf] would remove hooks file, MCP entry, bridge task"; exit 0 }
 

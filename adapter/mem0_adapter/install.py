@@ -159,11 +159,25 @@ def unregister_mcp(mcp_json_path: Path, server_name: str) -> dict:
 
 
 def write_config(data_dir: Path, params: dict) -> dict:
-    """Write ``<data_dir>\\config.json`` from install params (DESIGN §17 step 4)."""
+    """Write ``<data_dir>\\config.json`` from install params (DESIGN §17 step 4).
+
+    Existing keys are preserved and params win, so hand-added settings the installer
+    knows nothing about (``stack_topology``, a tuned ``top_k``) survive a re-install
+    instead of being silently reset.
+    """
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     path = data_dir / "config.json"
-    path.write_text(json.dumps(params, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    merged: dict = {}
+    if path.exists():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(existing, dict):
+                merged = existing
+        except (OSError, ValueError):
+            pass  # corrupt file: fall back to writing params only
+    merged.update(params)
+    path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {"status": "written", "path": str(path)}
 
 
