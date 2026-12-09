@@ -10,6 +10,10 @@ param(
     [string]$InstallRoot = '',
     [string]$DataDir = (Join-Path $env:USERPROFILE '.mem0\vscode-copilot-plugin'),
     [string]$Mem0Install = 'C:\git\ad-hoc\mem0-install',
+    # Dotted "module:function" that returns a configured mem0 Memory. Leave empty to
+    # auto-detect from the stack folder -- that bootstrap file is NOT part of mem0,
+    # so its name differs per install (mem0_local:get_memory, mem0_mcp:build_memory, ...).
+    [string]$Mem0Factory = '',
     [ValidateSet('full','medium','minimum')][string]$HookCoverage = 'medium',
     [bool]$WarmBridge = $false,
     [switch]$RegisterTask,
@@ -55,10 +59,34 @@ $qdrant = $false; $llm = $false
 try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:6333/healthz' -TimeoutSec 3 | Out-Null; $qdrant = $true } catch {}
 try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:3030/v1/models' -TimeoutSec 3 | Out-Null; $llm = $true } catch {}
 $venvOk = $false
-# mem0_local.py lives at the stack ROOT, not in site-packages — probe with cwd there
-# (Installation-Findings D2 fix).
+# The stack bootstrap lives at the stack ROOT, not in site-packages — probe with cwd
+# there (Installation-Findings D2 fix). The factory name is auto-detected because that
+# file is not part of mem0 itself: each local stack names it differently.
 Push-Location $Mem0Install
-try { & $VenvPy -c "import mem0_local" 2>$null; $venvOk = ($LASTEXITCODE -eq 0) } catch {}
+try {
+    # NB: never pass an empty string as a native-command argument -- PS 5.1 drops it
+    # and argparse then errors on the missing value. Use the no-argument scan form.
+    if (-not $Mem0Factory) {
+        $scan = & $VenvPy -m mem0_adapter.install scan-stack --mem0-install $Mem0Install | Out-String
+        # @() must wrap the *property*, not the object: `@($o).candidates` member-
+        # enumerates outside the array, so a single hit unwraps to a bare string.
+        $cands = @(($scan | ConvertFrom-Json).candidates)
+        if ($cands.Count -gt 1) {
+            Write-Host "Multiple mem0 factory candidates found: $($cands -join ', ')"
+            Write-Host "Re-run with -Mem0Factory <module:function> to pick one."
+            exit 1
+        }
+        if ($cands.Count -eq 1) { $Mem0Factory = $cands[0]; Write-Host "Detected mem0 factory: $Mem0Factory" }
+    }
+    if (-not $Mem0Factory) { $Mem0Factory = 'mem0_local:get_memory' }
+    $probe = & $VenvPy -m mem0_adapter.install probe-stack --mem0-install $Mem0Install --factory $Mem0Factory | Out-String
+    $probeObj = $probe | ConvertFrom-Json
+    $venvOk = [bool]$probeObj.ok
+    if (-not $venvOk) {
+        Write-Host "WARNING: $Mem0Factory is not importable in the stack venv ($($probeObj.error))."
+        if ($probeObj.candidates) { Write-Host "  Stack offers: $($probeObj.candidates -join ', ')" }
+    }
+} catch { $venvOk = $false }
 finally { Pop-Location }
 $hooksDirOk = Test-Path $HooksDir
 # A down LLM does NOT abort (Installation.md step 2): extraction is unavailable but
@@ -80,7 +108,7 @@ function Write-JsonFile($obj, $name) {
     return $p
 }
 
-$params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; warm_bridge = $WarmBridge }
+$params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory }
 $paramsFile = Write-JsonFile $params 'params'
 Invoke-AdapterJson @('-m','mem0_adapter.install','write-config','--data-dir',$DataDir,'--params-file',$paramsFile)
 

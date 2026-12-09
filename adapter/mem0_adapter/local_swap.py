@@ -91,20 +91,65 @@ def _inject_stack_path(cfg) -> None:
             sys.path.insert(0, p)
 
 
-def memory(cfg=None):
-    """Lazy singleton around ``mem0_local.get_memory()``. Connection errors never raised
-    at import; they surface on first use and are handled by the callers."""
-    global _MEMORY_SINGLETON
-    if _MEMORY_SINGLETON is not None:
-        return _MEMORY_SINGLETON
+DEFAULT_FACTORY_SPEC = "mem0_local:get_memory"
+
+
+def parse_factory_spec(spec: str | None) -> tuple[str, str]:
+    """Split a ``"module:function"`` factory spec. A bare module name means
+    ``<module>:get_memory`` (the historical shape)."""
+    text = str(spec or DEFAULT_FACTORY_SPEC).strip()
+    module, _, func = text.partition(":")
+    module = module.strip()
+    func = func.strip() or "get_memory"
+    if not module:
+        raise LocalSwapError(f"mem0_factory {spec!r} is missing its module name")
+    return module, func
+
+
+def resolve_factory(cfg=None) -> Callable[[], Any]:
+    """Import the configured stack factory and return the callable.
+
+    The module name comes from ``config.mem0_factory`` because the bootstrap that
+    builds a configured ``Memory`` is NOT part of mem0 itself — it is whatever the
+    local stack happens to ship (``mem0_local.get_memory`` here, ``mem0_mcp.build_memory``
+    elsewhere). Hard-coding one name welded the adapter to a single machine.
+    """
     if cfg is None:
         from mem0_adapter import config as _config
 
         cfg = _config.load_config_safe()
     _inject_stack_path(cfg)
-    import mem0_local  # noqa: E402 - path injected above
+    module_name, func_name = parse_factory_spec(getattr(cfg, "mem0_factory", ""))
+    try:
+        module = __import__(module_name, fromlist=[func_name])
+    except ImportError as exc:
+        raise LocalSwapError(
+            f"cannot import the mem0 stack factory {module_name!r} "
+            f"(mem0_install={getattr(cfg, 'mem0_install', '')!r}): {exc}. "
+            f"Set mem0_factory in {getattr(cfg, 'config_path', 'config.json')} to the "
+            "module:function that returns a configured mem0 Memory on this machine "
+            f"(current: {getattr(cfg, 'mem0_factory', '') or DEFAULT_FACTORY_SPEC!r})."
+        ) from exc
+    factory = getattr(module, func_name, None)
+    if factory is None:
+        raise LocalSwapError(
+            f"module {module_name!r} has no attribute {func_name!r} "
+            f"(mem0_factory={module_name}:{func_name})"
+        )
+    if not callable(factory):
+        raise LocalSwapError(
+            f"mem0_factory target {module_name}:{func_name} is not callable"
+        )
+    return factory
 
-    _MEMORY_SINGLETON = mem0_local.get_memory()
+
+def memory(cfg=None):
+    """Lazy singleton around the configured stack factory. Connection errors never
+    raised at import; they surface on first use and are handled by the callers."""
+    global _MEMORY_SINGLETON
+    if _MEMORY_SINGLETON is not None:
+        return _MEMORY_SINGLETON
+    _MEMORY_SINGLETON = resolve_factory(cfg)()
     return _MEMORY_SINGLETON
 
 

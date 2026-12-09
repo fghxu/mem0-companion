@@ -32,6 +32,22 @@ DEFAULTS: dict[str, Any] = {
     "data_dir": "",  # resolved at load: <home>\.mem0\vscode-copilot-plugin
     "mem0_install": DEFAULT_MEM0_INSTALL,
     "python_exe": "",  # resolved at load: <mem0_install>\.venv\Scripts\python.exe
+    # Dotted "module:function" that returns a configured mem0 Memory object. The
+    # module name is NOT part of mem0 itself — it is whatever bootstrap the local
+    # stack happens to ship (this PC: mem0_local:get_memory; other installs expose
+    # it under a different name, e.g. mem0_mcp:build_memory). Overridable so the
+    # adapter is not welded to one stack's file layout.
+    "mem0_factory": "mem0_local:get_memory",
+    # Cold-path Qdrant/embedder topology. Values left null/empty are read from
+    # <mem0_install>\config.json; if that file does not exist (a stack wired in
+    # code rather than config), set these explicitly.
+    "stack_topology": {
+        "host": "",
+        "port": None,
+        "collection": "",
+        "embed_model": "",
+        "dims": None,
+    },
     "hook_coverage": "medium",
     "copilot_memory": "enabled",
     "warm_bridge": False,
@@ -213,6 +229,7 @@ class Config:
         self.machine_id: str = raw["machine_id"]
         self.mem0_install: str = raw["mem0_install"]
         self.python_exe: str = raw["python_exe"]
+        self.mem0_factory: str = raw["mem0_factory"]
         self.user_id: str = raw["user_id"]
         self.hook_coverage: str = raw["hook_coverage"]
         self.copilot_memory: str = raw["copilot_memory"]

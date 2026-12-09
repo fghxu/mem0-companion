@@ -269,3 +269,49 @@ lives under `servers`; an entry written under `mcpServers` is never read by VS C
   `tools/list` (`conversation_search`, …).
 - Smoke gate inside the run: `install` group `ok=true` (no-cloud audit, vendor drift,
   pytest 16 passed).
+
+---
+
+## 2026-12-09 (second PC): D14 — the installer was welded to *this* PC's stack layout
+
+Found when installing on a second machine. Its stack (`CopilotMemory`) failed pre-flight with
+`ModuleNotFoundError: No module named 'mem0_local'`, and reported that the gateway is
+configured in code + Windows Credential Manager rather than in a `.env`.
+
+**Root cause — and the diagnosis the target machine's agent made was wrong.** It concluded the
+machine "has not downloaded the official mem0 source code". Verified against the upstream fork
+at the pinned commit `cae3d8cd` (`git ls-files`) *and* the installed `mem0` package
+(`mem0.client`, `configs`, `memory`, …): **neither `mem0_local.py` nor `mem0_mcp.py` exists in
+mem0.** Both are hand-written bootstraps that whoever set up a local stack wrote for that
+machine. `mem0_local.get_memory` was never a mem0 API — our `local_swap.py` imported that one
+filename unconditionally, so the adapter only ever worked against this PC's stack.
+
+| # | Defect | Fix |
+|---|---|---|
+| D14 | `local_swap` hard-codes `import mem0_local`; `recall.load_topology` hard-crashes when the stack has no `config.json` | `mem0_factory` config key (`module:function`, default `mem0_local:get_memory`) + `parse_factory_spec`/`resolve_factory`; `stack_topology` overrides + tolerant layered `load_topology`; installer auto-detects via `scan-stack`/`probe-stack` and `-Mem0Factory` |
+
+Two PowerShell gotchas surfaced while verifying the fix (both in `install.ps1`, both silent):
+
+- **PS 5.1 drops empty-string arguments to native commands.** `--factory ''` never reached
+  argparse, which then exited 2 on a missing value. Fixed by adding an argument-free
+  `scan-stack` subcommand instead of relying on a default.
+- **`@($obj).prop` member-enumerates *outside* the array wrap.** A single scan hit came back as
+  a bare string, so `$cands[0]` was the character `'m'` and the installer probed a module named
+  `m`. Fixed to `@(($scan | ConvertFrom-Json).candidates)`.
+
+### Verification (this PC, LLM up)
+- `tests/unit/test_stack_factory.py` — 18 new tests (spec parsing, factory resolution incl.
+  missing module/attribute/non-callable, scan excluding nested + broken files, probe
+  ok/failure/empty, 4 topology-layering cases, config + env wiring). Full unit suite green.
+- `scan-stack` against the real stack → `["mem0_local:get_memory"]`; `probe-stack` with that
+  factory → `ok: true`.
+- `install.ps1 -WhatIf` → exit 0 under **PS 5.1** and **pwsh 7**, printing
+  `Detected mem0 factory: mem0_local:get_memory`.
+- Live: `local_swap.memory(cfg)` returns a `Memory`, and `Searcher.search()` returns hits —
+  i.e. the new resolution path works against the real stack, not just fakes.
+
+### On the second PC
+`install.ps1 -Mem0Install <path to CopilotMemory>` auto-detects `mem0_mcp:build_memory`
+(or pass it explicitly with `-Mem0Factory`). Because that stack has no `config.json`, add
+`stack_topology` to the adapter's `config.json` to point recall at the right Qdrant
+collection/dims. No mem0 repo clone is needed at runtime either way (see User-Manual §9).

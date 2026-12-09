@@ -242,6 +242,69 @@ def _bool(v: str) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "y", "on")
 
 
+# Names a local stack conventionally uses for "give me a configured Memory".
+_FACTORY_FN_NAMES = ("get_memory", "build_memory", "make_memory", "get_mem0")
+
+
+def scan_stack_factories(mem0_install: Path | str) -> list[dict[str, Any]]:
+    """Find ``module:function`` candidates that look like mem0 Memory factories.
+
+    The bootstrap that builds a configured ``Memory`` is not part of mem0 itself —
+    each local stack ships its own file under its own name. Scanning the stack root
+    lets the installer discover it instead of assuming one machine's layout.
+    """
+    import ast
+
+    root = Path(mem0_install)
+    found: list[dict[str, Any]] = []
+    if not root.is_dir():
+        return found
+    for py in sorted(root.glob("*.py")):
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8-sig"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _FACTORY_FN_NAMES:
+                found.append({"spec": f"{py.stem}:{node.name}", "file": str(py),
+                              "line": node.lineno})
+    return found
+
+
+def probe_stack(*, mem0_install: Path | str, factory: str) -> dict[str, Any]:
+    """Verify the configured factory imports, else report what the stack offers.
+
+    Runs inside the stack venv with the stack root importable, so it answers the
+    question the adapter actually asks at runtime: can I build a Memory here?
+    """
+    import importlib
+    import os
+    import sys
+
+    root = str(mem0_install)
+    if root and os.path.isdir(root) and root not in sys.path:
+        sys.path.insert(0, root)
+
+    module_name, _, func_name = str(factory or "").partition(":")
+    func_name = func_name or "get_memory"
+    error = ""
+    if module_name:
+        try:
+            module = importlib.import_module(module_name)
+            target = getattr(module, func_name, None)
+            if callable(target):
+                return {"ok": True, "factory": f"{module_name}:{func_name}",
+                        "candidates": []}
+            error = f"module {module_name!r} has no callable {func_name!r}"
+        except Exception as exc:  # noqa: BLE001 - report, never crash the installer
+            error = f"{type(exc).__name__}: {exc}"
+    else:
+        error = "no factory configured"
+
+    return {"ok": False, "factory": factory, "error": error,
+            "candidates": [c["spec"] for c in scan_stack_factories(root)]}
+
+
 def _json_arg(inline: str | None, path: str | None) -> Any:
     """Resolve a JSON argument given inline or via a file.
 
@@ -268,6 +331,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--qdrant"); p.add_argument("--llm"); p.add_argument("--venv")
     p.add_argument("--hooks-dir"); p.add_argument("--vendor")
     p.add_argument("--llm-required", default="true")
+
+    p = sub.add_parser("probe-stack")
+    p.add_argument("--mem0-install", required=True); p.add_argument("--factory", default="")
+
+    p = sub.add_parser("scan-stack")
+    p.add_argument("--mem0-install", required=True)
 
     p = sub.add_parser("render-write")
     p.add_argument("--python", required=True); p.add_argument("--dispatcher", required=True)
@@ -304,6 +373,10 @@ def main(argv: list[str] | None = None) -> int:
                          venv_import_ok=_bool(args.venv), hooks_dir_ok=_bool(args.hooks_dir),
                          vendor_check_ok=_bool(args.vendor),
                          llm_required=_bool(args.llm_required))
+    elif args.cmd == "probe-stack":
+        res = probe_stack(mem0_install=args.mem0_install, factory=args.factory)
+    elif args.cmd == "scan-stack":
+        res = {"candidates": [c["spec"] for c in scan_stack_factories(args.mem0_install)]}
     elif args.cmd == "render-write":
         obj = render_hooks(args.python, args.dispatcher, coverage=args.coverage)
         res = write_hooks_file(Path(args.target), obj, force=_bool(args.force))

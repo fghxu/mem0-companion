@@ -40,7 +40,8 @@ Two separate MCP servers coexist and must not be confused:
 
 1. The **mem0 local stack** installed and running — on this PC: `C:\git\ad-hoc\mem0-install`
    with its own `.venv` (mem0ai 2.2.1, qdrant-client, fastembed, openai, mcp), plus
-   `config.json` and `mem0_local.py`.
+   `config.json` and a memory factory (`mem0_local.py` here; the name varies per install and
+   is auto-detected — [§6.7a](#67a-a-stack-that-isnt-shaped-like-this-pcs-mem0_factory)).
 2. **Qdrant** listening on `127.0.0.1:6333` (`/healthz` returns `healthz check passed`).
    Required — install aborts without it.
 3. **An OpenAI-compatible LLM** on `127.0.0.1:3030/v1`. *Optional.* With it down, capture
@@ -153,6 +154,8 @@ never dropped. A corrupt file falls back to defaults rather than crashing a hook
 | Key | Default | Meaning |
 |---|---|---|
 | `mem0_install` | `C:\git\ad-hoc\mem0-install` | where the mem0 stack lives (drives `python_exe` + topology) |
+| `mem0_factory` | `mem0_local:get_memory` | **`module:function` that builds a live mem0 `Memory` object**, loaded from inside `<mem0_install>`. Not part of mem0 itself — every local stack names this bootstrap differently, so `install.ps1` auto-detects it (see [§6.7a](#67a-a-stack-that-isnt-shaped-like-this-pcs-mem0_factory)) |
+| `stack_topology` | `{}` (auto) | override what the recall path reads from `<mem0_install>\config.json`: `host`, `port`, `collection`, `embed_model`, `dims`. Use this when the stack has no `config.json` (gateway configured in code / OS credential store) |
 | `python_exe` | `<mem0_install>\.venv\Scripts\python.exe` | runtime used for hooks/MCP/bridge |
 | `data_dir` | `%USERPROFILE%\.mem0\vscode-copilot-plugin` | all state |
 | `user_id` | OS username, lower-cased | memory identity scope. **Never** chosen by the model |
@@ -243,11 +246,55 @@ embedder (`BAAI/bge-small-en-v1.5`, 384 dims). The adapter reads it at runtime
 (`recall.load_topology`) — it does **not** copy it. See [§6.8](#68-changing-the-llm-url-model--key)
 for the LLM knobs.
 
+The file is **optional**: if the stack has no `config.json` (its gateway is configured in
+code or in the OS credential store), the recall path falls back to built-in defaults and
+then to your `stack_topology` overrides. Layer order:
+
+1. built-in defaults (`127.0.0.1:6333`, collection `mem0`, `BAAI/bge-small-en-v1.5`, 384)
+2. `<mem0_install>\config.json` → `vector_store.config.*`, `embedder.config.*` (if present)
+3. `stack_topology` in the adapter's own `config.json` — wins over both; blank values ignored
+
+```json
+{ "stack_topology": { "host": "127.0.0.1", "port": 6333,
+                      "collection": "copilot_memory", "dims": 1024 } }
+```
+
+### 6.7a A stack that isn't shaped like this PC's (`mem0_factory`)
+The adapter needs one thing from the stack: a zero-argument callable returning a live mem0
+`Memory`. **That function is not part of mem0** — upstream ships no `mem0_local.py`; it is a
+hand-written bootstrap each local stack carries under its own name. So the name is
+configurable:
+
+```json
+{ "mem0_install": "D:\\stacks\\CopilotMemory", "mem0_factory": "mem0_mcp:build_memory" }
+```
+
+`install.ps1` auto-detects it: it scans the stack root's top-level `*.py` for a top-level
+function named `get_memory`, `build_memory`, `make_memory`, or `get_mem0`, then *imports it
+in the stack venv* to prove it works. Ambiguity is not guessed:
+
+```powershell
+.\scripts\install.ps1 -Mem0Install D:\stacks\CopilotMemory          # auto-detect
+.\scripts\install.ps1 -Mem0Install D:\stacks\CopilotMemory -Mem0Factory mem0_mcp:build_memory
+```
+
+To see what a stack offers without installing anything:
+
+```powershell
+$env:PYTHONPATH = "C:\git\mem0-companion\adapter"
+& "<stack>\.venv\Scripts\python.exe" -m mem0_adapter.install scan-stack --mem0-install "D:\stacks\CopilotMemory"
+```
+
+A factory inside the stack venv's `site-packages` (not a top-level file) is not auto-detected
+but works fine when named explicitly — the module is importable once the stack root is on
+`sys.path`.
+
 ### 6.8 Changing the LLM URL, model, and key
 
 **The adapter's own `config.json` deliberately has no LLM settings.** The LLM belongs to the
-mem0 stack; the adapter never talks to it directly — it calls `mem0_local.get_memory()`, and
-the stack builds the client. So you change it in the **stack**, not in the adapter.
+mem0 stack; the adapter never talks to it directly — it calls the factory in
+[`mem0_factory`](#67a-a-stack-that-isnt-shaped-like-this-pcs-mem0_factory) and the stack
+builds the client. So you change it in the **stack**, not in the adapter.
 
 | What | Where | Value on this PC |
 |---|---|---|
@@ -282,7 +329,8 @@ notepad C:\git\ad-hoc\mem0-install\.env
 
 **When does a change take effect?**
 - **LLM model/URL/key** — used only on the **capture/extraction** path, which runs inside the
-  per-event hook process (`dispatcher.py` → `capture.py` → `mem0_local.get_memory()`). Hooks
+  per-event hook process (`dispatcher.py` → `capture.py` → the stack factory, e.g.
+  `mem0_local.get_memory()`). Hooks
   are fresh processes, so the **next session-end capture** uses the new value. No restart
   needed. The warm bridge and the `mem0-companion` MCP server never call the LLM, so they are
   unaffected.
@@ -291,7 +339,8 @@ notepad C:\git\ad-hoc\mem0-install\.env
   embedder change.
 - **Qdrant host/port/collection** — read per process by `recall.load_topology`; the bridge
   caches it, so restart the bridge.
-- `mem0_local._load_dotenv()` uses `os.environ.setdefault`, so a variable already set in the
+- this PC's `mem0_local._load_dotenv()` uses `os.environ.setdefault`, so a variable already
+  set in the
   calling process **wins over `.env`**. Handy for a one-off:
   `$env:MEM0_LLM_MODEL="glm-5.4"` then run backfill — without editing any file.
 
@@ -382,7 +431,7 @@ Three distinct things get confused as "the mem0 code":
 
 | Thing | Needed at **runtime**? | Needed at **install** time? |
 |---|---|---|
-| **mem0 local stack** — `C:\git\ad-hoc\mem0-install` (its `.venv` with mem0ai/qdrant-client/fastembed/openai/mcp, `config.json`, `mem0_local.py`) + Qdrant on `:6333` | **Yes, required.** The adapter deliberately reuses this venv (ADR-010, "single shared venv") instead of duplicating dependencies | **Yes** |
+| **mem0 local stack** — `C:\git\ad-hoc\mem0-install` (its `.venv` with mem0ai/qdrant-client/fastembed/openai/mcp, an optional `config.json`, and a memory factory such as `mem0_local.get_memory` — see [§6.7a](#67a-a-stack-that-isnt-shaped-like-this-pcs-mem0_factory)) + Qdrant on `:6333` | **Yes, required.** The adapter deliberately reuses this venv (ADR-010, "single shared venv") instead of duplicating dependencies | **Yes** |
 | **mem0 upstream repo clone** — `C:\git\github\mem0-oss` | **No.** The 6 upstream modules it needs are already **vendored and committed** in `adapter\core\` (`memory_core`, `hook_runner`, `flush_worker`, `mcp_server`, `memory_cli`, `telemetry`; plus the generated `_harness_id.py`) with `.sync-manifest.json` pinning commit `cae3d8cd` + per-file hashes | **Yes, as written** — `install.ps1` step 1 runs `sync_core.py --check`, which rebuilds from the fork and exits 1 if it's absent (verified: `upstream source dir not found`) |
 | **repo's own test venv** — `C:\git\mem0-companion\.venv` (pytest) | No | **Yes** — the step 8 smoke gate (`run_conformance.py`) hardcodes it, and the stack venv has no pytest |
 

@@ -47,6 +47,20 @@ Default: `%USERPROFILE%\.mem0\vscode-copilot-plugin`. Uninstall never deletes th
 Path to the existing mem0 install (its `.venv\Scripts\python.exe` is the runtime for the
 hooks, dispatcher, MCP server, and bridge). Default: `C:\git\ad-hoc\mem0-install`.
 
+### -Mem0Factory
+
+Dotted `module:function` that returns a configured mem0 `Memory` object. Default: empty
+= auto-detect by scanning the `-Mem0Install` folder for a `get_memory`/`build_memory`/
+`make_memory`/`get_mem0` definition.
+
+That bootstrap file is **not part of mem0 itself** — every local stack ships its own
+under its own name (`mem0_local:get_memory` on one machine, `mem0_mcp:build_memory` on
+another), which is why the installer detects it instead of assuming one layout. If the
+scan finds several candidates it stops and asks you to name one; if it finds none it
+warns and keeps the `mem0_local:get_memory` default, so set this explicitly for stacks
+that wire their gateway in code. The chosen value is written to `config.json` as
+`mem0_factory`.
+
 ### -HookCoverage
 
 Which Copilot hook events to wire: `full`, `medium` (default), or `minimum`. Rendered
@@ -80,9 +94,11 @@ Switch. Print the plan and exit without writing anything.
 ## What install does (DESIGN §17)
 
 1. Vendor drift check (`sync_core.py --check`) — fails loudly before writing.
-2. Pre-flight: Qdrant `/healthz`, LLM `/v1/models`, venv imports `mem0_local`, hooks dir
-   exists. A down LLM does **not** abort (extraction is unavailable but recall/capture
-   degrade gracefully); a down Qdrant does.
+2. Pre-flight: Qdrant `/healthz`, LLM `/v1/models`, hooks dir exists, and the stack venv
+   imports the **memory factory** — auto-detected from the stack root (see `-Mem0Factory`),
+   since that bootstrap file is not part of mem0 and is named differently per install. A
+   down LLM does **not** abort (extraction is unavailable but recall/capture degrade
+   gracefully); a down Qdrant does.
 
    > **2026-12-08 note:** verified against this PC — `scripts\install.ps1` as written did
    > **not** satisfy this section (it aborted at pre-flight, and the LLM-down tolerance above

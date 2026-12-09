@@ -23,23 +23,55 @@ from typing import Any
 # ----------------------------------------------------------------- stack topology
 
 
+# Fallbacks that keep the cold path alive when a stack ships no config.json.
+_TOPOLOGY_DEFAULTS = {
+    "host": "127.0.0.1",
+    "port": 6333,
+    "collection": "mem0",
+    "embed_model": "BAAI/bge-small-en-v1.5",
+    "dims": 384,
+}
+
+
 def load_topology(cfg) -> dict:
-    """Read the mem0-install ``config.json`` for the Qdrant + embedder topology.
+    """Resolve the Qdrant + embedder topology for the cold recall path.
+
+    Layering (later wins): built-in defaults -> the mem0-install ``config.json``
+    (when that file exists) -> the ``stack_topology`` overrides in the adapter's own
+    config. A stack that wires its gateway in code instead of a ``config.json`` is
+    therefore still usable: set ``stack_topology`` and no stack file is needed.
 
     Returns ``{host, port, collection, embed_model, dims}``. Never imports mem0.
     """
+    topo = dict(_TOPOLOGY_DEFAULTS)
+
     root = Path(getattr(cfg, "mem0_install", "") or "")
     cfg_path = root / "config.json"
-    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-    vs = raw["vector_store"]["config"]
-    emb = raw["embedder"]["config"]
-    return {
-        "host": vs.get("host", "127.0.0.1"),
-        "port": int(vs.get("port", 6333)),
-        "collection": vs.get("collection_name", "mem0"),
-        "embed_model": emb.get("model", "BAAI/bge-small-en-v1.5"),
-        "dims": int(emb.get("embedding_dims") or vs.get("embedding_model_dims") or 384),
-    }
+    if cfg_path.exists():
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        vs = raw.get("vector_store", {}).get("config", {}) or {}
+        emb = raw.get("embedder", {}).get("config", {}) or {}
+        topo.update(
+            {
+                "host": vs.get("host") or topo["host"],
+                "port": int(vs.get("port") or topo["port"]),
+                "collection": vs.get("collection_name") or topo["collection"],
+                "embed_model": emb.get("model") or topo["embed_model"],
+                "dims": int(
+                    emb.get("embedding_dims")
+                    or vs.get("embedding_model_dims")
+                    or topo["dims"]
+                ),
+            }
+        )
+
+    overrides = getattr(cfg, "get", lambda _k, d=None: d)("stack_topology", {}) or {}
+    for key in _TOPOLOGY_DEFAULTS:
+        value = overrides.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        topo[key] = int(value) if key in ("port", "dims") else str(value)
+    return topo
 
 
 # ----------------------------------------------------------------- filter port (REST)
