@@ -447,9 +447,12 @@ def _local_forget_repo(repo: Any, *, include_project_memory: bool = False) -> di
     cfg = _config.load_config_safe()
     if not cfg.user_id or not getattr(repo, "project_id", None):
         return {"status": "error", "error": "Refusing to forget: wildcard scope"}
-    mem = memory(cfg)
     filters = {"user_id": cfg.user_id, "project_id": repo.project_id}
     try:
+        # Constructing the client dials Qdrant, so it belongs INSIDE the guard: with the
+        # stack down this must degrade to an error dict like every other local_* helper,
+        # not raise into the caller (DESIGN §5.7, fault-tolerance rule in §1.4).
+        mem = memory(cfg)
         found = mem.search("", filters=filters, top_k=200)
         ids = [m.get("id") for m in found.get("results", []) if m.get("id")]
         for mid in ids:
