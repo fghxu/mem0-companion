@@ -46,8 +46,8 @@ Preview without writing anything: add `-WhatIf`. Always run that first on a new 
 
 ## Parameters
 
-Each heading below is the exact `install.ps1` parameter name (kept in sync by the
-doc-lint test, TC-INS-06).
+Each heading below is the exact `install.ps1` parameter name, and vice versa (kept in
+sync in both directions by the doc-lint tests, TC-INS-06/07).
 
 ### -InstallRoot
 
@@ -133,6 +133,16 @@ from `adapter\hooks\hooks.json.template` into
 `%USERPROFILE%\.copilot\hooks\mem0-adapter.json` (both camelCase + PascalCase dialects).
 `minimum` = sessionStart + agentStop; `medium` adds userPromptSubmitted + preCompact;
 `full` adds PostToolUse, SubagentStart/Stop, sessionEnd.
+
+### -HookPython
+
+`auto` (default), `python`, or `pythonw`. Which interpreter the hook commands run.
+`auto` resolves to `pythonw.exe` next to the stack interpreter on Windows when that
+file exists (no console window flashes on every hook) and to `python.exe` otherwise;
+on POSIX it is always `python.exe`. `python`/`pythonw` force one dialect and warn when
+the file is missing instead of failing. The resolved path is printed by
+`render-write`, stored in `install-state.json`, and shown by `status --paths` as
+`hook_python_resolved`.
 
 ### -WarmBridge
 
@@ -278,8 +288,44 @@ Get-Content "$env:USERPROFILE\.mem0\vscode-copilot-plugin\logs\hooks.jsonl" -Tai
 ```
 
 Removes the hooks file (only if it carries our marker), the `mem0-companion` MCP entry,
-and the bridge task. Leaves the data dir and any other MCP servers untouched. Add
-`-PurgeData` to delete the data dir (destructive; confirm first).
+and the bridge task. Leaves the data dir and any other MCP servers untouched.
+
+## Uninstall parameters
+
+Each heading below is the exact `uninstall.ps1` parameter name (kept in sync by the
+doc-lint test, TC-INS-07).
+
+### -InstallRoot
+
+Repo root. Defaults to `uninstall.ps1`'s parent-of-parent, resolved in the script body.
+Only needed when the repo moved between install and uninstall.
+
+### -DataDir
+
+The data dir recorded at install time (`%USERPROFILE%\.mem0\vscode-copilot-plugin` by
+default). Uninstall reports it but never deletes it — see `-PurgeData`.
+
+### -Mem0Install
+
+Stack folder holding `.venv\Scripts\python.exe`, used to run the surgical uninstall
+logic in `mem0_adapter.install`. Must match the value used at install time.
+
+### -McpJson
+
+MCP registration to clean up. Must match the `-McpJson` used at install time:
+`%APPDATA%\Code\User\mcp.json` (VS Code, the default) or
+`%USERPROFILE%\.copilot\mcp-config.json` (Copilot CLI). Only the `mem0-companion`
+server is removed; sibling servers are preserved and a `.bak` is written.
+
+### -PurgeData
+
+Switch. Destructive: deletes the data dir (config, registry, evidence store, archive
+index, logs) after the surgical removal. Without it the data dir is left in place so a
+re-install picks up where this one stopped.
+
+### -WhatIf
+
+Switch. Print what would be removed and exit without touching anything.
 
 ## On-demand recall (prompt file)
 

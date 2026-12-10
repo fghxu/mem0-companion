@@ -23,6 +23,10 @@ param(
     # (D10: $PSScriptRoot/env composition in a default is fragile under 5.1).
     [string]$McpJson = '',
     [ValidateSet('full','medium','minimum')][string]$HookCoverage = 'medium',
+    # Hook interpreter mode (DESIGN §17 step 1, R-PYW-03). 'auto' picks pythonw.exe
+    # next to the stack interpreter on Windows when it exists, else python.exe.
+    # The resolved path is printed by render-write and stored in install-state.json.
+    [ValidateSet('auto','python','pythonw')][string]$HookPython = 'auto',
     [bool]$WarmBridge = $false,
     [switch]$RegisterTask,
     [switch]$Force,
@@ -111,7 +115,17 @@ $hooksDirOk = Test-Path $HooksDir
 $pf = Invoke-AdapterJson @('-m','mem0_adapter.install','pre-flight','--qdrant',$qdrant,'--llm',$llm,'--venv',$venvOk,'--hooks-dir',$hooksDirOk,'--vendor',1,'--llm-required',$false)
 if (-not $pf.ok) { Write-Error "Pre-flight failed: $($pf.failed -join ', ')"; exit 1 }
 
-if ($WhatIf) { Write-Host "[WhatIf] would write config, hooks, MCP entry, install-state"; exit 0 }
+if ($WhatIf) {
+    # Print the concrete targets, not just the step names, so the dry run doubles as a
+    # check that -DataDir/-McpJson point where the operator thinks they do (TC-INS-09).
+    Write-Host "[WhatIf] would write config       -> $(Join-Path $DataDir 'config.json')"
+    Write-Host "[WhatIf] would render hooks       -> $HooksFile (coverage=$HookCoverage, hook-python=$HookPython)"
+    Write-Host "[WhatIf] would register MCP entry -> $McpJson (server mem0-companion)"
+    if ($RegisterTask) { Write-Host "[WhatIf] would register task      -> mem0-adapter-bridge (logon, Limited)" }
+    Write-Host "[WhatIf] would write install-state -> $(Join-Path $DataDir 'install-state.json')"
+    Write-Host "[WhatIf] nothing was written"
+    exit 0
+}
 
 # 4. Write config.json.
 # JSON payloads go through temp files, never the command line: PS 5.1 strips the
@@ -125,13 +139,15 @@ function Write-JsonFile($obj, $name) {
     return $p
 }
 
-$params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory }
+$params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory }
 $paramsFile = Write-JsonFile $params 'params'
 Invoke-AdapterJson @('-m','mem0_adapter.install','write-config','--data-dir',$DataDir,'--params-file',$paramsFile)
 
 # 5. Render hooks.json.template -> hooks file (refuse overwrite without -Force).
-$render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--target',$HooksFile,'--force',$Force)
+#    render-write resolves the hook interpreter (DESIGN §17 step 5) and reports it.
+$render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--hook-python',$HookPython,'--target',$HooksFile,'--force',$Force)
 if ($render.status -eq 'refused') { Write-Error "Hooks file not overwritten: $($render.reason). Use -Force."; exit 1 }
+Write-Host "Hook interpreter: $($render.hook_python_resolved)"
 
 # 6. Register MCP server (idempotent, with backup).
 # Direct-path entry: VS Code launches this with NO PYTHONPATH, so the server must
@@ -168,6 +184,10 @@ finally {
 & $RepoPy (Join-Path $InstallRoot 'scripts\run_conformance.py') '--group' 'install' '--data-dir' $DataDir '--upstream' $Mem0Upstream
 if ($LASTEXITCODE -ne 0) { throw "smoke gate failed (run_conformance --group install)" }
 
-# 9. install-state.json.
-Invoke-AdapterJson @('-m','mem0_adapter.install','write-state','--data-dir',$DataDir,'--version','0.1.0','--params-file',$paramsFile)
+# 9. install-state.json (DESIGN §17 step 10: version, timestamp, params, resolved
+#    interpreter). The resolved path is only known after render, so record it here.
+$stateParams = @{} + $params
+$stateParams['hook_python_resolved'] = [string]$render.hook_python_resolved
+$stateFile = Write-JsonFile $stateParams 'state-params'
+Invoke-AdapterJson @('-m','mem0_adapter.install','write-state','--data-dir',$DataDir,'--version','0.1.0','--params-file',$stateFile)
 Write-Host "Install complete. Data dir: $DataDir"
