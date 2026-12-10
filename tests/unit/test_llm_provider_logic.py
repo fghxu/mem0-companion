@@ -15,6 +15,7 @@ not about whatever happens to be in ``C:\\git\\ad-hoc\\mem0-install\\config.json
 from __future__ import annotations
 
 import copy
+import os
 import sys
 from pathlib import Path
 
@@ -290,3 +291,55 @@ def test_llm_14e_bedrock_openai_route_is_not_mistaken_for_anthropic(tmp_path):
     assert llm["provider"] == "openai"
     assert llm["config"]["openai_base_url"] == \
         "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+
+
+# ---------------------------------------------------------------------------
+# G3 (patch doc §7): the module must import with ONLY ``adapter`` on PYTHONPATH.
+#
+# Every other test file in this repo puts ``adapter\core`` on sys.path itself, so
+# a module-level ``from memory_core import ...`` looks fine under pytest and then
+# raises ModuleNotFoundError in a plain shell running the documented command:
+#   $env:PYTHONPATH = 'C:\git\mem0-companion\adapter'
+#   python -m mem0_adapter doctor --llm
+# A subprocess with a controlled PYTHONPATH is the only way to pin this.
+# ---------------------------------------------------------------------------
+
+IMPORT_PROBE = (
+    "import sys; sys.path = [p for p in sys.path if 'core' not in p]; "
+    "import mem0_adapter.llm_provider as lp; "
+    "from mem0_adapter.config import load_config_safe; "
+    "print('import-ok'); "
+    "print('redact:', lp.redact_before_egress("
+    "[{'role':'user','content':'key sk-abcdefghijklmnopqrstuvwxyz123456'}], "
+    "load_config_safe())[0]['content'][:20])"
+)
+
+
+@pytest.mark.parametrize("as_module", [True, False])
+def test_llm_16_module_imports_without_core_on_path(tmp_path, as_module):
+    """DESIGN §1.4 lazy-import rule: importing the adapter must not require
+    ``adapter\\core`` to be on PYTHONPATH (patch doc gap G3)."""
+    import subprocess
+
+    adapter = str(ROOT / "adapter")
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+    env["PYTHONPATH"] = adapter
+    target = (
+        [sys.executable, "-m", "mem0_adapter.llm_provider"]
+        if as_module
+        else [sys.executable, "-c", IMPORT_PROBE]
+    )
+    proc = subprocess.run(
+        target, capture_output=True, text=True, env=env, timeout=120
+    )
+    if as_module:
+        # `python -m mem0_adapter.llm_provider` is the doctor CLI entry point; it
+        # must not die at import time. Exit code may be non-zero (no --llm probe
+        # target configured), but a traceback means the import itself failed.
+        assert "ModuleNotFoundError" not in proc.stderr, proc.stderr[-800:]
+        assert "Traceback" not in proc.stderr, proc.stderr[-800:]
+    else:
+        assert proc.returncode == 0, proc.stderr[-800:]
+        assert "import-ok" in proc.stdout
+        # redaction still works after the lazy import
+        assert "sk-abc" not in proc.stdout

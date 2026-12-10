@@ -25,9 +25,12 @@ from typing import Any, Callable
 
 from mem0_adapter import local_swap
 from mem0_adapter.platforms import log_stderr
-from memory_core import redact as _redact_secrets
 
 from mem0_adapter.config import Config, LLM_PROVIDERS
+
+#: Vendored flat-import modules (``memory_core``), added to sys.path on demand by
+#: :func:`_redact_secrets` rather than at import time — see gap G3.
+_CORE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
 
 __all__ = [
     "ANTHROPIC_VERSION",
@@ -278,6 +281,24 @@ def _home_dir() -> str:
         return os.path.expanduser("~")
     except Exception:  # noqa: BLE001 - unexpandable HOME just means no substitution
         return ""
+
+
+def _redact_secrets(content: str) -> str:
+    """Vendored secret scrubber, imported lazily.
+
+    ``memory_core`` lives in ``adapter\\core`` and uses flat imports, so it is only
+    importable when that directory is on ``sys.path``. Importing it at module level
+    made ``python -m mem0_adapter doctor --llm`` die with ModuleNotFoundError in a
+    plain shell (patch doc gap G3) — every other adapter module either bootstraps
+    the path (dispatcher.py) or reaches the vendored code through a function.
+    """
+    try:
+        from memory_core import redact
+    except ImportError:
+        if str(_CORE_DIR) not in sys.path:
+            sys.path.insert(0, str(_CORE_DIR))
+        from memory_core import redact
+    return redact(content)
 
 
 def redact_before_egress(messages: list[dict], cfg: Config) -> list[dict]:
