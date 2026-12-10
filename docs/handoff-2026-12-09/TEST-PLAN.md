@@ -60,6 +60,22 @@ Priority: **P0** = blocks acceptance stage 1 · **P1** = blocks stage 2/3 · **P
 | TC-PYW-08 | `self_test_hook` with a bogus interpreter path → `{"ok": false}` and the installer returns non-zero | U | crash instead of a verdict | P0 |
 | TC-PYW-09 | dispatcher invoked with `sys.stdout = None` and a valid payload → exit 0, no output, one `no-stdout` marker in `plugin-errors.log` | U | `AttributeError` on `print` | P0 |
 | TC-PYW-10 | `capture._log()`/`local_swap._log()` with `sys.stderr = None` → no exception | U | `AttributeError` | P0 |
+| TC-PYW-11 | `platforms.no_window_kwargs()` → `{"creationflags": CREATE_NO_WINDOW}` when `os.name == "nt"`, `{}` otherwise (both branches) | U | unconditional kwarg → `ValueError` on POSIX; missing kwarg → window returns | P0 |
+| TC-PYW-12 | after a production-style import (both `adapter` and `adapter\core` on `sys.path`), `memory_core._git is local_swap._local_git` | U | rebinding never applied → console child per `git` call | P0 |
+| TC-PYW-13 | `local_swap._local_git(repo, …)` output equals upstream `_git(...)` on a real repo for all four provenance calls; `""` for a bogus cwd instead of raising | U | provenance output changed / exception escapes | P0 |
+| TC-PYW-14 | `apply()` with the five required symbols and **no** `_git` applies cleanly and logs "console windows may reappear"; still raises `LocalSwapError` for missing **required** symbols; `_git` not in `REQUIRED_UPSTREAM_SYMBOLS` | U | optional rebinding became a hard dependency → upstream rename bricks the adapter | P0 |
+| TC-PYW-15 | Windows only: a console child spawned **with** `no_window_kwargs()` reports `GetConsoleWindow() == 0`; the flagless control reports non-zero where a console window is observable (headless window stations assert the positive guarantee + flag value only). Skipped on POSIX | I | mock-only proof; real suppression unverified | P0 |
+
+> **2026-12-10 dated note (append-only, no existing case renumbered):** TC-PYW-11..15 added by
+> [FIX-git-console-window.md](../handoff-2026-12-10/FIX-git-console-window.md) — after the hooks
+> moved to `pythonw.exe`, the vendored `memory_core._git()` spawned `git` four times per repo
+> resolution with no `creationflags`, and a console-subsystem child of a console-less parent gets a
+> NEW console (a visible window) on every `agentStop`. Fixed without editing `adapter\core\*`:
+> `platforms.no_window_kwargs()` + `local_swap._local_git()` rebound through a new
+> `OPTIONAL_REBINDINGS`. This section now holds **15** cases (the heading count above is the
+> original baseline and is left untouched per the append-only rule). TC-PYW-15's negative control
+> is measurement-gated: on a headless window station `GetConsoleWindow()` is 0 for every child and
+> `AllocConsole()` fails, so only the positive guarantee is assertable there.
 
 ## 4. TC-HST — hook file rendering and spelling (9)
 

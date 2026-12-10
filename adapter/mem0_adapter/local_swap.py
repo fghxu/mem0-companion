@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import socket
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -474,6 +475,32 @@ def _local_forget_repo(repo: Any, *, include_project_memory: bool = False) -> di
         return {"status": "error", "error": str(exc)}
 
 
+def _local_git(cwd: str, *args: str) -> str:
+    """``memory_core._git`` with a windowless child process (FIX handoff 2026-12-10).
+
+    ``git.exe`` is a console-subsystem program. The hook interpreter is now
+    ``pythonw.exe``, which has no console, so Windows allocated a NEW console (a
+    visible window) for each of the four ``git`` calls ``_resolve_repo_cached()``
+    makes per resolution — the flicker the user saw at every ``agentStop``.
+
+    Behaviour is otherwise identical to upstream: 0.5 s timeout, ``""`` on any
+    failure, stripped stdout on exit 0. Only the spawn flags differ, so provenance
+    output stays byte-identical (TC-PYW-13).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+            **platforms.no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 REBINDINGS: dict[str, Callable[..., Any]] = {
     "api_key": _local_api_key,
     "flush_session": local_flush_session,
@@ -481,6 +508,11 @@ REBINDINGS: dict[str, Callable[..., Any]] = {
     "_doctor_mem0_authentication": _local_doctor,
     "forget_remote_repo": _local_forget_repo,
 }
+
+#: Private upstream symbols we rebind *if present*. ``_git`` must NOT join
+#: REQUIRED_UPSTREAM_SYMBOLS: an upstream rename must not brick the adapter, it must
+#: only bring the console window back (loudly). TC-PYW-14 pins the tolerance.
+OPTIONAL_REBINDINGS: dict[str, Callable[..., Any]] = {"_git": _local_git}
 
 
 # ---------------------------------------------------------------- §5.1 / §5.9
@@ -499,4 +531,9 @@ def apply(ns: dict) -> None:
         )
     for name, fn in REBINDINGS.items():
         ns[name] = fn
+    for name, fn in OPTIONAL_REBINDINGS.items():
+        if name in ns:
+            ns[name] = fn
+        else:
+            _log(f"local_swap: upstream {name!r} not found; console windows may reappear")
     ns[_APPLIED_FLAG] = True

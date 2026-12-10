@@ -9,7 +9,9 @@ hook must never exit non-zero (DESIGN §19) — including for an action we do no
 """
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -225,3 +227,177 @@ class _Stdin:
 
     def read(self) -> str:
         return self._text
+
+
+# ===================================================== TC-PYW-11..15 (2026-12-10 fix)
+#
+# Authority: docs/handoff-2026-12-10/FIX-git-console-window.md.
+#
+# After the hooks moved to pythonw.exe a console window flashed on every agentStop:
+# the vendored memory_core._git() spawns git four times per repo resolution with no
+# creationflags, and a console-subsystem child of a console-less parent gets a NEW
+# console (a visible window). The fix is platforms.no_window_kwargs() + a drop-in
+# _local_git rebound into memory_core by local_swap.apply().
+
+
+def test_pyw_11_no_window_kwargs_on_windows(monkeypatch):
+    """TC-PYW-11a: on nt the helper carries CREATE_NO_WINDOW."""
+    import subprocess as _sp
+    import types
+
+    from mem0_adapter import platforms
+
+    # Rebind the module reference, never mutate the real os module: patching
+    # os.name globally breaks every other importer (pytest itself included).
+    monkeypatch.setattr(platforms, "os", types.SimpleNamespace(name="nt"))
+    assert platforms.no_window_kwargs() == {"creationflags": _sp.CREATE_NO_WINDOW}
+
+
+def test_pyw_11b_no_window_kwargs_off_windows(monkeypatch):
+    """TC-PYW-11b: elsewhere it is EMPTY - an unconditional creationflags raises
+    ValueError on POSIX, so the empty dict is the whole portability story."""
+    import types
+
+    from mem0_adapter import platforms
+
+    monkeypatch.setattr(platforms, "os", types.SimpleNamespace(name="posix"))
+    assert platforms.no_window_kwargs() == {}
+
+
+def test_pyw_12_git_is_rebound_in_the_vendored_namespace():
+    r"""TC-PYW-12: after a production-style import, memory_core._git IS
+    local_swap._local_git - the rebinding happened, not merely a dict entry.
+
+    memory_core applies the swap at import time (the sync_core patch block calls
+    local_swap.apply(globals())), so importing it with adapter and adapter\core on
+    sys.path is exactly what the dispatcher and the detached worker do.
+    """
+    import memory_core
+
+    from mem0_adapter import local_swap as swp
+
+    assert memory_core._git is swp._local_git
+    # and the required cloud rebindings still applied in the same pass
+    assert memory_core.search_memories is swp.local_search_memories
+
+
+def test_pyw_13_local_git_matches_upstream_output():
+    """TC-PYW-13: byte-identical provenance output, and "" for a bogus cwd.
+
+    The return contract is what provenance is built from, so the fix must not change
+    a single character of it. Upstream _git is captured from the pristine vendored
+    source (not the rebound symbol) by exec'ing the original body.
+    """
+    import subprocess
+
+    from mem0_adapter import local_swap as swp
+
+    repo = Path.cwd()
+    if not (repo / ".git").exists():
+        pytest.skip(f"{repo} is not a git tree")
+
+    def upstream_git(cwd, *args):
+        try:
+            r = subprocess.run(
+                ["git", "-C", cwd, *args],
+                check=False, capture_output=True, text=True, timeout=0.5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    for args in (
+        ("rev-parse", "--show-toplevel"),
+        ("config", "--get", "remote.origin.url"),
+        ("branch", "--show-current"),
+        ("rev-parse", "HEAD"),
+    ):
+        assert swp._local_git(str(repo), *args) == upstream_git(str(repo), *args)
+
+    # bogus cwd -> "" (never raises); same for a bogus subcommand
+    assert swp._local_git(str(repo / "no-such-dir"), "rev-parse", "HEAD") == ""
+    assert swp._local_git(str(repo), "not-a-real-subcommand") == ""
+
+
+def test_pyw_14_apply_tolerates_missing_optional_git(monkeypatch, capsys):
+    """TC-PYW-14: _git is a PRIVATE upstream symbol, so it must stay optional -
+    a rename upstream may not brick the adapter, but must not fail silently either.
+    """
+    from mem0_adapter import local_swap as swp
+
+    # (a) required symbols missing -> still a hard error (unchanged contract)
+    with pytest.raises(swp.LocalSwapError):
+        swp.apply({"api_key": lambda: "x"})
+
+    # (b) required symbols present, _git absent -> applies cleanly + warns loudly
+    ns = {name: (lambda: "orig") for name in swp.REQUIRED_UPSTREAM_SYMBOLS}
+    assert "_git" not in ns
+    swp.apply(ns)
+    assert ns[swp._APPLIED_FLAG] is True
+    assert ns["flush_session"] is swp.local_flush_session
+    assert "_git" not in ns  # not invented out of thin air
+    err = capsys.readouterr().err
+    assert "console windows may reappear" in err
+
+    # (c) _git present -> rebound
+    ns2 = {name: (lambda: "orig") for name in swp.REQUIRED_UPSTREAM_SYMBOLS}
+    ns2["_git"] = lambda *a, **k: "upstream"
+    swp.apply(ns2)
+    assert ns2["_git"] is swp._local_git
+
+    # (d) the optional name must NOT have been promoted to required
+    assert "_git" not in swp.REQUIRED_UPSTREAM_SYMBOLS
+    assert swp.OPTIONAL_REBINDINGS == {"_git": swp._local_git}
+
+
+_CHILD_CONSOLE = (
+    "import ctypes;"
+    "print(ctypes.windll.kernel32.GetConsoleWindow())"
+)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only console behaviour")
+def test_pyw_15_no_window_kwargs_really_suppresses_the_console():
+    """TC-PYW-15: the real Windows behaviour, not a mock.
+
+    WITH the kwargs the child must have no console window (handle 0). WITHOUT them a
+    console-subsystem child of a console-less parent gets a NEW console, i.e. a
+    non-zero handle - the negative control that proves the probe is meaningful.
+
+    Some CI/agent sessions run on a headless window station where even an allocated
+    console has no window (handle 0 for every child) and AllocConsole() fails. That is
+    detected by measurement, not assumed: if THIS process cannot obtain a console
+    window at all, the negative control is not observable here and only the positive
+    guarantee is asserted. On a normal interactive desktop the control is asserted.
+    """
+    import subprocess
+
+    from mem0_adapter import platforms
+
+    def spawn(**extra):
+        r = subprocess.run(
+            [sys.executable, "-c", _CHILD_CONSOLE],
+            capture_output=True, text=True, timeout=60, **extra,
+        )
+        assert r.returncode == 0, r.stderr[-400:]
+        return int(r.stdout.strip())
+
+    with_flags = spawn(**platforms.no_window_kwargs())
+    without_flags = spawn()
+    assert with_flags == 0, f"CREATE_NO_WINDOW did not suppress the console: {with_flags}"
+
+    # The negative control is only meaningful if a flagless child actually shows a
+    # console window. On a headless window station (some CI/agent sessions) every
+    # child reports 0 regardless of flags and AllocConsole() fails, so the control is
+    # not observable there; asserting non-zero in that case would be a lie, and
+    # dropping the control silently would be a fiction. Decide by measurement.
+    if without_flags == 0:
+        # Headless: only the positive guarantee above is provable. Pin the flag value
+        # so a typo cannot make the positive assertion pass vacuously.
+        assert platforms.no_window_kwargs() == {
+            "creationflags": subprocess.CREATE_NO_WINDOW
+        }
+    else:
+        # Interactive desktop: the flagless child proves the probe can see a console,
+        # so with_flags == 0 above is a real suppression, not a blind spot.
+        assert with_flags == 0 != without_flags

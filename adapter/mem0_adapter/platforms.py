@@ -218,3 +218,22 @@ def log_stdout(message: str) -> None:
 
 def _warn_loud(message: str) -> None:
     log_stderr(message)
+
+
+def no_window_kwargs() -> dict:
+    """Kwargs that stop a console-subsystem child from allocating a console (Windows only).
+
+    Under ``pythonw.exe`` the parent has no console, so Windows hands a **new** console
+    (a visible window) to every console child unless ``CREATE_NO_WINDOW`` is set —
+    ``capture_output=True`` does not help, because redirected pipes do not suppress
+    console allocation. Empty dict elsewhere: passing ``creationflags`` on POSIX raises.
+
+    Import-light and side-effect free — this module is imported by every hook process,
+    so ``subprocess`` is imported lazily inside the Windows branch (R-PYW, FIX
+    handoff 2026-12-10 §3.1).
+    """
+    if os.name != "nt":
+        return {}
+    import subprocess
+
+    return {"creationflags": subprocess.CREATE_NO_WINDOW}
