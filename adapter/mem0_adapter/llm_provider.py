@@ -1,0 +1,786 @@
+"""Memory + LLM selection for the adapter (DESIGN §22).
+
+One code path serves every LLM backend. Only the ``base_url`` decides the wire
+dialect, exactly like the reference client ``C:\\git\\cc\\pretoolhook\\src\\LlmReview.ps1``:
+a URL ending in ``/anthropic`` (or ``/v1/messages``) is Anthropic Messages, anything
+else is OpenAI-compatible chat-completions. ``provider: auto`` is the default; an
+explicit ``llm.provider`` overrides the URL.
+
+Embeddings, the vector store and recall never come through here — they stay on the
+local stack (SPEC R-LLM-01). This module is the only place allowed to build a
+non-local LLM client.
+
+Heavy clients (``mem0``, ``anthropic``, ``openai``, ``boto3``) and ``keyring`` are
+imported lazily inside functions so importing this module stays free of network
+libraries (TC-NET-04).
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+import sys
+import time
+from typing import Any, Callable
+
+from mem0_adapter import local_swap
+from mem0_adapter.platforms import log_stderr
+from memory_core import redact as _redact_secrets
+
+from mem0_adapter.config import Config, LLM_PROVIDERS
+
+__all__ = [
+    "ANTHROPIC_VERSION",
+    "DIALECT_RULES",
+    "LLMProviderError",
+    "build_llm",
+    "build_mem0_config",
+    "doctor",
+    "format_doctor",
+    "map_error",
+    "memory",
+    "normalize_base_url",
+    "redact_before_egress",
+    "resolve_key",
+    "reset_memory_factory_for_tests",
+    "select_dialect",
+    "select_provider",
+    "set_memory_factory_for_tests",
+]
+
+# --------------------------------------------------------------------------- dialect
+
+#: Ordered dialect routes, first match wins (DESIGN §22.4). The table is the single
+#: switch: adding a backend means adding a row, not editing an if-chain. The
+#: patterns are copied from ``LlmReview.ps1`` and are anchored at the end of the
+#: trimmed URL, because Bedrock serves both dialects from one hostname — only the
+#: route may decide, and a substring match would send ``/openai/v1`` to Anthropic.
+DIALECT_RULES: tuple[tuple[str, str], ...] = (
+    ("/v1/messages", "anthropic"),
+    ("/anthropic", "anthropic"),
+    ("/anthropic/v1", "anthropic"),
+)
+
+#: Hostnames whose bare form is the vendor's own Anthropic endpoint (§22.4 row 4).
+ANTHROPIC_HOSTS: tuple[str, ...] = ("api.anthropic.com",)
+
+#: Fallback when no route matches — the bare ``http://host:port`` / ``/v1`` form the
+#: local server and every OpenAI-compatible gateway answer on.
+DEFAULT_DIALECT = "openai"
+
+#: Providers that need an API key on the wire. Bedrock signs with the AWS chain.
+_KEYED_PROVIDERS = ("anthropic", "openai")
+
+#: §22.9: a missing SDK is reported with the exact install command.
+MISSING_DEPS = {
+    "anthropic": "pip install anthropic",
+    "openai": "pip install openai",
+    "aws_bedrock": "pip install boto3",
+}
+
+
+class LLMProviderError(RuntimeError):
+    """Configuration or provider error. Carries a §22.9 reason code."""
+
+    def __init__(self, message: str, *, reason: str = "llm-unavailable") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def select_dialect(base_url: str) -> str:
+    """Return the wire dialect for ``base_url`` ("anthropic" or "openai").
+
+    Mirrors the reference detection: the path decides, never the host, because AWS
+    Bedrock serves both dialects from the same hostname.
+    """
+    url = (base_url or "").strip().lower().rstrip("/")
+    if not url:
+        return DEFAULT_DIALECT
+    for needle, dialect in DIALECT_RULES:
+        if url.endswith(needle):
+            return dialect
+    host = _host_of(url).lower()
+    if host in ANTHROPIC_HOSTS or host.startswith("api.anthropic.com:"):
+        return "anthropic"
+    return DEFAULT_DIALECT
+
+
+def select_provider(cfg: Config) -> str:
+    """Resolve the effective provider: explicit override, else URL, else the stack."""
+    llm = cfg.llm
+    explicit = str(llm.get("provider") or "auto").strip().lower()
+    if explicit and explicit != "auto":
+        if explicit == "local":
+            # `local` is an alias of `stack` (deviation D18): the local stack's own LLM.
+            return "stack"
+        return explicit
+    base_url = str(llm.get("base_url") or "").strip()
+    if not base_url:
+        return "stack"
+    if not base_url.lower().startswith(("http://", "https://")):
+        raise LLMProviderError(
+            f"llm.base_url must be an http(s) URL, got {base_url!r}",
+            reason="llm-config",
+        )
+    return select_dialect(base_url)
+
+
+def normalize_base_url(url: str, dialect: str | None = None) -> str:
+    """Trim the URL to the form its client wants (DESIGN §22.5/§22.6).
+
+    Anthropic's SDK appends ``/v1/messages``, so the route is stripped. The OpenAI
+    SDK appends ``/chat/completions`` but not ``/v1``, so a bare origin gets ``/v1``.
+    ``dialect`` is inferred from the URL when not given — the reference client does
+    the same, which is why one function can serve both.
+    """
+    text = (url or "").strip().rstrip("/")
+    if not text:
+        return ""
+    if dialect is None:
+        dialect = select_dialect(text)
+    if dialect == "anthropic":
+        # §22.4: the SDK appends /v1/messages itself, so a full endpoint URL must be
+        # trimmed back to the route root, otherwise it becomes /v1/messages/v1/messages.
+        for needle in ("/v1/messages", "/v1"):
+            if text.lower().endswith(needle):
+                text = text[: len(text) - len(needle)].rstrip("/")
+                break
+        return text
+    if text.lower().endswith("/chat/completions"):
+        text = text[: -len("/chat/completions")].rstrip("/")
+    if text.lower().endswith("/v1") or text.lower().endswith("/openai"):
+        return text
+    # Bare scheme://host:port -> the local server's OpenAI root.
+    return f"{text}/v1"
+
+
+# --------------------------------------------------------------------------- key
+
+#: §22.3: the keyring is addressed by this fixed service/user pair.
+KEYRING_SERVICE = "mem0-companion"
+KEYRING_USER = "llm"
+
+#: §22.5: "the stack accepts any sentinel". The SDKs refuse to build a client
+#: without *some* key, so an unresolved key becomes this rather than an error.
+KEY_SENTINEL = "not-needed"
+
+
+def _keyring_key() -> str:
+    """Look the key up in the OS keyring. Seam for tests; never raises."""
+    try:
+        import keyring  # noqa: PLC0415 - optional dependency, lazy by design
+    except ImportError:
+        return ""
+    try:
+        return keyring.get_password(KEYRING_SERVICE, KEYRING_USER) or ""
+    except Exception:  # noqa: BLE001 - a broken keyring must not break capture
+        return ""
+
+
+def resolve_key(cfg: Config) -> str:
+    """Resolve the LLM API key: literal > env var > keyring > empty (DESIGN §22.3).
+
+    Never raises and never logs the key. An empty result means no key was found
+    anywhere; callers substitute the sentinel and :func:`doctor` reports "no key".
+    """
+    llm = cfg.llm
+    literal = str(llm.get("api_key") or "").strip()
+    if literal:
+        return literal
+    env_name = str(llm.get("api_key_env") or "").strip()
+    if env_name:
+        value = (os.environ.get(env_name) or "").strip()
+        if value:
+            return value
+    try:
+        stored = _keyring_key()
+    except Exception:  # noqa: BLE001 - a broken keyring backend is not fatal
+        stored = ""
+    if stored:
+        return stored
+    if env_name:
+        # §22.2: no key anywhere is a warning, not a hard failure — the local server
+        # accepts a sentinel, and a remote request fails later with a mapped llm-auth.
+        log_stderr(
+            f"mem0-companion: no LLM API key found; set the {env_name} environment "
+            f"variable or store it in the keyring service {KEYRING_SERVICE!r}."
+        )
+    return ""
+
+
+# --------------------------------------------------------------------------- config
+
+def _sampling(cfg: Config) -> dict[str, Any]:
+    out: dict[str, Any] = {"max_tokens": int(cfg.llm.get("max_tokens", 2048))}
+    temperature = cfg.llm.get("temperature")
+    if temperature is not None:
+        out["temperature"] = float(temperature)
+    return out
+
+
+def _stack_base(cfg: Config | None = None) -> dict[str, Any]:
+    """The stack's own config dict, used as the template for non-stack providers."""
+    local_swap._inject_stack_path(cfg)  # noqa: SLF001 - documented stack seam
+    from mem0_local import load_config  # noqa: PLC0415 - stack import, lazy by design
+
+    return load_config()
+
+
+def build_mem0_config(base: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    """Copy ``base`` and replace **only** the ``llm`` section (DESIGN §22.3).
+
+    Everything else — embedder, vector store, history DB, reranker — is inherited
+    unchanged, which is what keeps embeddings and recall local no matter which LLM
+    does the extraction (SPEC R-LLM-01).
+    """
+    out = copy.deepcopy(base)
+    provider = select_provider(cfg)
+    if provider == "stack":
+        return out
+
+    llm_section = cfg.llm
+    model = str(llm_section.get("model") or "").strip()
+    sampling = _sampling(cfg)
+
+    if provider in ("anthropic", "openai"):
+        raw = str(llm_section.get("base_url") or "").strip()
+        key = resolve_key(cfg) or KEY_SENTINEL
+        url_key = ("anthropic_base_url" if provider == "anthropic" else "openai_base_url")
+        config: dict[str, Any] = {"model": model, "api_key": key, **sampling}
+        if raw:
+            config[url_key] = normalize_base_url(raw, provider)
+    elif provider == "aws_bedrock":
+        # No API key: the AWS credential chain signs the request (§22.7).
+        config = {
+            "model": model,
+            "aws_region": str(llm_section.get("aws_region") or "").strip(),
+            **sampling,
+        }
+        profile = str(llm_section.get("aws_profile") or "").strip()
+        if profile:
+            config["aws_profile"] = profile
+    else:
+        raise LLMProviderError(
+            f"unsupported llm.provider {provider!r} "
+            f"(known: {', '.join(sorted(LLM_PROVIDERS))})",
+            reason="llm-config",
+        )
+
+    out["llm"] = {"provider": provider, "config": config}
+    return out
+
+
+# --------------------------------------------------------------------------- privacy
+
+def _home_dir() -> str:
+    """The user's home directory, for the ``redact_home_paths`` substitution."""
+    try:
+        return os.path.expanduser("~")
+    except Exception:  # noqa: BLE001 - unexpandable HOME just means no substitution
+        return ""
+
+
+def redact_before_egress(messages: list[dict], cfg: Config) -> list[dict]:
+    """Redact secrets (always) and home paths (per config) before sending (§22.10)."""
+    redact_home = bool(cfg.llm.get("redact_home_paths", True))
+    home = _home_dir()
+    out: list[dict] = []
+    for message in messages:
+        copy_ = dict(message)
+        content = copy_.get("content")
+        if isinstance(content, str):
+            if redact_home and home:
+                content = content.replace(home, "~")
+            copy_["content"] = _redact_secrets(content)
+        out.append(copy_)
+    return out
+
+
+# --------------------------------------------------------------------------- memory
+
+_MEMORY_FACTORY: Callable[[], Any] | None = None
+
+
+def set_memory_factory_for_tests(factory: Callable[[], Any] | None) -> None:
+    """Install a fake Memory for tests (DESIGN §22.12)."""
+    global _MEMORY_FACTORY
+    _MEMORY_FACTORY = factory
+
+
+def reset_memory_factory_for_tests() -> None:
+    """Drop the test factory and any cached client."""
+    global _MEMORY_FACTORY
+    _MEMORY_FACTORY = None
+
+
+def memory(cfg: Config | None = None):
+    """Return the Memory instance for the configured provider.
+
+    ``stack`` delegates to :mod:`mem0_adapter.local_swap` so the byte-identical
+    local path is preserved; every other provider builds a mem0 ``Memory`` whose
+    ``llm`` section comes from :func:`build_mem0_config`.
+    """
+    if _MEMORY_FACTORY is not None:
+        return _MEMORY_FACTORY()
+    cfg = cfg or _default_cfg()
+    if select_provider(cfg) == "stack":
+        # No cfg argument on purpose: this is the unchanged local path, and its
+        # singleton (and the tests' seam) is the zero-arg ``local_swap.memory()``.
+        return local_swap.memory()
+    return _build_memory(cfg)
+
+
+_MEM0_MEMORY_CACHE: dict[str, Any] = {}
+
+
+def _default_cfg() -> Config:
+    from mem0_adapter.config import load_config_safe
+
+    return load_config_safe()
+
+
+def _build_memory(cfg: Config):
+    provider = select_provider(cfg)
+    key = f"{provider}|{cfg.llm.get('model')}|{cfg.llm.get('base_url')}|{cfg.llm.get('aws_region')}"
+    cached = _MEM0_MEMORY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    base = _stack_base(cfg)
+    target = build_mem0_config(base, cfg)
+    try:
+        from mem0 import Memory  # noqa: PLC0415 - heavy, lazy by design
+    except ImportError as exc:  # pragma: no cover - depends on the host venv
+        raise LLMProviderError(
+            f"mem0 is required for provider {provider!r}: {exc}",
+            reason="llm-provider-missing",
+        ) from exc
+    try:
+        instance = Memory.from_config(target)
+    except ImportError as exc:
+        raise LLMProviderError(_missing_message(provider, exc),
+                               reason="llm-provider-missing") from exc
+    _pin_llm(getattr(instance, "llm", None), cfg, provider)
+    _MEM0_MEMORY_CACHE[key] = instance
+    return instance
+
+
+def build_llm(cfg: Config):
+    """Build just the mem0 LLM instance for ``cfg``, pinned to the §22.5/§22.6 contract.
+
+    Used by the tests that assert on the wire (no vector store involved) and handy
+    for probing. ``stack`` has no standalone LLM to build and raises.
+    """
+    provider = select_provider(cfg)
+    if provider == "stack":
+        raise LLMProviderError(
+            "the stack provider has no standalone LLM; use local_swap.memory()",
+            reason="llm-config",
+        )
+    section = build_mem0_config({}, cfg)["llm"]
+    local_swap._inject_stack_path(cfg)  # noqa: SLF001 - documented stack seam
+    try:
+        from mem0.utils.factory import LlmFactory  # noqa: PLC0415 - lazy by design
+    except ImportError as exc:
+        raise LLMProviderError(
+            f"mem0 is required for provider {provider!r}: {exc}",
+            reason="llm-provider-missing",
+        ) from exc
+    try:
+        llm = LlmFactory.create(section["provider"], section["config"])
+    except ImportError as exc:
+        raise LLMProviderError(_missing_message(provider, exc),
+                               reason="llm-provider-missing") from exc
+    _pin_llm(llm, cfg, provider)
+    return llm
+
+
+def _pin_llm(llm: Any, cfg: Config, provider: str) -> None:
+    """Pin the SDK client to the design contract and the configured retry budget.
+
+    The installed Anthropic SDK defaults to ``Authorization: Bearer`` and its own
+    ``anthropic-version``, which the Messages route (and the fake server that models
+    it) rejects; §22.6 requires ``x-api-key`` + ``anthropic-version: 2023-06-01`` and
+    no Bearer header. mem0 gives no way to pass headers, so the client is rebuilt.
+    """
+    client = getattr(llm, "client", None)
+    if provider == "anthropic":
+        _pin_anthropic_sampling(llm)
+    if client is None:
+        return
+    timeout = _timeout_sec(cfg)
+    max_retries = int(cfg.llm.get("max_retries", 3))
+    if provider != "anthropic":
+        client.max_retries = max_retries
+        client.timeout = timeout
+        return
+    try:
+        from anthropic import Anthropic, Omit  # noqa: PLC0415 - lazy by design
+    except ImportError as exc:
+        raise LLMProviderError(_missing_message("anthropic", exc),
+                               reason="llm-provider-missing") from exc
+    key = resolve_key(cfg) or KEY_SENTINEL
+    base_url = str((getattr(llm, "config", None) and
+                    getattr(llm.config, "anthropic_base_url", "")) or "").strip()
+    kwargs: dict[str, Any] = {
+        "api_key": key,
+        "max_retries": max_retries,
+        "timeout": timeout,
+        "default_headers": {
+            "anthropic-version": ANTHROPIC_VERSION,
+            "x-api-key": key,
+            "Authorization": Omit(),
+        },
+    }
+    if base_url:
+        kwargs["base_url"] = base_url
+    llm.client = Anthropic(**kwargs)
+
+
+#: §22.6: the Messages API version the adapter speaks, pinned rather than inherited
+#: from whatever the installed SDK happens to default to.
+ANTHROPIC_VERSION = "2023-06-01"
+
+
+def _pin_anthropic_sampling(llm: Any) -> None:
+    """Stop mem0 sending a sampling parameter the installed SDK cannot carry.
+
+    §22.6 lists ``temperature`` in the body, and mem0 adds it for model families it
+    considers sampling-capable. Recent Anthropic SDKs dropped the top-level
+    ``temperature`` argument from ``messages.create`` (it moved into
+    ``output_config``), so passing it is a ``TypeError`` before the request is even
+    built. When the installed SDK has no such parameter the adapter turns mem0's
+    sampling flag off; the request stays valid and simply uses the model default.
+    """
+    config = getattr(llm, "config", None)
+    if config is None or getattr(config, "enable_sampling_parameters", None) is False:
+        return
+    create = getattr(getattr(llm, "client", None), "messages", None)
+    create = getattr(create, "create", None)
+    if create is None:
+        return
+    try:
+        import inspect
+
+        params = inspect.signature(create).parameters
+    except (TypeError, ValueError):  # pragma: no cover - exotic client
+        return
+    if "temperature" not in params:
+        config.enable_sampling_parameters = False
+
+
+def _missing_message(provider: str, exc: BaseException) -> str:
+    return (
+        f"the LLM provider {provider!r} is missing its client library ({exc}). "
+        f"Install it with: {MISSING_DEPS.get(provider, 'pip install mem0ai')}"
+    )
+
+
+# --------------------------------------------------------------------------- errors
+
+#: Substrings that identify a failure class in a mem0/SDK exception. Checked in
+#: order; the first match wins (§22.9).
+ERROR_SIGNATURES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("llm-provider-missing", (
+        "library is required", "no module named", "not installed",
+        "pip install anthropic", "pip install openai", "pip install boto3",
+    )),
+    ("llm-auth", (
+        "invalid api key", "incorrect api key", "unauthorized", "forbidden",
+        "authentication", "authenticationerror", "401", "403",
+    )),
+    ("llm-throttled", (
+        "rate limit", "ratelimit", "too many requests", "429", "overloaded",
+        "throttl",
+    )),
+    ("llm-timeout", (
+        "timed out", "timeout", "timeouterror",
+    )),
+    ("llm-unavailable", (
+        "connection error", "connection refused", "connectionerror",
+        "unreachable", "unavailable", "apiconnectionerror",
+    )),
+)
+
+
+def map_error(exc: BaseException) -> str:
+    """Classify an extraction failure into a §22.9 reason code."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    for reason, needles in ERROR_SIGNATURES:
+        if any(needle in text for needle in needles):
+            return reason
+    return "llm-unavailable"
+
+
+# --------------------------------------------------------------------------- doctor
+
+def _host_of(url: str) -> str:
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(url)
+        return parts.netloc or parts.path
+    except Exception:  # noqa: BLE001 - doctor must not raise
+        return "?"
+
+
+#: §22.11: the raw error classes the doctor prints, keyed by §22.9 reason code.
+ERROR_CLASSES = {
+    "llm-provider-missing": "missing-sdk",
+    "llm-auth": "auth",
+    "llm-throttled": "throttle",
+    "llm-timeout": "timeout",
+    "llm-unavailable": "network",
+    "llm-config": "bad-request",
+}
+
+#: §22.9: what the operator should do about each class. Never contains a key.
+REMEDIATION = {
+    "missing-sdk": "install the client library: {install}",
+    "auth": "check the key in the keyring service 'mem0-companion' or the env var named "
+            "by llm.api_key_env; the request was not retried",
+    "throttle": "the provider is rate limiting; the queue keeps the payload and retries "
+                "with backoff up to llm.max_retries",
+    "timeout": "raise llm.timeout_ms or check that the endpoint is up",
+    "network": "the endpoint is unreachable; check llm.base_url and that the server listens",
+    "bad-request": "the provider rejected the request; check llm.model and llm.base_url",
+}
+
+
+def _timeout_sec(cfg: Config) -> float:
+    """llm.timeout_ms is the configured budget (§22.2); the SDKs want seconds."""
+    try:
+        return max(float(cfg.llm.get("timeout_ms", 60000)), 1.0) / 1000.0
+    except (TypeError, ValueError):
+        return 60.0
+
+
+def doctor(cfg: Config | None = None) -> dict[str, Any]:
+    """Probe the configured LLM without touching the vector store (§22.11).
+
+    Returns the report dict; never raises and never includes the key.
+    """
+    cfg = cfg or _default_cfg()
+    report: dict[str, Any] = {
+        "provider": "stack",
+        "dialect": "-",
+        "model": "-",
+        "host": "-",
+        "auth": "stack default",
+        "egress": "loopback",
+        "latency_ms": None,
+        "usage": {},
+        "reply": "",
+        "result": "ok",
+        "error_class": "",
+        "remediation": "",
+    }
+    try:
+        provider = select_provider(cfg)
+    except LLMProviderError as exc:
+        report.update(result="error", error_class="bad-request", reply=str(exc),
+                      remediation=REMEDIATION["bad-request"])
+        return report
+    report["provider"] = provider
+
+    if provider == "stack":
+        # The stack's own endpoint is whatever mem0_local was configured with; read it
+        # from the stack config so the doctor describes the real target.
+        base_url, model = _stack_endpoint(cfg)
+        report["model"] = model or "-"
+        report["host"] = _host_of(base_url) or "-"
+        report["dialect"] = _DIALECT_LABELS[select_dialect(base_url)] if base_url else "-"
+        if not base_url:
+            report["reply"] = "stack endpoint unknown; not probed"
+            report["result"] = "warn"
+            return report
+        return _probe(report, cfg, base_url, key="", model=model)
+
+    base_url = str(cfg.llm.get("base_url") or "")
+    model = str(cfg.llm.get("model") or "")
+    report["dialect"] = _DIALECT_LABELS[select_dialect(base_url)]
+    report["model"] = model or "-"
+    report["host"] = _host_of(base_url) or "-"
+    report["egress"] = "ALLOWED" if cfg.llm.get("allow_cloud_egress") else "loopback"
+    key = "" if provider == "aws_bedrock" else resolve_key(cfg)
+    report["auth"] = {"anthropic": "x-api-key", "openai": "bearer",
+                      "aws_bedrock": "aws-sigv4"}[provider]
+    if not key and provider != "aws_bedrock":
+        report["auth"] += " (no key resolved)"
+    if provider == "aws_bedrock":
+        report["result"] = "warn"
+        report["reply"] = ("native bedrock probe needs boto3 and AWS credentials; "
+                           "use the /anthropic or /openai route to probe")
+        return report
+    if not base_url:
+        report.update(result="error", error_class="bad-request",
+                      reply="llm.base_url is empty",
+                      remediation=REMEDIATION["bad-request"])
+        return report
+    return _probe(report, cfg, base_url, key=key, model=model)
+
+
+#: §22.11 prints these labels, not the mem0 provider names.
+_DIALECT_LABELS = {"anthropic": "anthropic-messages", "openai": "openai-chat"}
+
+
+def _stack_endpoint(cfg: Config) -> tuple[str, str]:
+    """``(base_url, model)`` of the stack's own LLM, or ``("", "")`` if unknown."""
+    try:
+        base = _stack_base(cfg)
+    except Exception:  # noqa: BLE001 - the doctor reports, never raises
+        return "", ""
+    section = base.get("llm") or {}
+    conf = section.get("config") or {}
+    key = "openai_base_url" if section.get("provider") == "openai" else "anthropic_base_url"
+    return str(conf.get(key) or ""), str(conf.get("model") or "")
+
+
+def _probe(report: dict[str, Any], cfg: Config, base_url: str, *, key: str,
+           model: str) -> dict[str, Any]:
+    """Send one minimal request and record the outcome in ``report``."""
+    started = time.monotonic()
+    try:
+        text, usage = _raw_completion(cfg, base_url=base_url, key=key, model=model)
+    except LLMProviderError as exc:
+        report.update(result="error", reply=str(exc),
+                      error_class=ERROR_CLASSES.get(exc.reason, "network"),
+                      remediation=_remediation(exc.reason, report["provider"]))
+        return report
+    except Exception as exc:  # noqa: BLE001 - doctor reports, never raises
+        reason = map_error(exc)
+        report.update(result="error", reply=str(exc),
+                      error_class=ERROR_CLASSES.get(reason, "network"),
+                      remediation=_remediation(reason, report["provider"]))
+        return report
+    report["latency_ms"] = int((time.monotonic() - started) * 1000)
+    report["reply"] = (text or "")[:80]
+    report["usage"] = usage
+    if (text or "").strip():
+        report["result"] = "ok"
+    else:
+        report.update(result="error", error_class="bad-request",
+                      reply="empty reply", remediation=REMEDIATION["bad-request"])
+    return report
+
+
+def _remediation(reason: str, provider: str) -> str:
+    text = REMEDIATION.get(ERROR_CLASSES.get(reason, "network"), "")
+    return text.format(install=MISSING_DEPS.get(provider, "pip install anthropic"))
+
+
+def _raw_completion(cfg: Config, *, base_url: str, key: str,
+                    model: str) -> tuple[str, dict[str, Any]]:
+    """Minimal loopback-friendly completion using the SDK for the dialect."""
+    dialect = select_dialect(base_url)
+    probe = redact_before_egress(
+        [{"role": "user", "content": "Reply with exactly: ok"}], cfg)
+    prompt = probe[0]["content"]
+    timeout = _timeout_sec(cfg)
+    trimmed = normalize_base_url(base_url, dialect)
+    if dialect == "anthropic":
+        try:
+            from anthropic import Anthropic, Omit  # noqa: PLC0415 - lazy by design
+        except ImportError as exc:
+            raise LLMProviderError(_missing_message("anthropic", exc),
+                                   reason="llm-provider-missing") from exc
+        probe_key = key or KEY_SENTINEL
+        client = Anthropic(api_key=probe_key, base_url=trimmed, max_retries=0,
+                           timeout=timeout,
+                           default_headers={
+                               "anthropic-version": ANTHROPIC_VERSION,
+                               "x-api-key": probe_key,
+                               "Authorization": Omit(),
+                           })
+        resp = client.messages.create(
+            model=model, max_tokens=64, system="You are a connectivity probe.",
+            messages=[{"role": "user", "content": prompt}], timeout=timeout,
+        )
+        text = "".join(getattr(b, "text", "") or ""
+                       for b in (getattr(resp, "content", None) or [])
+                       if getattr(b, "type", "") == "text")
+        return text, _usage_dict(getattr(resp, "usage", None))
+
+    try:
+        from openai import OpenAI  # noqa: PLC0415 - lazy by design
+    except ImportError as exc:
+        raise LLMProviderError(_missing_message("openai", exc),
+                               reason="llm-provider-missing") from exc
+    client = OpenAI(api_key=key or KEY_SENTINEL, base_url=trimmed, max_retries=0,
+                    timeout=timeout)
+    resp = client.chat.completions.create(
+        model=model, max_tokens=64,
+        messages=[{"role": "user", "content": prompt}], timeout=timeout,
+    )
+    choices = getattr(resp, "choices", None) or []
+    message = getattr(choices[0], "message", None) if choices else None
+    text = getattr(message, "content", "") or ""
+    return text, _usage_dict(getattr(resp, "usage", None))
+
+
+def _usage_dict(usage: Any) -> dict[str, Any]:
+    """Normalise both envelopes to ``{input, output}`` as §22.11 prints them."""
+    if usage is None:
+        return {}
+    out: dict[str, Any] = {}
+    for out_key, names in (("input", ("input_tokens", "prompt_tokens")),
+                           ("output", ("output_tokens", "completion_tokens"))):
+        for name in names:
+            value = getattr(usage, name, None)
+            if value is not None:
+                out[out_key] = value
+                break
+    return out
+
+
+def format_doctor(report: dict[str, Any]) -> str:
+    """Render the §22.11 text block. Never contains the key."""
+    lines = [
+        f"provider: {report.get('provider')}  dialect: {report.get('dialect')}  "
+        f"model: {report.get('model')}",
+        f"host: {report.get('host')}  auth: {report.get('auth')}  "
+        f"egress: {report.get('egress')}",
+        f"latency_ms: {report.get('latency_ms')}  usage: {_fmt_usage(report.get('usage'))}  "
+        f"result: {report.get('result')}",
+    ]
+    if report.get("error_class"):
+        lines.append(f"error_class: {report['error_class']}")
+    if report.get("reply"):
+        lines.append(f"detail: {report['reply']}")
+    if report.get("remediation"):
+        lines.append(f"remediation: {report['remediation']}")
+    return "\n".join(lines)
+
+
+def _fmt_usage(usage: Any) -> str:
+    if not usage:
+        return "{}"
+    return "{input: " + str(usage.get("input", "-")) + ", output: " + \
+        str(usage.get("output", "-")) + "}"
+
+
+# --------------------------------------------------------------------------- CLI
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m mem0_adapter doctor --llm`` (SPEC R-LLM-08). Exit code never fails."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="mem0_adapter doctor",
+                                     description="Probe the configured providers.")
+    parser.add_argument("--llm", action="store_true",
+                        help="run one minimal round-trip through the extraction LLM")
+    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    args = parser.parse_args(argv)
+    if not args.llm:
+        parser.print_help()
+        return 2
+    from mem0_adapter.config import load_config_safe
+
+    report = doctor(load_config_safe())
+    if args.json:
+        import json
+
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(format_doctor(report))
+    return 0 if report.get("result") == "ok" else 1

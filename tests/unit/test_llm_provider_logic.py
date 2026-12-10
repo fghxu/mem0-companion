@@ -1,0 +1,292 @@
+"""TC-LLM-01/02/05/06/14 — the pure logic of the extraction-LLM provider.
+
+Authority: DESIGN §22.3 (module contract), §22.4 (dialect table, copied from
+``C:\\git\\cc\\pretoolhook\\src\\LlmReview.ps1``), SPEC R-LLM-01/03/04.
+
+These cases need no network and no mem0: they pin the *decision* the adapter makes
+about a URL before any client is built. The wire behaviour (what actually goes over
+the socket) is in ``tests/integration/test_llm_provider_wire.py``.
+
+The ``base`` mapping is the shape ``mem0_local.load_config()`` returns on this PC
+(embedder / llm / vector_store / history_db_path / version); it is written out here
+rather than loaded from the stack so the assertions are about the transformation,
+not about whatever happens to be in ``C:\\git\\ad-hoc\\mem0-install\\config.json``.
+"""
+from __future__ import annotations
+
+import copy
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+for p in (ROOT / "adapter", ROOT / "adapter" / "core"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from mem0_adapter import llm_provider as lp
+from mem0_adapter.config import load_config
+
+CLOUD_ANTHROPIC = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"
+
+
+def stack_base() -> dict:
+    """A faithful stand-in for ``mem0_local.load_config()``."""
+    return {
+        "embedder": {
+            "provider": "openai",
+            "config": {
+                "model": "BAAI/bge-small-en-v1.5",
+                "openai_base_url": "http://127.0.0.1:3030/v1",
+                "embedding_dims": 384,
+                "api_key": "sk-local",
+            },
+        },
+        "llm": {
+            "provider": "openai",
+            "config": {
+                "model": "deepseek-v4-flash",
+                "openai_base_url": "http://127.0.0.1:3030/v1",
+                "max_tokens": 2000,
+                "temperature": 0.1,
+                "api_key": "sk-local",
+            },
+        },
+        "vector_store": {
+            "provider": "qdrant",
+            "config": {"host": "127.0.0.1", "port": 6333, "collection_name": "mem0",
+                       "path": "/tmp/qdrant", "on_disk": True},
+        },
+        "history_db_path": "/tmp/history.db",
+        "version": "v3",
+    }
+
+
+def make_cfg(tmp_path, *, llm=None, env=None):
+    import json
+
+    data = tmp_path / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "config.json").write_text(json.dumps({"llm": llm or {}}), encoding="utf-8")
+    return load_config(data_dir=data, env=env or {})
+
+
+# ------------------------------------------------------------------ TC-LLM-01
+
+
+@pytest.mark.parametrize("provider", ["stack", "local", "auto"])
+def test_llm_01_stack_provider_returns_the_stack_config_unchanged(tmp_path, provider):
+    """R-LLM-01: the default path must be *byte-identical* to today's stack config."""
+    cfg = make_cfg(tmp_path, llm={"provider": provider})
+    base = stack_base()
+    out = lp.build_mem0_config(base, cfg)
+    assert out == base, "the stack path disturbed the config"
+    assert out is not base, "build_mem0_config must copy, not mutate the caller's dict"
+    assert base == stack_base(), "build_mem0_config mutated the base it was given"
+
+
+def test_llm_01b_stack_path_is_a_deep_copy(tmp_path):
+    """Deep equality is not enough — a shared sub-dict would let later writes leak."""
+    cfg = make_cfg(tmp_path, llm={"provider": "stack"})
+    base = stack_base()
+    out = lp.build_mem0_config(base, cfg)
+    out["vector_store"]["config"]["collection_name"] = "mutated"
+    assert base["vector_store"]["config"]["collection_name"] == "mem0"
+
+
+# ------------------------------------------------------------------ TC-LLM-02
+
+
+def test_llm_02_only_the_llm_section_changes(tmp_path):
+    """R-LLM-02: embeddings and recall stay local — they must not be touched."""
+    cfg = make_cfg(tmp_path, llm={
+        "provider": "auto",
+        "base_url": CLOUD_ANTHROPIC,
+        "allow_cloud_egress": True,
+        "model": "anthropic.claude-sonnet-4-5",
+        "api_key": "k",
+    })
+    base = stack_base()
+    out = lp.build_mem0_config(base, cfg)
+
+    for section in ("embedder", "vector_store", "history_db_path", "version"):
+        assert out[section] == base[section], f"{section} changed"
+    assert out["llm"] != base["llm"]
+
+    llm = out["llm"]
+    assert llm["provider"] == "anthropic"
+    conf = llm["config"]
+    assert conf["model"] == "anthropic.claude-sonnet-4-5"
+    assert conf["api_key"] == "k"
+    assert conf["anthropic_base_url"] == "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"
+    assert conf["max_tokens"] == cfg.llm["max_tokens"]
+    assert conf["temperature"] == cfg.llm["temperature"]
+    # §22.6: an unknown field is a 400 on the Messages endpoint.
+    assert "seed" not in conf and "response_format" not in conf
+
+
+def test_llm_02b_openai_section_shape(tmp_path):
+    cfg = make_cfg(tmp_path, llm={
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+        "model": "deepseek-v4-flash", "api_key": "sk-local",
+    })
+    llm = lp.build_mem0_config(stack_base(), cfg)["llm"]
+    assert llm["provider"] == "openai"
+    assert llm["config"]["openai_base_url"] == "http://127.0.0.1:3030/v1"
+
+
+def test_llm_02c_aws_bedrock_section_shape(tmp_path):
+    cfg = make_cfg(tmp_path, llm={
+        "provider": "aws_bedrock", "model": "anthropic.claude-sonnet-4-5",
+        "aws_region": "us-east-1", "aws_profile": "corp",
+    })
+    llm = lp.build_mem0_config(stack_base(), cfg)["llm"]
+    assert llm["provider"] == "aws_bedrock"
+    assert llm["config"]["aws_region"] == "us-east-1"
+    assert llm["config"]["model"] == "anthropic.claude-sonnet-4-5"
+    # SigV4 carries the credential; no api_key may be sent.
+    assert "api_key" not in llm["config"]
+
+
+# ------------------------------------------------------------------ TC-LLM-05
+
+
+@pytest.mark.parametrize("given,expected", [
+    ("https://host.example/anthropic", "https://host.example/anthropic"),
+    ("https://host.example/anthropic/", "https://host.example/anthropic"),
+    ("https://host.example/anthropic/v1", "https://host.example/anthropic"),
+    ("https://host.example/anthropic/v1/messages", "https://host.example/anthropic"),
+    ("https://host.example/anthropic/v1/messages/", "https://host.example/anthropic"),
+])
+def test_llm_05_normalize_base_url_trims_anthropic_forms(given, expected):
+    """The SDK appends /v1/messages itself; a full endpoint URL must be trimmed."""
+    assert lp.normalize_base_url(given, "anthropic") == expected
+
+
+@pytest.mark.parametrize("given,expected", [
+    ("http://127.0.0.1:3030", "http://127.0.0.1:3030/v1"),
+    ("http://127.0.0.1:3030/", "http://127.0.0.1:3030/v1"),
+    ("http://127.0.0.1:3030/v1", "http://127.0.0.1:3030/v1"),
+])
+def test_llm_05b_openai_base_always_ends_in_v1(given, expected):
+    """The chat-completions SDK appends /chat/completions, so the base needs /v1."""
+    assert lp.normalize_base_url(given, "openai") == expected
+
+
+# ------------------------------------------------------------------ TC-LLM-06
+
+
+def test_llm_06_explicit_key_wins_over_env_and_keyring(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEM0_LLM_API_KEY", "from-env")
+    monkeypatch.setattr(lp, "_keyring_key", lambda: "from-keyring")
+    cfg = make_cfg(tmp_path, llm={"api_key": "explicit", "api_key_env": "MEM0_LLM_API_KEY"})
+    assert lp.resolve_key(cfg) == "explicit"
+
+
+def test_llm_06b_env_wins_over_keyring(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEM0_LLM_API_KEY", "from-env")
+    monkeypatch.setattr(lp, "_keyring_key", lambda: "from-keyring")
+    cfg = make_cfg(tmp_path, llm={"api_key": "", "api_key_env": "MEM0_LLM_API_KEY"})
+    assert lp.resolve_key(cfg) == "from-env"
+
+
+def test_llm_06c_keyring_is_the_last_resort(tmp_path, monkeypatch):
+    monkeypatch.delenv("MEM0_LLM_API_KEY", raising=False)
+    monkeypatch.setattr(lp, "_keyring_key", lambda: "from-keyring")
+    cfg = make_cfg(tmp_path, llm={"api_key": "", "api_key_env": "MEM0_LLM_API_KEY"})
+    assert lp.resolve_key(cfg) == "from-keyring"
+
+
+def test_llm_06d_no_key_anywhere_is_empty_with_a_warning(tmp_path, monkeypatch, capsys):
+    """Gateway mode is allowed: an empty key must warn, never raise (§22.6 'only when a
+    key is resolved')."""
+    monkeypatch.delenv("MEM0_LLM_API_KEY", raising=False)
+    monkeypatch.setattr(lp, "_keyring_key", lambda: "")
+    cfg = make_cfg(tmp_path, llm={"api_key": "", "api_key_env": "MEM0_LLM_API_KEY"})
+    assert lp.resolve_key(cfg) == ""
+    err = capsys.readouterr().err
+    assert "MEM0_LLM_API_KEY" in err, "the warning must name the variable it looked for"
+
+
+def test_llm_06e_keyring_failure_is_not_fatal(tmp_path, monkeypatch):
+    """No keyring backend on a machine is normal; it must degrade to env/empty."""
+    monkeypatch.delenv("MEM0_LLM_API_KEY", raising=False)
+
+    def boom():
+        raise RuntimeError("no keyring backend available")
+
+    monkeypatch.setattr(lp, "_keyring_key", boom)
+    cfg = make_cfg(tmp_path, llm={"api_key": "", "api_key_env": "MEM0_LLM_API_KEY"})
+    assert lp.resolve_key(cfg) == ""
+
+
+# ------------------------------------------------------------------ TC-LLM-14
+
+
+MATRIX = [
+    # (base_url, provider, expected dialect)
+    ("http://127.0.0.1:3030/v1", "auto", "openai"),
+    ("http://127.0.0.1:3030", "auto", "openai"),
+    ("https://gateway.example.com/v1", "auto", "openai"),
+    ("https://gateway.example.com/openai/v1", "auto", "openai"),
+    (CLOUD_ANTHROPIC, "auto", "anthropic"),
+    ("https://host.example/anthropic/v1", "auto", "anthropic"),
+    ("https://host.example/anthropic/v1/messages", "auto", "anthropic"),
+    ("https://api.anthropic.com", "auto", "anthropic"),
+    ("https://api.anthropic.com/v1", "auto", "anthropic"),
+    ("", "auto", "stack"),
+    ("", "local", "stack"),
+    ("", "stack", "stack"),
+]
+
+
+@pytest.mark.parametrize("url,provider,expected", MATRIX)
+def test_llm_14_select_provider_matrix(tmp_path, url, provider, expected):
+    """§22.4 — one switch for both URL types, copied from the reference client."""
+    cfg = make_cfg(tmp_path, llm={"provider": provider, "base_url": url,
+                                  "allow_cloud_egress": True})
+    assert lp.select_provider(cfg) == expected
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1:3030/v1",
+    CLOUD_ANTHROPIC,
+    "https://host.example/anthropic/v1/messages",
+    "https://api.anthropic.com",
+    "",
+])
+@pytest.mark.parametrize("explicit", ["openai", "anthropic", "aws_bedrock", "stack"])
+def test_llm_14b_explicit_provider_overrides_detection(tmp_path, url, explicit):
+    cfg = make_cfg(tmp_path, llm={"provider": explicit, "base_url": url,
+                                  "allow_cloud_egress": True,
+                                  "model": "anthropic.claude-sonnet-4-5",
+                                  "aws_region": "us-east-1"})
+    assert lp.select_provider(cfg) == explicit
+
+
+@pytest.mark.parametrize("url,expected", [
+    # The reference client's own examples, kept verbatim so a drift here is visible.
+    ("http://127.0.0.1:3030/v1", "openai"),
+    ("http://localhost:3030/v1", "openai"),
+    ("https://bedrock-runtime.us-east-1.amazonaws.com/anthropic", "anthropic"),
+    ("https://bedrock-runtime.us-east-1.amazonaws.com/anthropic/v1/messages", "anthropic"),
+    ("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "openai"),
+])
+def test_llm_14c_reference_urls(url, expected):
+    """§22.4 exists so the adapter accepts exactly the URLs LlmReview.ps1 accepts."""
+    assert lp.select_dialect(url) == expected
+
+
+def test_llm_14e_bedrock_openai_route_is_not_mistaken_for_anthropic(tmp_path):
+    """The same host serves both routes; only the path may decide the dialect."""
+    cfg = make_cfg(tmp_path, llm={
+        "provider": "auto",
+        "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+        "allow_cloud_egress": True, "model": "gpt-5-mini",
+    })
+    assert lp.select_provider(cfg) == "openai"
+    llm = lp.build_mem0_config(stack_base(), cfg)["llm"]
+    assert llm["provider"] == "openai"
+    assert llm["config"]["openai_base_url"] == \
+        "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"

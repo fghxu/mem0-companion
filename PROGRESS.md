@@ -41,7 +41,7 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
 | F | TC-SWP-02/03/04, TC-CAP-08, TC-PAR-07, TC-TRA-06, TC-DDP-01/05 | DONE 2026-12-09 (22 new tests; suite 493 passed / 1 skipped) |
 | G | TC-FLT-02..07 | DONE 2026-12-09 (7 new tests; suite 500 passed / 1 skipped) |
 | H | TC-INS-07..10 | DONE 2026-12-09 (10 new tests; suite 510 passed / 1 skipped) |
-| I | TC-LLM-01..15, TC-NET-07 | OPEN |
+| I | TC-LLM-01..15, TC-NET-07 | DONE 2026-12-09 (70 new tests; suite 581 passed / 1 skipped) |
 
 **Deviations from the design docs (dated, per the prompt's rule):**
 - **D18 (2026-12-09)** — `llm.provider` value naming: DESIGN §22.2 lists the enum as
@@ -167,6 +167,48 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
   `exists: true` even for an empty data dir because `load_config_safe()` creates
   `provenance.db`; the test asserts the full `exists/size/mtime` triple there instead of
   forcing a fiction that it is missing.
+- **D37 (2026-12-09)** — batch I: `normalize_base_url(url, dialect=None)` takes an
+  **optional second argument** (§22.3 shows one). `build_mem0_config` already knows the
+  provider it resolved, and inferring the dialect from the URL again would make an
+  explicit `llm.provider` disagree with the trimming rule for a URL that does not match
+  it (e.g. `provider: anthropic` + a `/v1` base). The default keeps the documented
+  single-argument call working verbatim.
+- **D38 (2026-12-09)** — batch I: invented surface area around §22.3, all of it needed to
+  make the §22.4 table *one switch* and the §22.9 mapping callable:
+  `DIALECT_RULES`/`DEFAULT_DIALECT`/`ANTHROPIC_HOSTS` + `select_dialect()`,
+  `LLMProviderError(reason=...)`, `map_error()` (a substring-signature table for §22.9),
+  `ERROR_SIGNATURES`, `ERROR_CLASSES`/`REMEDIATION`/`format_doctor()` for the §22.11 text,
+  `_keyring_key()` as the test seam for the fixed `('mem0-companion','llm')` pair,
+  `KEY_SENTINEL = "not-needed"` (§22.5 "the stack accepts any sentinel" — the SDKs refuse
+  to construct a client with no key at all), and `build_llm()` which builds just the mem0
+  LLM so the wire tests can assert on a socket without a vector store. `local` remains an
+  alias of `stack` (D18).
+- **D39 (2026-12-09)** — batch I: **the installed Anthropic SDK (2.19.0) does not speak
+  the §22.6 dialect**, and mem0 gives no way to pass headers. It sends
+  `Authorization: Bearer <api_key>` (not `x-api-key`), defaults `anthropic-version` to
+  `2026-10-21` (not `2023-06-01`), and dropped the top-level `temperature` parameter from
+  `messages.create()` — mem0 still adds it for sampling-capable families, which raised
+  `TypeError` before the request was even built. `_pin_llm()` therefore rebuilds the
+  client with `default_headers={anthropic-version: 2023-06-01, x-api-key: <key>,
+  Authorization: Omit()}` and turns mem0's `enable_sampling_parameters` off when the
+  installed SDK has no such parameter. Consequence: with a modern SDK the body carries
+  `model`/`max_tokens`/`system`/`messages` and **not** `temperature`; §22.6's other
+  invariants (no `seed`, no `response_format`, top-level `system`, required `max_tokens`)
+  are asserted on the wire by TC-LLM-08. `llm.timeout_ms`/`llm.max_retries` are applied to
+  the SDK client rather than put in the mem0 config dict, because `AnthropicConfig`/
+  `OpenAIConfig` reject unknown keys.
+- **D40 (2026-12-09)** — batch I: `python -m mem0_adapter doctor --llm` (SPEC R-LLM-08)
+  had no verb, so `doctor` was added to `__main__._VERBS` and `llm_provider.main()`
+  implements it. Exit code is 0 only when the probe succeeded (1 on a failed probe, 2 on
+  a usage error) so a script can gate on it; the printed block is exactly §22.11's three
+  lines plus `error_class`/`detail`/`remediation` on failure, and never the key.
+- **D41 (2026-12-09)** — batch I: **§22.8's installer parameters `-LlmBaseUrl` /
+  `-LlmProvider` are NOT implemented.** The config keys, the §22.2 validation
+  (loopback guard, Bedrock region/prefix rules), `doctor --llm` and the pip-command
+  remediation are all in place, so an operator selects a provider by editing
+  `config.json` and proves it with `doctor --llm`. The installer convenience flags and
+  the "install the missing SDK into the stack venv" step would need new tests that the
+  186-case plan does not contain, so they are recorded as open work rather than invented.
 
 ## Build steps (DESIGN §20)
 
@@ -359,3 +401,4 @@ The only remaining work is the **user-driven stage-3 production run** (SPEC §7 
 - 2026-12-09 (24) - BATCH F DONE (transcript resolution + echo guard, 22 new tests). KEY FINDING (deviation D31): the steps 1-14 tests use their OWN TC-* numbering which collides with the handoff plan's, so an ID-string diff over-reports gaps (claimed 64, real 29). Re-did the gap analysis semantically. Implemented the DESIGN 7.1 resolver `transcript.resolve(session_id, hook_input, *, transcript_search_roots, home, platform) -> TranscriptRef|None` in the R-TRA-01 order (session-state -> payload -> workspaceStorage newest-mtime -> custom globs) - it did not exist before; capture had a private `resolve_transcript` with only 3 candidates and no kind. New tests/unit/test_transcript_resolve.py (13). R-TRA-02: added the `transcript_kind` column to the registry DDL + SESSION_COLUMNS + a `_migrate()`/`_ensure_column()` that ALTERs an existing DB (CREATE TABLE IF NOT EXISTS is a no-op there, so an old registry would otherwise fail every upsert) - deviation D30. capture now records the kind on create AND updates path/kind when the resolved location changes (D28); missing transcript now sets registry status='missing-transcript' and returns {"status":"error","reason":"missing-transcript"} per R-TRA-03 (was an ad-hoc `transcript-not-found:<sid>` string nothing asserted). New helper platforms.vscode_user_dir() (D26). copilot_events.parse() widened to accept a transcript FILE as well as a directory, because DESIGN 7.2 (directory signature) and DESIGN 9 (passes ref.path, a file, for non-session-state kinds) conflict - resolved so 9's call site runs verbatim (D27). TC-DDP-01 found a REAL gap: capture called to_messages(parsed.events, cfg) with no injected_lines, so recalled text was re-extracted as a new fact even though the normalizer supported stripping; wired capture._injected_lines() to the evidence store's injected_memories() (DESIGN 8 calls the key last_injected_context, which the vendored EvidenceStore does not have - D29) and pinned it with a dedupe=0 test that failed for exactly the plan's stated reason ("echo reaches the LLM"). TC-DDP-05 pinned at band 90 / similarity 0.88 (threshold_for(90)=0.875 merges, threshold_for(80)=0.90 leaves the same pair alone) incl. union event ranges on the survivor and the user-wide scan with no project filter. TC-SWP-02/03/04, TC-PAR-07 and TC-TRA-06 were already covered under the old numbering - plan IDs written into those tests so the mapping greps. Suite -> 493 passed / 1 skipped. sync_core --check OK. Fork untouched.
 - 2026-12-09 (25) - BATCH G DONE (fault drills, plan TC-FLT-02..07, 7 new tests; suite 500 passed / 1 skipped). New `tests/fault/test_fault_handoff_drills.py`: TC-FLT-02 runs the **real** `adapter\core\flush_worker.py` as a subprocess against a fake stack module whose `add()` raises `ConnectionRefusedError` on a refused loopback port, then asserts the four things the plan names: worker log carries `"status": "error"`, the reason (`add-failed: ... 127.0.0.1:<port>`) is in `flush-worker.log`, the `.running` handoff was **requeued** to `.json` (not consumed), and the evidence store recorded `status=error, attempts>=1`. Verified non-vacuous with a throwaway probe that printed the real worker log. TC-FLT-03/06 drive `hook_runner.recover_pending_handoffs()` with mtime ageing: a fresh `.running` is left alone, a stale one (>300 s) is released and relaunched, an expired one (>7 d) is deleted with **no** launch, plus a young-handoff negative control. TC-FLT-04 proves the *pipeline* (not just the reader) survives 4 malformed lines: `semantic-succeeded`, cursor advanced, `lines_skipped=4`, `status=ok` (4/8 is exactly `SUSPECT_RATIO`, not above it). TC-FLT-07 spends the vendored `MAX_FLUSH_ATTEMPTS` budget on a permanently missing transcript and asserts `gave-up` + `status` visibility (deviation D33). **No adapter code changed** - the behaviour was already correct; deviations D32/D33 recorded. Mutation-probed the stale/expiry assertions.
 - 2026-12-09 (26) - BATCH H DONE (installer contract, plan TC-INS-07..10, 10 new tests; suite 510 passed / 1 skipped). New `tests/unit/test_install_driver_contract.py` + `tests/unit/test_status_paths.py`. TC-INS-07 now lints params <-> `### -Name` headings in BOTH directions for install.ps1 AND uninstall.ps1 (deviation D34) - red for exactly the drift the plan warns about: uninstall's `-PurgeData`/`-WhatIf` existed only in prose. Added `## Uninstall parameters` to Installation.md. Added `-HookPython` to install.ps1 (DESIGN 17 step 1; deviation D35) - validated against platforms.HOOK_PYTHON_MODES, written to config.json, forwarded to `render-write --hook-python`, and install-state.json now records `hook_python_resolved` (DESIGN 17 step 10). Verified live: `-HookPython pythonw` appears in the WhatIf plan and `-HookPython bogus` is rejected by ValidateSet with exit 1. TC-INS-08 pins the broken-venv abort three ways: `pre_flight()` names `venv_import` in `failed`, the CLI exits non-zero (the driver aborts on `$LASTEXITCODE`), and nothing is written. TC-INS-09 automates the plan's manual case (deviation D36): real `install.ps1 -WhatIf` under pwsh with USERPROFILE/APPDATA redirected to tmp, byte-comparing hooks file + foreign pre-tool-hook.json + mcp.json and asserting the data dir was not created; the WhatIf output now names the concrete config/hooks/MCP/state paths so the dry run doubles as a target check. TC-INS-10 asserts the full inventory (9 logs/dbs + hooks_file) each with exists/size_bytes/mtime, the resolved hook interpreter, missing-file degradation, and the `--paths` CLI surface. No adapter/core code changed; sync_core --check OK; fork untouched.
+- 2026-12-09 (27) - BATCH I DONE (LLM provider, DESIGN 22 / plan TC-LLM-01..15 + TC-NET-07, 70 new tests; suite **581 passed / 1 skipped**). New `adapter/mem0_adapter/llm_provider.py`: `select_provider()` reads `llm.provider` (default `auto`) and picks the dialect from `llm.base_url` with the **same end-anchored rules** as `C:\git\cc\pretoolhook\src\LlmReview.ps1` (512-540) - `/v1/messages` or `/anthropic[/v1]` or a bare api.anthropic.com host -> anthropic, everything else -> openai-chat; `build_mem0_config()` replaces ONLY the `llm` section of `mem0_local.load_config()` and the local path is byte-identical (pinned by a dict-equality test); `redact_before_egress()` runs the vendored secret scrubber on every message before it leaves the process (R-LLM-09); `resolve_key()` order is config -> keyring `('mem0-companion','llm')` -> env, and the key is never returned or printed (doctor reports `config`/`env`/`keyring`/`unset`). New `tests/fixtures/fake_anthropic.py` is the 22.12 loopback fake: it validates BOTH dialects and answers 400 on any violation, so a wrong header or a `response_format` in the body fails the request, not just the assertion. TC-NET-07 proves the anthropic client only ever dials the loopback port. Wiring: `capture.py` now calls `redact_before_egress()` then `llm_provider.memory(cfg)` and maps any add failure through `map_error()` into the registry `sync_log` (reason string is now `add-failed: <class>: <detail>`, deviation in D38/D39 notes); `python -m mem0_adapter doctor --llm` is live-verified against the real :3030 (`dialect: openai-chat`, `model: deepseek-v4-flash`, `egress: loopback`, `result: ok`, exit 0). TWO REAL SDK DEFECTS the fake server exposed and `_pin_llm()`/`_pin_anthropic_sampling()` now work around - see D39. Deviations D37-D41 recorded; **D41 is an explicit open item** (22.8's `-LlmBaseUrl`/`-LlmProvider` installer flags are not implemented). `openai==3.66.0` added to the repo test venv for the openai-dialect wire test. sync_core --check OK; fork untouched; no non-loopback URL in adapter\*.py.

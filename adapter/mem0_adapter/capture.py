@@ -19,6 +19,7 @@ from typing import Any
 
 from mem0_adapter import CAPTURE_VERSION
 from mem0_adapter import archive as archive_mod
+from mem0_adapter import llm_provider
 from mem0_adapter import normalizer
 from mem0_adapter import platforms
 from mem0_adapter import transcript as transcript_mod
@@ -132,6 +133,20 @@ def _injected_lines(store, repo, session_id: str) -> list[str]:
 def _directory_chain(directory: str) -> list[str]:
     parts = [p for p in (directory or "").replace("\\", "/").split("/") if p]
     return ["/".join(parts[: i + 1]) for i in range(len(parts))]
+
+
+def _provider_detail(cfg, reason: str, exc: BaseException) -> str:
+    """Log line for a provider failure; a missing SDK carries its pip command (R-LLM-05)."""
+    detail = str(exc)
+    if reason == "llm-provider-missing":
+        try:
+            provider = llm_provider.select_provider(cfg)
+        except Exception:  # noqa: BLE001 - the log line must not fail the capture
+            provider = ""
+        install = llm_provider.MISSING_DEPS.get(provider, "")
+        if install and install not in detail:
+            detail = f"{detail} install it with: {install}"
+    return detail
 
 
 # ----------------------------------------------------------------- main pipeline
@@ -270,6 +285,9 @@ def capture_session(
         messages = normalizer.to_messages(
             parsed.events, cfg, injected_lines=_injected_lines(store, repo, session_id)
         )
+        # §22.10: redaction runs immediately before the call, so nothing sensitive can
+        # leave the machine even when the extraction LLM is remote.
+        messages = llm_provider.redact_before_egress(messages, cfg)
         if not messages:
             registry.advance_cursor(
                 cfg.machine_id, session_id, cursor=parsed.new_offset,
@@ -279,7 +297,14 @@ def capture_session(
             return {"status": "nothing-to-flush"}
 
         # 6. add() in batches (serial), link each ADD to provenance
-        mem = local_swap.memory()
+        try:
+            mem = llm_provider.memory(cfg)
+        except Exception as exc:  # missing SDK / bad provider -> same requeue path
+            reason = llm_provider.map_error(exc)
+            detail = _provider_detail(cfg, reason, exc)
+            registry.log(reason, detail[:500])
+            _log(f"memory() failed for {session_id}: {detail}")
+            return {"status": "error", "reason": f"add-failed: {reason}: {exc}"}
         memory_ids: list[str] = []
         new_memories: list[dict[str, Any]] = []
         msg_index = 0
@@ -296,8 +321,14 @@ def capture_session(
                     prompt=INSTRUCTIONS,
                 )
             except Exception as exc:  # stack/LLM down -> caller requeues
-                _log(f"add() failed for {session_id}: {exc}")
-                return {"status": "error", "reason": f"add-failed: {exc}"}
+                # §22.9: classify the provider failure so `status` can name it, and
+                # record the remediation for a missing SDK (R-LLM-05). The cursor is
+                # deliberately left where it was: the handoff is retried.
+                reason = llm_provider.map_error(exc)
+                detail = _provider_detail(cfg, reason, exc)
+                registry.log(reason, detail[:500])
+                _log(f"add() failed for {session_id}: {detail}")
+                return {"status": "error", "reason": f"add-failed: {reason}: {exc}"}
             for item in res.get("results", []):
                 if item.get("event") == "ADD" and item.get("id"):
                     memory_ids.append(item["id"])
