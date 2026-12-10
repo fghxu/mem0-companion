@@ -255,6 +255,7 @@ def backfill_session(cfg, item: dict, *, mem, searcher, registry, infer: bool = 
     for batch in normalizer.chunk_messages(messages):
         event_range = (msg_index, msg_index + len(batch) - 1)
         msg_index += len(batch)
+        # build_metadata already drops mem0's promoted identity keys (TC-SEC-03).
         md = build_metadata(cfg, None, row, parsed, event_range)
         md["origin"] = "backfill"
         md["machine"] = machine

@@ -68,15 +68,32 @@ def sniff_dialect(payload: dict) -> str:
 # ----------------------------------------------------------------- payload logging
 
 
+DEFAULT_HOOK_LOG_MAX_CHARS = 2000
+
+
 def log_payload(cfg, action: str, payload: dict) -> None:
-    """Append a redacted one-line record to ``<data>\\logs\\hooks.jsonl`` (§6.3)."""
+    """Append a redacted, bounded one-line record to ``<data>\\logs\\hooks.jsonl`` (§6.3).
+
+    Redaction runs on the *serialised* payload so secrets nested in objects are caught,
+    and it runs **before** truncation so a secret straddling the cut cannot survive as a
+    remnant (TC-SEC-01/02). The original size stays in ``payload_chars`` so an operator
+    can tell a short payload from a clipped one.
+    """
     try:
         log_dir = Path(cfg.data_dir) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
+        cap = int(getattr(cfg, "hook_log_max_chars", DEFAULT_HOOK_LOG_MAX_CHARS)
+                  or DEFAULT_HOOK_LOG_MAX_CHARS)
         redacted = memory_core.redact(json.dumps(payload, ensure_ascii=False, default=str))
+        record: dict[str, Any] = {"action": action, "payload_chars": len(redacted)}
+        if len(redacted) > cap:
+            record["payload"] = redacted[:cap]
+            record["truncated"] = True
+        else:
+            record["payload"] = redacted
         with (log_dir / "hooks.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"action": action, "payload": redacted}) + "\n")
-    except OSError:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except (OSError, TypeError, ValueError):
         pass
 
 

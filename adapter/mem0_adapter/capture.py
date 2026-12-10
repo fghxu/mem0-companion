@@ -25,6 +25,16 @@ from mem0_adapter.parsers import get_parser, resolve_parser
 
 DEFAULT_PARSER = "copilot-events"
 
+# mem0 promotes these out of the payload into top-level entity fields (TC-SEC-03). A
+# copy inside ``metadata`` is therefore a *second* identity for the same memory, which
+# makes search filters ambiguous. Identity travels only as an add() kwarg.
+IDENTITY_KEYS = ("user_id", "agent_id", "run_id", "actor_id")
+
+
+def strip_identity_keys(metadata: dict) -> dict:
+    """Return ``metadata`` without mem0's promoted identity keys."""
+    return {k: v for k, v in metadata.items() if k not in IDENTITY_KEYS}
+
 # DESIGN §5.8 — merged extraction instructions with the echo rule.
 INSTRUCTIONS = (
     "You maintain durable memories for a single developer's coding sessions. "
@@ -96,7 +106,9 @@ def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -
         "event_range": [int(event_range[0]), int(event_range[1])],
         "dirs": _directory_chain(getattr(repo, "directory", "") if repo else ""),
     }
-    return md
+    # The registry row legitimately carries identity columns; they must not ride along
+    # into metadata (TC-SEC-03), so the strip lives here rather than at each call site.
+    return strip_identity_keys(md)
 
 
 def _directory_chain(directory: str) -> list[str]:

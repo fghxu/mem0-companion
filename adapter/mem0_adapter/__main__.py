@@ -21,6 +21,7 @@ _VERBS = {
     "backfill": ("mem0_adapter.backfill", "main"),
     "eval": ("mem0_adapter.eval", "main"),
     "install": ("mem0_adapter.install", "main"),
+    "status": ("mem0_adapter.status", "main"),
     "bridge": ("mem0_adapter.bridge", "main"),
     "conversation-mcp": ("mem0_adapter.conversation_mcp", "main"),
 }

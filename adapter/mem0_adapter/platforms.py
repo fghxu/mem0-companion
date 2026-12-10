@@ -178,5 +178,19 @@ def log_stderr(message: str) -> None:
         pass
 
 
+def log_stdout(message: str) -> None:
+    """Write one line to stdout, if the process has one (R-PYW-04).
+
+    Only CLI entry points (``status``, ``backfill``, ``eval``) may use this. A *hook*
+    must keep stdout for exactly one JSON object (DESIGN §6.4), so the dispatcher never
+    calls it.
+    """
+    try:
+        if sys.stdout is not None:
+            print(message)
+    except Exception:  # pragma: no cover - a closed stdout must not break the CLI
+        pass
+
+
 def _warn_loud(message: str) -> None:
     log_stderr(message)

@@ -63,6 +63,9 @@ DEFAULTS: dict[str, Any] = {
     "max_context_chars": 4000,
     "search_scope": "repo",
     "min_query_chars": 20,
+    # R-OBS-01/TC-SEC-02: cap of the redacted payload written to logs\hooks.jsonl.
+    # An unbounded hook log is a secret-retention leak of a different kind.
+    "hook_log_max_chars": 2000,
     "on_demand_recall": {
         "enabled": True,
         "phrases": [
@@ -240,10 +243,13 @@ def _validate(raw: Mapping[str, Any]) -> None:
         raise ConfigError(
             f"config: dedupe_similarity_threshold={thr!r} is invalid; expected null or a float in [0, 1]"
         )
-    for key in ("top_k", "max_context_chars", "min_query_chars", "bridge_port", "bridge_idle_minutes"):
+    for key in ("top_k", "max_context_chars", "min_query_chars", "bridge_port",
+                "bridge_idle_minutes", "hook_log_max_chars"):
         val = raw.get(key)
         if isinstance(val, bool) or not isinstance(val, int) or val < 0:
             raise ConfigError(f"config: {key}={val!r} is invalid; expected a non-negative integer")
+    if raw.get("hook_log_max_chars", 0) < 1:
+        raise ConfigError("config: hook_log_max_chars must be >= 1 (0 would disable the hook audit log)")
     for key in ("warm_bridge", "bridge_fallback"):
         if not isinstance(raw.get(key), bool):
             raise ConfigError(f"config: {key}={raw.get(key)!r} is invalid; expected a boolean")
@@ -344,6 +350,7 @@ class Config:
         self.max_context_chars: int = raw["max_context_chars"]
         self.search_scope: str = raw["search_scope"]
         self.min_query_chars: int = raw["min_query_chars"]
+        self.hook_log_max_chars: int = raw["hook_log_max_chars"]
         self.on_demand_recall: dict = raw["on_demand_recall"]
         self.archive: dict = raw["archive"]
         self.exclude: dict = raw["exclude"]
