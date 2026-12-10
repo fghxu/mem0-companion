@@ -18,53 +18,92 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from mem0_adapter import platforms
+
 MARKER_KEY = "_mem0-adapter"
 MARKER = {"managed_by": "mem0-vscode-copilot-adapter", "version": 1}
 
 TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "hooks" / "hooks.json.template"
 
-# coverage -> which event pairs to render (DESIGN §6.1)
-_COVERAGE_EVENTS = {
+# coverage -> (canonical_camel_key, dispatcher_action, timeout_seconds)  (DESIGN §6.1).
+# Exactly ONE key per event: registering both the camelCase and the PascalCase spelling
+# makes the harness fire every hook twice (R-HST-01).
+COVERAGE_EVENTS: dict[str, list[tuple[str, str, int]]] = {
     "minimum": [
-        ("sessionStart", "SessionStart", "session-start", 6),
-        ("agentStop", "Stop", "stop", 3),
+        ("sessionStart", "session-start", 6),
+        ("agentStop", "stop", 3),
     ],
     "medium": [
-        ("sessionStart", "SessionStart", "session-start", 6),
-        ("userPromptSubmitted", "UserPromptSubmit", "user-prompt", 6),
-        ("agentStop", "Stop", "stop", 3),
-        ("preCompact", "PreCompact", "flush --reason pre-compact", 3),
+        ("sessionStart", "session-start", 6),
+        ("userPromptSubmitted", "user-prompt", 6),
+        ("agentStop", "stop", 3),
+        ("preCompact", "flush --reason pre-compact", 3),
     ],
     "full": [
-        ("sessionStart", "SessionStart", "session-start", 6),
-        ("userPromptSubmitted", "UserPromptSubmit", "user-prompt", 6),
-        ("PostToolUse", "postToolUse", "post-tool-use", 3),
-        ("SubagentStart", "subagentStart", "subagent-start", 3),
-        ("SubagentStop", "subagentStop", "subagent-stop", 3),
-        ("agentStop", "Stop", "stop", 3),
-        ("preCompact", "PreCompact", "flush --reason pre-compact", 3),
-        ("sessionEnd", "SessionEnd", "session-end", 3),
+        ("sessionStart", "session-start", 6),
+        ("userPromptSubmitted", "user-prompt", 6),
+        ("postToolUse", "post-tool-use", 3),
+        ("subagentStart", "subagent-start", 3),
+        ("subagentStop", "subagent-stop", 3),
+        ("agentStop", "stop", 3),
+        ("preCompact", "flush --reason pre-compact", 3),
+        ("sessionEnd", "session-end", 3),
     ],
+}
+
+# Documentation only — NEVER rendered (R-HST-04). The dispatcher still *accepts* these
+# spellings in payloads; nothing may ever register them.
+LEGACY_SPELLINGS: dict[str, str] = {
+    "sessionStart": "SessionStart",
+    "userPromptSubmitted": "UserPromptSubmit",
+    "agentStop": "Stop",
+    "preCompact": "PreCompact",
+    "postToolUse": "PostToolUse",
+    "subagentStart": "SubagentStart",
+    "subagentStop": "SubagentStop",
+    "sessionEnd": "SessionEnd",
 }
 
 
 def _log(msg: str) -> None:
-    print(f"[mem0-adapter] install: {msg}", file=sys.stderr)
+    if sys.stderr is not None:  # pythonw gives us no console (DESIGN §6.4)
+        print(f"[mem0-adapter] install: {msg}", file=sys.stderr)
 
 
 # ----------------------------------------------------------------- hooks rendering
 
 
-def render_hooks(python_exe: str, dispatcher_path: str, coverage: str = "medium") -> dict:
-    """Render the hooks.json object for the chosen coverage (both dialects)."""
-    if coverage not in _COVERAGE_EVENTS:
-        raise ValueError(f"unknown hook_coverage {coverage!r}")
+def render_hooks(
+    python_exe: str,
+    dispatcher_path: str,
+    coverage: str = "medium",
+    *,
+    hook_python_mode: str = "auto",
+    platform: str | None = None,
+    warnings: list[str] | None = None,
+) -> dict:
+    """Render the hooks.json object for the chosen coverage (DESIGN §6.1).
+
+    One camelCase key per event (R-HST-01). On Windows the command uses the sibling
+    ``pythonw.exe`` when it exists (R-PYW-01/02); elsewhere the interpreter is unchanged.
+    """
+    if coverage not in COVERAGE_EVENTS:
+        raise ValueError(
+            f"unknown hook_coverage {coverage!r}; expected one of "
+            f"{sorted(COVERAGE_EVENTS)}"
+        )
+    events = COVERAGE_EVENTS[coverage]
+    hook_py = platforms.hook_python(
+        python_exe, mode=hook_python_mode, platform=platform, warnings=warnings
+    )
     hooks: dict[str, Any] = {}
-    for camel, pascal, action, timeout in _COVERAGE_EVENTS[coverage]:
-        cmd = f'{python_exe} "{dispatcher_path}" {action}'
-        entry = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
-        hooks[camel] = entry
-        hooks[pascal] = entry
+    exe = hook_py if " " not in hook_py else f'"{hook_py}"'
+    for key, action, timeout in events:
+        cmd = f'{exe} "{dispatcher_path}" {action}'
+        hooks[key] = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
+    # Invariants asserted in code, not only in tests (DESIGN §6.1).
+    assert len(hooks) == len(events)
+    assert not (set(hooks) & set(LEGACY_SPELLINGS.values()))
     return {
         MARKER_KEY: MARKER,
         "version": 1,
@@ -81,7 +120,9 @@ def write_hooks_file(target: Path, obj: dict, *, force: bool = False) -> dict:
             existing = json.loads(target.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             existing = None
-        if existing is not None and MARKER_KEY not in existing:
+        # A file we cannot read as JSON, or that lacks our marker, is not provably ours:
+        # never clobber it, not even with force (TC-HST-07).
+        if not isinstance(existing, dict) or MARKER_KEY not in existing:
             return {"status": "refused", "reason": "not-managed",
                     "path": str(target)}  # a user's own file -> never touch
         if existing != obj and not force:
@@ -356,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--python", required=True); p.add_argument("--dispatcher", required=True)
     p.add_argument("--coverage", default="medium"); p.add_argument("--target", required=True)
     p.add_argument("--force", default="false")
+    p.add_argument("--hook-python", default="auto", choices=list(platforms.HOOK_PYTHON_MODES))
 
     p = sub.add_parser("register-mcp")
     p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
@@ -392,8 +434,19 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "scan-stack":
         res = {"candidates": [c["spec"] for c in scan_stack_factories(args.mem0_install)]}
     elif args.cmd == "render-write":
-        obj = render_hooks(args.python, args.dispatcher, coverage=args.coverage)
+        warnings: list[str] = []
+        obj = render_hooks(
+            args.python, args.dispatcher, coverage=args.coverage,
+            hook_python_mode=args.hook_python, warnings=warnings,
+        )
         res = write_hooks_file(Path(args.target), obj, force=_bool(args.force))
+        # Print the resolved interpreter so a support engineer can see it without
+        # guessing (DESIGN §6.3).
+        res["hook_python_resolved"] = platforms.hook_python(
+            args.python, mode=args.hook_python
+        )
+        if warnings:
+            res["warnings"] = warnings
     elif args.cmd == "register-mcp":
         res = register_mcp(Path(args.mcp_json), args.name,
                            _json_arg(args.entry, args.entry_file))

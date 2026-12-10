@@ -1,13 +1,10 @@
 {
+  "_comment": "Documentation of the rendered shape (DESIGN 6.1/6.2, medium coverage). install.render_hooks produces the real file and registers EXACTLY ONE camelCase key per event; registering the PascalCase spelling too makes the harness fire every hook twice (SPEC R-HST-01). Placeholders: {{PYTHON}} = resolved hook interpreter (pythonw.exe on Windows), {{DISPATCHER}} = absolute path to dispatcher.py.",
   "version": 1,
   "hooks": {
-    "sessionStart":     [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" session-start", "timeout": 6 } ] }],
-    "SessionStart":     [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" session-start", "timeout": 6 } ] }],
+    "sessionStart":        [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" session-start", "timeout": 6 } ] }],
     "userPromptSubmitted": [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" user-prompt", "timeout": 6 } ] }],
-    "UserPromptSubmit": [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" user-prompt", "timeout": 6 } ] }],
-    "agentStop":        [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" stop", "timeout": 3 } ] }],
-    "Stop":             [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" stop", "timeout": 3 } ] }],
-    "preCompact":       [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" flush --reason pre-compact", "timeout": 3 } ] }],
-    "PreCompact":       [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" flush --reason pre-compact", "timeout": 3 } ] }]
+    "agentStop":           [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" stop", "timeout": 3 } ] }],
+    "preCompact":          [{ "hooks": [ { "type": "command", "command": "{{PYTHON}} \"{{DISPATCHER}}\" flush --reason pre-compact", "timeout": 3 } ] }]
   }
 }

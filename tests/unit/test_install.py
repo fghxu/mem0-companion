@@ -22,14 +22,17 @@ from mem0_adapter import install
 # ---------------------------------------------------------------- TC-INS-03 hooks render
 
 
-def test_ins_03_medium_has_8_entries_absolute_quoted():
+def test_ins_03_medium_has_4_entries_absolute_quoted():
+    """2026-12-09 handoff supersedes the old "both spellings" contract (R-HST-01):
+    registering camelCase *and* PascalCase fires every event twice. medium = 4 keys."""
     obj = install.render_hooks(r"C:\py\python.exe", r"C:\git\mem0-companion\adapter\mem0_adapter\dispatcher.py",
                                coverage="medium")
     hooks = obj["hooks"]
-    assert len(hooks) == 8  # 4 event pairs x 2 dialects
-    for name in ("sessionStart", "SessionStart", "userPromptSubmitted", "UserPromptSubmit",
-                 "agentStop", "Stop", "preCompact", "PreCompact"):
+    assert len(hooks) == 4
+    for name in ("sessionStart", "userPromptSubmitted", "agentStop", "preCompact"):
         assert name in hooks
+    for pascal in ("SessionStart", "UserPromptSubmit", "Stop", "PreCompact"):
+        assert pascal not in hooks
     # absolute quoted dispatcher path in every command
     for entries in hooks.values():
         cmd = entries[0]["hooks"][0]["command"]
@@ -42,8 +45,8 @@ def test_ins_03_medium_has_8_entries_absolute_quoted():
 
 
 def test_render_minimum_and_full():
-    assert len(install.render_hooks("py", "d", coverage="minimum")["hooks"]) == 4
-    assert len(install.render_hooks("py", "d", coverage="full")["hooks"]) == 16
+    assert len(install.render_hooks("py", "d", coverage="minimum")["hooks"]) == 2
+    assert len(install.render_hooks("py", "d", coverage="full")["hooks"]) == 8
     with pytest.raises(ValueError):
         install.render_hooks("py", "d", coverage="bogus")
 
