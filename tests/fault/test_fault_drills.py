@@ -121,6 +121,10 @@ def test_flt_06_registry_wal_busy_recovers(tmp_path):
 
 
 def test_flt_07_corrupt_config_hook_exits_zero(tmp_path):
+    # plan TC-FLT-05 (corrupt config.json -> dispatcher runs on defaults, exit 0).
+    # This file's own numbering predates the handoff plan; see deviation D31. The
+    # plan's TC-FLT-02/03/06/07 (handoff + retry budget) are in
+    # test_fault_handoff_drills.py.
     data = tmp_path / "data"
     data.mkdir(parents=True)
     (data / "config.json").write_text("{ this is not json", encoding="utf-8")
