@@ -6,9 +6,10 @@ raises on bad lines; only complete lines (a trailing partial line is deferred).
 from __future__ import annotations
 
 import json
-import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from mem0_adapter import platforms
 
 
 @dataclass
@@ -30,14 +31,13 @@ def read_events(path: Path, start_offset: int) -> tuple[list[dict], int, ReadSta
     try:
         size = path.stat().st_size
     except OSError as exc:
-        print(f"[mem0-adapter] transcript: cannot stat {path}: {exc}", file=sys.stderr)
+        platforms.log_stderr(f"[mem0-adapter] transcript: cannot stat {path}: {exc}")
         return events, max(0, start_offset), stats
 
     if start_offset > size:  # file truncated/rotated under us: restart from 0
-        print(
+        platforms.log_stderr(
             f"[mem0-adapter] transcript: cursor {start_offset} > size {size} for {path}; "
-            "restarting from 0",
-            file=sys.stderr,
+            "restarting from 0"
         )
         start_offset = 0
 
@@ -64,5 +64,5 @@ def read_events(path: Path, start_offset: int) -> tuple[list[dict], int, ReadSta
                     continue
                 events.append(obj)
     except OSError as exc:
-        print(f"[mem0-adapter] transcript: read error on {path}: {exc}", file=sys.stderr)
+        platforms.log_stderr(f"[mem0-adapter] transcript: read error on {path}: {exc}")
     return events, new_offset, stats

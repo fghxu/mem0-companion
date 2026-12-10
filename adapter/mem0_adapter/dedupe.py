@@ -16,13 +16,14 @@ the scan widens to user-wide (drops the project filter).
 """
 from __future__ import annotations
 
-import sys
 from datetime import datetime, timezone
 from typing import Any
 
+from mem0_adapter import platforms
+
 
 def _log(msg: str) -> None:
-    print(f"[mem0-adapter] dedupe: {msg}", file=sys.stderr)
+    platforms.log_stderr(f"[mem0-adapter] dedupe: {msg}")
 
 
 def threshold_for(dedupe: int) -> float:

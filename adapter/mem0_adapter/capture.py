@@ -20,6 +20,7 @@ from typing import Any
 from mem0_adapter import CAPTURE_VERSION
 from mem0_adapter import archive as archive_mod
 from mem0_adapter import normalizer
+from mem0_adapter import platforms
 from mem0_adapter.parsers import get_parser, resolve_parser
 
 DEFAULT_PARSER = "copilot-events"
@@ -37,7 +38,9 @@ INSTRUCTIONS = (
 
 
 def _log(msg: str) -> None:
-    print(f"[mem0-adapter] capture: {msg}", file=sys.stderr)
+    # Never write to a possibly-None stream (pythonw, DESIGN §6.4). print(file=None)
+    # would silently target stdout, which must carry only the recall JSON object.
+    platforms.log_stderr(f"[mem0-adapter] capture: {msg}")
 
 
 def _now_iso() -> str:

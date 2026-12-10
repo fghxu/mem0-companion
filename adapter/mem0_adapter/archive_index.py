@@ -13,13 +13,14 @@ filters. Rows are keyed ``(machine, session_id)``; re-indexing a session replace
 from __future__ import annotations
 
 import sqlite3
-import sys
 from pathlib import Path
 from typing import Any
 
+from mem0_adapter import platforms
+
 
 def _log(msg: str) -> None:
-    print(f"[mem0-adapter] archive-index: {msg}", file=sys.stderr)
+    platforms.log_stderr(f"[mem0-adapter] archive-index: {msg}")
 
 
 def index_path(cfg) -> Path:

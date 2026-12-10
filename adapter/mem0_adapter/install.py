@@ -13,7 +13,9 @@ touched.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -66,8 +68,7 @@ LEGACY_SPELLINGS: dict[str, str] = {
 
 
 def _log(msg: str) -> None:
-    if sys.stderr is not None:  # pythonw gives us no console (DESIGN §6.4)
-        print(f"[mem0-adapter] install: {msg}", file=sys.stderr)
+    platforms.log_stderr(f"[mem0-adapter] install: {msg}")  # pythonw: no console (§6.4)
 
 
 # ----------------------------------------------------------------- hooks rendering
@@ -220,6 +221,65 @@ def write_config(data_dir: Path, params: dict) -> dict:
     merged.update(params)
     path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {"status": "written", "path": str(path)}
+
+
+# ----------------------------------------------------------------- hook self-test (DESIGN §6.8)
+
+
+def _parses_as_json_object(text: str) -> bool:
+    """True when ``text`` is exactly one JSON object (the recall output contract)."""
+    try:
+        return isinstance(json.loads(text), dict)
+    except (ValueError, TypeError):
+        return False
+
+
+def self_test_hook(hook_python_exe: str, dispatcher: Path | str, timeout: int = 10) -> dict:
+    """Prove a real hook round-trip through the interpreter we are about to register.
+
+    ``capture_output=True`` gives the child real pipes, which is exactly what the harness
+    does — this is what proves stdin/stdout survive ``pythonw``. Returns a verdict dict
+    (never raises) so the installer can abort and print the captured stderr; otherwise a
+    ``pythonw`` startup error would stay invisible forever (R-PYW-05).
+    """
+    payload = {
+        "hook_event_name": "SessionStart",
+        "session_id": "install-self-test",
+        "cwd": os.getcwd(),
+        "prompt": "",
+    }
+    verdict: dict[str, Any] = {"ok": False, "exit": None, "stdout": "", "stderr": "", "error": ""}
+    try:
+        proc = subprocess.run(
+            [str(hook_python_exe), str(dispatcher), "session-start"],
+            input=json.dumps(payload).encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        verdict["error"] = f"interpreter not found: {exc}"
+        return verdict
+    except subprocess.TimeoutExpired:
+        verdict["error"] = f"self-test timed out after {timeout}s"
+        return verdict
+    except OSError as exc:
+        verdict["error"] = f"cannot launch {hook_python_exe}: {exc}"
+        return verdict
+
+    out = proc.stdout.decode("utf-8", "replace").strip()
+    err = proc.stderr.decode("utf-8", "replace")
+    verdict.update(
+        exit=proc.returncode,
+        stdout=out[:400],
+        stderr=err[:400],
+        ok=proc.returncode == 0 and (out == "" or _parses_as_json_object(out)),
+    )
+    return verdict
+
+
+def install_gate_ok(checks: list[tuple[str, bool]]) -> bool:
+    """False when any named gate failed — the installer aborts on False (R-PYW-05)."""
+    return all(ok for _name, ok in checks)
 
 
 # ----------------------------------------------------------------- pre-flight

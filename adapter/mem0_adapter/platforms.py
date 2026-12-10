@@ -163,10 +163,20 @@ def _pythonw_name(base: str) -> str:
     return f"{stem}pythonw{ext}"
 
 
-def _warn_loud(message: str) -> None:
-    """Best-effort stderr warning that survives ``pythonw`` (stdio may be ``None``)."""
+def log_stderr(message: str) -> None:
+    """Write one diagnostic line to stderr, if the process has one (R-PYW-04).
+
+    Under ``pythonw.exe`` ``sys.stderr`` is ``None``, and ``print(msg, file=None)``
+    silently targets **stdout** — which by contract carries exactly one JSON object
+    (DESIGN §6.4). Every adapter ``_log()`` helper goes through here so a diagnostic can
+    never corrupt the hook output or raise.
+    """
     try:
         if sys.stderr is not None:
             print(message, file=sys.stderr)
     except Exception:  # pragma: no cover - a broken stderr must never break a hook
         pass
+
+
+def _warn_loud(message: str) -> None:
+    log_stderr(message)

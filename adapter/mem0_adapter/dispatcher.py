@@ -188,26 +188,61 @@ def run(action: str, payload: dict, *, cfg, store=None,
 # ----------------------------------------------------------------- CLI entry
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="dispatcher")
-    parser.add_argument("action", choices=ACTIONS)
+def read_payload() -> dict:
+    """Read the hook payload from stdin, tolerating a ``None``/empty stream (§6.4).
+
+    Under ``pythonw.exe`` a parent that supplies no handles leaves ``sys.stdin`` as
+    ``None``; an empty payload is routed as ``unknown`` and still exits 0.
+    """
+    try:
+        raw = sys.stdin.read() if sys.stdin is not None else ""
+    except (OSError, ValueError):
+        raw = ""
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _parse_args(argv: list[str] | None):
+    """Parse argv without ever exiting the process.
+
+    A hook must never exit non-zero (DESIGN §19), so an unknown or missing action is
+    reported as ``unknown`` instead of argparse's usual ``SystemExit(2)``.
+    """
+    parser = argparse.ArgumentParser(prog="dispatcher", exit_on_error=False)
+    parser.add_argument("action", nargs="?", default="unknown")
     parser.add_argument("--reason", default="manual")
     parser.add_argument("--harness", default="")
-    args = parser.parse_args(argv)
+    try:
+        return parser.parse_args(argv)
+    except (argparse.ArgumentError, SystemExit):
+        return argparse.Namespace(action="unknown", reason="manual", harness="")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
 
     if args.harness:
         memory_core.configure_harness(args.harness)
 
     cfg = load_config_safe()
-    try:
-        payload = json.load(sys.stdin)
-        if not isinstance(payload, dict):
-            payload = {}
-    except (json.JSONDecodeError, OSError):
-        payload = {}
 
+    # pythonw gives us no console: diagnostics stay in files, and we record once that the
+    # harness output was dropped on purpose (capture still runs).
+    if sys.stdout is None:
+        _log_failure(cfg, RuntimeError("no-stdout: hook output dropped (running under pythonw)"))
+
+    if args.action not in ACTIONS:
+        _log_failure(cfg, ValueError(f"unknown dispatcher action {args.action!r}"))
+        return 0
+
+    payload = read_payload()
     out = run(args.action, payload, cfg=cfg, reason=args.reason)
-    if out:
+    if out and sys.stdout is not None:
         print(json.dumps(out))
     return 0
 

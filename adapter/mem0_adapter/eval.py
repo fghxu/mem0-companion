@@ -15,16 +15,17 @@ This module never touches the real ``frank`` scope: callers pass a scratch searc
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any, Callable
+
+from mem0_adapter import platforms
 
 REQUIRED_FIELDS = ("id", "question", "expected_keywords", "expected_session_id",
                    "project", "scenario")
 
 
 def _log(msg: str) -> None:
-    print(f"[mem0-adapter] eval: {msg}", file=sys.stderr)
+    platforms.log_stderr(f"[mem0-adapter] eval: {msg}")
 
 
 # ----------------------------------------------------------------- question schema

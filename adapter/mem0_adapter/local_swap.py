@@ -20,6 +20,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from mem0_adapter import platforms
+
 LOCAL_API_KEY_SENTINEL = "local-stack"
 
 # Stack endpoints (loopback only — SPEC §4 no-cloud). Used by the doctor probe.
@@ -43,7 +45,7 @@ class LocalSwapError(RuntimeError):
 
 
 def _log(msg: str) -> None:
-    print(f"[mem0-adapter] {msg}", file=sys.stderr)
+    platforms.log_stderr(f"[mem0-adapter] {msg}")  # pythonw: stderr may be None (§6.4)
 
 
 # ---------------------------------------------------------------- §5.2

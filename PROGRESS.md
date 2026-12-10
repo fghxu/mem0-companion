@@ -34,8 +34,8 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
 | Batch | Cases | Status |
 |---|---|---|
 | A | TC-XPL-01..05, TC-PYW-01..06 + config surface (`hook_python`, `transcript_search_roots`, `llm.*`) | DONE 2026-12-09 (27 + 38 tests; suite 372 passed / 1 skipped) |
-| B | TC-PYW-07..10 (pythonw stdio safety) | OPEN |
-| C | TC-HST-01..08 (single camelCase spelling) | OPEN |
+| B | TC-PYW-08/09/10 + TC-DIS-07 (pythonw stdio safety) | DONE 2026-12-09 (19 tests; suite 415 passed / 1 skipped) |
+| C | TC-HST-01..08 (single camelCase spelling) | DONE 2026-12-09 (24 tests; suite 396 passed / 1 skipped) |
 | D | TC-SEC-01..04 | OPEN |
 | E | TC-NET-03..06 | OPEN |
 | F | TC-SWP-02/03/04, TC-CAP-08, TC-PAR-07, TC-TRA-06, TC-DDP-01/05 | OPEN |
@@ -62,6 +62,19 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
   **host's** separator. A config value written with `/` on Windows therefore comes back with `\`.
   Chosen because TC-XPL-03 asserts expansion works "on the host OS" and every consumer needs a
   usable host path.
+- **D22 (2026-12-09)** — R-PYW-04 ("nothing may write to a None stdio stream") is enforced
+  **structurally** rather than by a `sys.stderr is not None` check at each call site. DESIGN §6.4
+  only lists the requirement; it does not name a helper. Every diagnostic write now goes through
+  the single `platforms.log_stderr()`, and `tests/unit/test_pythonw_stdio.py::test_pyw_10c_…`
+  fails the build if any module under `adapter/mem0_adapter/` (except `platforms.py` itself)
+  mentions `file=sys.stderr` or `file=sys.stdout`. This matters because `print(msg, file=None)`
+  does **not** raise — it silently targets **stdout**, which would corrupt the "stdout carries
+  exactly one JSON object" recall contract while a naive "must not raise" test still passed.
+- **D23 (2026-12-09)** — `dispatcher._parse_args()` never calls `sys.exit`. argparse's
+  `choices=[…]`/missing-positional path raises `SystemExit(2)`, which conflicts with the
+  "hooks always exit 0" rule. The parser uses `exit_on_error=False`, `nargs="?"` and a default
+  action, and `main()` catches both `argparse.ArgumentError` and `SystemExit`, logs to stderr and
+  returns 0. An unknown action therefore produces an empty stdout object + exit 0, not a crash.
 
 ## Build steps (DESIGN §20)
 

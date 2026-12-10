@@ -6,9 +6,9 @@ session `suspect` (extraction still proceeds on the parsed subset).
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
+from mem0_adapter import platforms
 from mem0_adapter.transcript import read_events
 
 from ._types import ParseStats, ParsedSession, Record
@@ -84,10 +84,9 @@ def parse(session_dir: Path, start_offset: int = 0) -> ParsedSession:
 
     if stats.lines_read and stats.lines_skipped / stats.lines_read > SUSPECT_RATIO:
         out.suspect = True
-        print(
+        platforms.log_stderr(
             f"[mem0-adapter] {PARSER_ID}: session {out.session_id} suspect — "
-            f"{stats.lines_skipped}/{stats.lines_read} lines malformed",
-            file=sys.stderr,
+            f"{stats.lines_skipped}/{stats.lines_read} lines malformed"
         )
     return out
 

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import sys
 
+from mem0_adapter import platforms
+
 _VERBS = {
     "backfill": ("mem0_adapter.backfill", "main"),
     "eval": ("mem0_adapter.eval", "main"),
@@ -27,12 +29,11 @@ _VERBS = {
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
-        print("usage: python -m mem0_adapter {" + "|".join(_VERBS) + "} [args...]",
-              file=sys.stderr)
+        platforms.log_stderr("usage: python -m mem0_adapter {" + "|".join(_VERBS) + "} [args...]")
         return 2
     verb, *rest = argv
     if verb not in _VERBS:
-        print(f"mem0_adapter: unknown subcommand {verb!r}", file=sys.stderr)
+        platforms.log_stderr(f"mem0_adapter: unknown subcommand {verb!r}")
         return 2
     import importlib
 

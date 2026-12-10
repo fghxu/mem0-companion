@@ -19,7 +19,6 @@ The mem0 client + searcher are injectable so the driver is testable without Qdra
 from __future__ import annotations
 
 import json
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +27,7 @@ from typing import Any
 from mem0_adapter import CAPTURE_VERSION
 from mem0_adapter import archive as archive_mod
 from mem0_adapter import normalizer
+from mem0_adapter import platforms
 from mem0_adapter.capture import INSTRUCTIONS, build_metadata
 from mem0_adapter.parsers import get_parser
 
@@ -35,7 +35,7 @@ DEFAULT_PARSER = "copilot-events"
 
 
 def _log(msg: str) -> None:
-    print(f"[mem0-adapter] backfill: {msg}", file=sys.stderr)
+    platforms.log_stderr(f"[mem0-adapter] backfill: {msg}")
 
 
 def _now_iso() -> str:
@@ -376,8 +376,10 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_config()
     if not args.dry_run and not args.yes:
-        print("backfill will write memories + archive. Re-run with --yes to proceed, "
-              "or --dry-run to preview.", file=sys.stderr)
+        platforms.log_stderr(
+            "backfill will write memories + archive. Re-run with --yes to proceed, "
+            "or --dry-run to preview."
+        )
         return 2
     report = run_backfill(
         cfg, source=args.source, path=args.path, limit=args.limit,

@@ -17,10 +17,11 @@ import gzip
 import hashlib
 import json
 import shutil
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from mem0_adapter import platforms
 
 
 def _now_iso() -> str:
@@ -74,7 +75,7 @@ class ArchiveStore:
             with open(arc, "ab") as dst:
                 dst.write(chunk)
         except OSError as exc:
-            print(f"[mem0-adapter] archive: write failed for {session_id}: {exc}", file=sys.stderr)
+            platforms.log_stderr(f"[mem0-adapter] archive: write failed for {session_id}: {exc}")
             return {"status": "error", "reason": f"archive-write: {exc}"}
 
         existing = self._load_meta(session_id)
@@ -116,7 +117,7 @@ class ArchiveStore:
             shutil.copy2(source_path, dest)
             return {"status": "ok", "path": str(dest)}
         except OSError as exc:
-            print(f"[mem0-adapter] archive: checkpoint copy failed: {exc}", file=sys.stderr)
+            platforms.log_stderr(f"[mem0-adapter] archive: checkpoint copy failed: {exc}")
             return {"status": "error", "reason": str(exc)}
 
     # -- finalize / gzip -----------------------------------------------------
@@ -132,7 +133,7 @@ class ArchiveStore:
                 arc.unlink()
                 meta["gz"] = True
             except OSError as exc:
-                print(f"[mem0-adapter] archive: gzip failed: {exc}", file=sys.stderr)
+                platforms.log_stderr(f"[mem0-adapter] archive: gzip failed: {exc}")
                 meta["gz"] = False
         meta["finalized"] = True
         meta["updated_at"] = _now_iso()
