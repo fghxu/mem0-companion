@@ -65,6 +65,12 @@ Priority: **P0** = blocks acceptance stage 1 · **P1** = blocks stage 2/3 · **P
 | TC-PYW-13 | `local_swap._local_git(repo, …)` output equals upstream `_git(...)` on a real repo for all four provenance calls; `""` for a bogus cwd instead of raising | U | provenance output changed / exception escapes | P0 |
 | TC-PYW-14 | `apply()` with the five required symbols and **no** `_git` applies cleanly and logs "console windows may reappear"; still raises `LocalSwapError` for missing **required** symbols; `_git` not in `REQUIRED_UPSTREAM_SYMBOLS` | U | optional rebinding became a hard dependency → upstream rename bricks the adapter | P0 |
 | TC-PYW-15 | Windows only: a console child spawned **with** `no_window_kwargs()` reports `GetConsoleWindow() == 0`; the flagless control reports non-zero where a console window is observable (headless window stations assert the positive guarantee + flag value only). Skipped on POSIX | I | mock-only proof; real suppression unverified | P0 |
+| TC-PYW-16 | spawn spy (`subprocess.run`/`Popen`) → `config.load_config()` starts **zero** processes | U | `platform.system()`/`release()` → `cmd /c ver` with `shell=True` and no flags → a console per hook | P0 |
+| TC-PYW-17 | spawn spy → `dispatcher.main(["stop"])` with a payload: every spawn carries `CREATE_NO_WINDOW` **or** `DETACHED_PROCESS`, and none uses `shell=True` | U | an unflagged console child anywhere on the hook path | P0 |
+| TC-PYW-18 | static guard: `platform.(system\|release\|uname\|win32_ver\|node\|processor\|architecture)(` has **0** matches in `adapter\mem0_adapter\*.py` (comment lines excluded) | U | a probe reappears and the runtime tests only pass because the module cached an earlier result | P0 |
+| TC-PYW-19 | Windows only: `config._machine_label()` returns a non-empty string containing `Windows` and spawns nothing — asserted in a **fresh process** | U | in-process proof passes while a real hook still spawns (the cache trap) | P0 |
+| TC-PYW-20 | same spy over `flush_worker.main(<prepared handoff>)`: no unflagged spawn, no `shell=True`; the handoff must carry evidence events and the test asserts `load_config` was reached | U | the worker short-circuits to `nothing-to-flush` and the audit passes vacuously | P0 |
+| TC-PYW-21 | `memory_core.detached_process_kwargs("win32")` == `DETACHED_PROCESS\|CREATE_NEW_PROCESS_GROUP`; `bridge.spawn_bridge` passes those flags + `STARTF_USESHOWWINDOW`/`SW_HIDE` (kwargs asserted, no process started) | U | a blanket "add `CREATE_NO_WINDOW` everywhere" change regresses the legitimately detached children | P0 |
 
 > **2026-12-10 dated note (append-only, no existing case renumbered):** TC-PYW-11..15 added by
 > [FIX-git-console-window.md](../handoff-2026-12-10/FIX-git-console-window.md) — after the hooks
@@ -76,6 +82,22 @@ Priority: **P0** = blocks acceptance stage 1 · **P1** = blocks stage 2/3 · **P
 > original baseline and is left untouched per the append-only rule). TC-PYW-15's negative control
 > is measurement-gated: on a headless window station `GetConsoleWindow()` is 0 for every child and
 > `AllocConsole()` fails, so only the positive guarantee is assertable there.
+
+> **2026-12-10 dated note #2 (append-only, no existing case renumbered):** TC-PYW-16..21 added by
+> [FIX-2-console-window-exhaustive.md](../handoff-2026-12-10/FIX-2-console-window-exhaustive.md).
+> TC-PYW-11..15 were necessary but not sufficient: `config._machine_label()` called
+> `platform.system()`/`platform.release()`, which run `cmd /c ver` through a shell with no
+> `creationflags`, and it runs inside `config.load_config()` — i.e. in **every** hook event, the
+> flush worker and the conversation MCP. Fixed by building the label from `sys.getwindowsversion()`
+> / `os.uname()` and the machine id from `socket.gethostname()`, with `platform` removed from the
+> module. This section now holds **21** cases (the heading count above is the original baseline and
+> is left untouched per the append-only rule). Two rules these cases encode: (a) any probe of a
+> `platform`-like helper must run in a **fresh process** or with `platform._uname_cache` cleared,
+> because the module memoises its `ver` probe — that is exactly how handoff #1 missed `release()`;
+> (b) `subprocess.run` delegates to `Popen`, so a delegating recorder sees two records per process.
+> TC-PYW-21 is a **regression guard**, not a red-first case: the worker and bridge flags were
+> already correct, and it exists so a future blanket fix cannot flatten them.
+
 
 ## 4. TC-HST — hook file rendering and spelling (9)
 

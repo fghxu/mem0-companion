@@ -433,18 +433,35 @@ def _machine_id(data_dir: Path, override: str, warnings: list[str]) -> tuple[str
 
 
 def _new_machine_id() -> str:
-    import platform
+    import socket
     import uuid
 
-    node = re.sub(r"[^a-z0-9-]+", "-", platform.node().lower()).strip("-")
+    # socket.gethostname, NOT the platform node probe: same value, no subprocess.
+    node = re.sub(r"[^a-z0-9-]+", "-", socket.gethostname().lower()).strip("-")
     suffix = uuid.uuid4().hex[:8]
     return f"{node or 'machine'}-{suffix}"
 
 
 def _machine_label() -> str:
-    import platform
+    """OS label for the registry ``machines`` row, built without ``platform``.
 
-    return f"{platform.system()} {platform.release()} ({platform.machine()})"
+    The ``platform`` system/release probes are not pure on Windows: they run
+    ``cmd /c ver`` through a shell. This runs on every ``load_config()`` — i.e. in
+    every hook — and the hook host is ``pythonw.exe``, which has no console, so
+    Windows allocated a NEW console for that ``cmd.exe``: a visible window on every
+    event (FIX handoff #2). ``sys.getwindowsversion()`` and ``os.uname()`` are
+    in-process syscalls. The label is informational, so existing rows keep their
+    old value; no migration.
+    """
+    if os.name == "nt":
+        v = sys.getwindowsversion()
+        arch = os.environ.get("PROCESSOR_ARCHITECTURE", "unknown")
+        return f"Windows {v.major}.{v.minor}.{v.build} ({arch})"
+    try:
+        u = os.uname()  # type: ignore[attr-defined]
+    except AttributeError:  # pragma: no cover - exotic non-POSIX platform
+        return f"{os.name} (unknown)"
+    return f"{u.sysname} {u.release} ({u.machine})"
 
 
 def _now_iso() -> str:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -71,6 +72,30 @@ def sniff_dialect(payload: dict) -> str:
 DEFAULT_HOOK_LOG_MAX_CHARS = 2000
 
 
+def _console_diagnostics() -> dict[str, int]:
+    """``console_hwnd`` + ``ppid`` for every hook record (FIX handoff #2 §7).
+
+    Computed at entry, before any work, with no subprocess: when a console window
+    appears, these two numbers say whose it is instead of leaving it to guesswork.
+    ``console_hwnd != 0`` means the console was INHERITED from the launcher (a
+    harness shell, a task, a terminal) and no Python-side change can remove that
+    window; ``console_hwnd == 0`` with an unflagged spawn means it is ours.
+    """
+    hwnd = 0
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            hwnd = int(ctypes.windll.kernel32.GetConsoleWindow() or 0)
+        except Exception:  # never let a diagnostic break a hook (DESIGN §19)
+            hwnd = -1
+    try:
+        ppid = int(os.getppid())
+    except Exception:  # pragma: no cover - getppid exists everywhere
+        ppid = -1
+    return {"console_hwnd": hwnd, "ppid": ppid}
+
+
 def log_payload(cfg, action: str, payload: dict) -> None:
     """Append a redacted, bounded one-line record to ``<data>\\logs\\hooks.jsonl`` (§6.3).
 
@@ -86,6 +111,7 @@ def log_payload(cfg, action: str, payload: dict) -> None:
                   or DEFAULT_HOOK_LOG_MAX_CHARS)
         redacted = memory_core.redact(json.dumps(payload, ensure_ascii=False, default=str))
         record: dict[str, Any] = {"action": action, "payload_chars": len(redacted)}
+        record.update(_console_diagnostics())
         if len(redacted) > cap:
             record["payload"] = redacted[:cap]
             record["truncated"] = True

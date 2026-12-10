@@ -401,3 +401,342 @@ def test_pyw_15_no_window_kwargs_really_suppresses_the_console():
         # Interactive desktop: the flagless child proves the probe can see a console,
         # so with_flags == 0 above is a real suppression, not a blind spot.
         assert with_flags == 0 != without_flags
+
+
+# ============================================================ TC-PYW-16..21
+# FIX handoff #2 (docs/handoff-2026-12-10/FIX-2-console-window-exhaustive.md).
+#
+# The git fix (f930a41) was necessary but not sufficient: config._machine_label()
+# calls platform.system()/platform.release(), which on Windows run `cmd /c ver`
+# through a shell with no creationflags. That fires inside config.load_config(),
+# i.e. on EVERY hook event, in the dispatcher, the flush worker and the MCP.
+#
+# These tests are spawn-audit tests, so they share one recorder: a monkeypatched
+# subprocess.run/Popen that records argv, shell and creationflags instead of
+# starting a process. subprocess.run delegates to Popen, so ONE real process is
+# TWO records - always count pairs (handoff §2 caveat).
+
+
+class SpawnSpy:
+    """Record every subprocess spawn instead of performing it.
+
+    ``procs`` is the number of REAL processes. ``subprocess.run`` delegates to
+    ``Popen``, so one spawn makes TWO records (handoff §2 caveat) - only the
+    ``Popen`` record is a process. ``unflagged`` are the spawns that could
+    allocate a console: shell=True, or neither CREATE_NO_WINDOW nor
+    DETACHED_PROCESS in creationflags.
+    """
+
+    def __init__(self, monkeypatch, cold_platform: bool = False):
+        import subprocess as _sp
+
+        self.records: list[dict] = []
+        self._popen = _sp.Popen
+        monkeypatch.setattr(_sp, "Popen", self._popen_spy)
+        monkeypatch.setattr(_sp, "run", self._run_spy)
+        # platform._syscmd_ver imports subprocess inside the function, so the
+        # module-level patch above already covers it.
+        if cold_platform:
+            # platform.uname() memoises into platform._uname_cache, so a second
+            # caller in the same process sees no spawn at all. Empty the cache so
+            # the audit cannot pass just because an earlier test already probed.
+            import platform
+
+            monkeypatch.setattr(platform, "_uname_cache", None, raising=False)
+
+    # -- the two patched entry points -------------------------------------
+    def _popen_spy(self, args=None, *a, **kw):
+        self.records.append(self._shape(args, kw, "Popen"))
+        return _FakeProc()
+
+    def _run_spy(self, args=None, *a, **kw):
+        self.records.append(self._shape(args, kw, "run"))
+        return _FakeCompleted()
+
+    @staticmethod
+    def _shape(args, kw, via: str) -> dict:
+        if isinstance(args, (str, bytes)):
+            argv = [args]
+        elif args is None:
+            argv = []
+        else:
+            argv = [str(x) for x in args]
+        return {
+            "argv": argv,
+            "shell": bool(kw.get("shell")),
+            "flags": int(kw.get("creationflags") or 0),
+            "via": via,
+        }
+
+    # -- queries -----------------------------------------------------------
+    @property
+    def procs(self) -> int:
+        """Real spawns. Both entry points are stubbed (no delegation), so unlike a
+        delegating recorder this one yields exactly one record per spawn."""
+        return len(self.records)
+
+    @property
+    def unflagged(self) -> list[dict]:
+        import subprocess as _sp
+
+        ok = _sp.CREATE_NO_WINDOW | _sp.DETACHED_PROCESS
+        return [r for r in self.records
+                if r["shell"] or not (r["flags"] & ok)]
+
+    def describe(self) -> str:
+        return "; ".join(
+            f"{'shell ' if r['shell'] else ''}flags={r['flags']!r} {' '.join(r['argv'])[:120]}"
+            for r in self.records
+        ) or "(no spawns)"
+
+
+class _FakeProc:
+    pid = 4242
+
+    def __init__(self, *a, **k):
+        pass
+
+    def communicate(self, *a, **k):
+        return (b"", b"")
+
+    def wait(self, *a, **k):
+        return 0
+
+    def poll(self):
+        return 0
+
+    @property
+    def returncode(self):
+        return 0
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+
+class _FakeCompleted:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+    def check_returncode(self):
+        return None
+
+
+def test_pyw_16_load_config_spawns_no_processes(monkeypatch, isolated_data):
+    """TC-PYW-16: config.load_config() must not start a single process.
+
+    Red today: _machine_label() -> platform.system()/release() -> `cmd /c ver`
+    with shell=True and no creationflags -> a new console under pythonw.
+
+    cold_platform=True because platform.uname() memoises: with a warm cache the
+    probe is invisible and the test would pass while a real hook still spawns.
+    """
+    from mem0_adapter import config as cfg_mod
+
+    spy = SpawnSpy(monkeypatch, cold_platform=True)
+    cfg = cfg_mod.load_config(data_dir=isolated_data)
+    assert cfg is not None
+    assert spy.records == [], f"load_config spawned processes: {spy.describe()}"
+
+
+def test_pyw_17_dispatcher_stop_only_flagged_spawns(monkeypatch, isolated_data):
+    """TC-PYW-17: a full `dispatcher stop` may only spawn flagged children.
+
+    Every spawn must carry CREATE_NO_WINDOW or DETACHED_PROCESS, and none may
+    use shell=True. Red today: the `ver` child fails both conditions. The cache
+    is forced cold for the same reason as TC-PYW-16.
+    """
+    monkeypatch.setattr(sys, "stdin", _Stdin(json.dumps(payload())))
+    spy = SpawnSpy(monkeypatch, cold_platform=True)
+    rc = dispatcher.main(["stop"])
+    assert rc == 0
+    for rec in spy.records:
+        assert not rec["shell"], f"shell=True on the hook path: {rec['argv']}"
+        assert rec["flags"] & (subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS), (
+            f"unflagged spawn on the hook path: {rec['argv']} flags={rec['flags']}"
+        )
+
+
+def test_pyw_18_no_platform_probes_in_adapter():
+    r"""TC-PYW-18: static guard - no platform.* probe call in adapter\mem0_adapter.
+
+    platform.system/release/uname/win32_ver/node/processor/architecture shell out
+    (or read the registry) on Windows. The rule is enforced by this scan, not by
+    review, because the module caches its result and a single in-process check can
+    hide a second offender (that is exactly how handoff #1 missed release()).
+    """
+    import re
+
+    src_dir = ROOT / "adapter" / "mem0_adapter"
+    pattern = re.compile(
+        r"platform\.(system|release|uname|win32_ver|node|processor|architecture)\s*\("
+    )
+    hits = []
+    files = sorted(src_dir.glob("*.py"))
+    assert files, f"no sources found under {src_dir}"
+    for f in files:
+        for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue  # prose in a comment is not a call
+            if pattern.search(line):
+                hits.append(f"{f.name}:{i}: {line.strip()}")
+    assert hits == [], "platform.* probe on the hook path:\n" + "\n".join(hits)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only label format")
+def test_pyw_19_machine_label_is_windows_and_spawn_free(monkeypatch, isolated_data):
+    """TC-PYW-19: the label is still informative, and costs no process.
+
+    Must run in a FRESH process: `platform` caches its `ver` probe, so a test
+    that already imported and called it in-process can pass while a real hook
+    still spawns. The child does the call and reports its own spawn count.
+    """
+    child = (
+        "import sys, json, subprocess as sp\n"
+        f"sys.path.insert(0, {str(ROOT / 'adapter')!r})\n"
+        f"sys.path.insert(0, {str(ROOT / 'adapter' / 'core')!r})\n"
+        "n = 0\n"
+        "_p, _r = sp.Popen, sp.run\n"
+        "def _pc(*a, **k):\n"
+        "    global n\n"
+        "    n += 1\n"
+        "    return _p(*a, **k)\n"
+        "def _rr(*a, **k):\n"
+        "    global n\n"
+        "    n += 1\n"
+        "    return _r(*a, **k)\n"
+        "sp.Popen, sp.run = _pc, _rr\n"
+        "from mem0_adapter import config\n"
+        "label = config._machine_label()\n"
+        "mid = config._new_machine_id()\n"
+        "print(json.dumps({'label': label, 'id': mid, 'spawns': n}))\n"
+    )
+    from mem0_adapter import platforms as _pf
+
+    r = subprocess.run(
+        [sys.executable, "-c", child], capture_output=True, text=True, timeout=120,
+        **_pf.no_window_kwargs(),
+    )
+    assert r.returncode == 0, r.stderr[-500:]
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    assert data["spawns"] == 0, f"_machine_label/_new_machine_id spawned: {data['spawns']}"
+    assert isinstance(data["label"], str) and data["label"].strip()
+    assert "Windows" in data["label"], data["label"]
+    assert "-" in data["id"] and len(data["id"].rsplit("-", 1)[-1]) == 8, data["id"]
+
+
+def test_pyw_20_flush_worker_only_flagged_spawns(tmp_path, monkeypatch):
+    """TC-PYW-20: the detached worker's own run may only spawn flagged children.
+
+    The handoff must carry a session that HAS evidence events: with nothing to
+    flush, prepare_flush short-circuits and the worker never reaches
+    config.load_config(), so the audit would pass vacuously (that is exactly how
+    this case first went green without a fix). With events present the worker runs
+    the real flush path, which calls load_config() -> _machine_label().
+    """
+    import memory_core
+
+    data = tmp_path / "wdata"
+    (data / "pending").mkdir(parents=True)
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("MEM0_USER_ID", "test-pyw20")
+
+    sid = "sess-pyw20"
+    store = memory_core.EvidenceStore(data / "evidence.sqlite3")
+    try:
+        repo = store.repo_for_session(sid, str(ROOT))
+        store.record_event(repo, sid, "session_start", {"source": "startup"})
+        store.record_event(repo, sid, "user_prompt", {"prompt": "durable fact"})
+    finally:
+        store.close()
+
+    # The hook renames the handoff to .running before launching the worker.
+    handoff = data / "pending" / "pyw20.running"
+    handoff.write_text(
+        json.dumps({
+            "hook_input": {"session_id": sid, "cwd": str(ROOT),
+                           "transcript_path": str(tmp_path / "missing.jsonl")},
+            "reason": "checkpoint",
+            "wait_for_inflight": False,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["flush_worker", str(handoff)])
+
+    import flush_worker
+    from mem0_adapter import config as cfg_mod
+
+    # Non-vacuity guard: prove the run actually reached the config load, which is
+    # the call that used to spawn `ver`. Without it the case passes on a run that
+    # short-circuited and never touched the audited path.
+    reached = {"n": 0}
+    real_load = cfg_mod.load_config
+
+    def _counting_load(**kw):
+        reached["n"] += 1
+        return real_load(**kw)
+
+    monkeypatch.setattr(cfg_mod, "load_config", _counting_load)
+
+    spy = SpawnSpy(monkeypatch, cold_platform=True)
+    rc = flush_worker.main()
+    assert rc == 0
+    assert reached["n"] > 0, (
+        "the worker never reached config.load_config() - the audit would be "
+        "vacuous; the handoff must carry a session with evidence events"
+    )
+    for rec in spy.records:
+        assert not rec["shell"], f"shell=True in the worker: {rec['argv']}"
+        assert rec["flags"] & (subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS), (
+            f"unflagged spawn in the worker: {rec['argv']} flags={rec['flags']}"
+        )
+
+
+def test_pyw_21_detached_children_keep_their_flags(monkeypatch, isolated_data):
+    """TC-PYW-21: the two legitimate detached children keep their flags.
+
+    Asserted as kwargs only - no process is started. The worker and the bridge
+    deliberately use DETACHED_PROCESS (not CREATE_NO_WINDOW); this pins that so
+    a future "just add CREATE_NO_WINDOW everywhere" change cannot regress them.
+    """
+    import memory_core
+
+    kw = memory_core.detached_process_kwargs("win32")
+    assert kw == {
+        "creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    }
+
+    from mem0_adapter import bridge
+
+    class _Cfg:
+        python_exe = sys.executable
+
+    spy = SpawnSpy(monkeypatch)
+    assert bridge.spawn_bridge(_Cfg()) is True
+    assert spy.procs == 1, spy.describe()
+    rec = spy.records[-1]  # the Popen record
+    assert rec["flags"] & subprocess.DETACHED_PROCESS
+    assert rec["flags"] & subprocess.CREATE_NEW_PROCESS_GROUP
+    assert not rec["shell"]
+    # STARTF_USESHOWWINDOW/SW_HIDE are passed via startupinfo, which the shape
+    # spy cannot see through kwargs alone - assert the real call instead.
+    seen: dict = {}
+
+    def _capture(cmd, **kwargs):
+        seen.update(kwargs)
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", _capture)
+    assert bridge.spawn_bridge(_Cfg()) is True
+    if os.name == "nt":
+        si = seen.get("startupinfo")
+        assert si is not None, "bridge spawn lost its STARTUPINFO"
+        assert si.dwFlags & subprocess.STARTF_USESHOWWINDOW
+        assert si.wShowWindow == subprocess.SW_HIDE
+        assert seen["creationflags"] & subprocess.DETACHED_PROCESS
+    else:
+        assert seen.get("start_new_session") is True
+
