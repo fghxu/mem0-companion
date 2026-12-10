@@ -258,3 +258,68 @@ def test_does_not_chain_onto_marked_record(cfg, reg):
     # new must point at a (the unmarked survivor), not the already-marked b
     row = reg.con.execute("SELECT dup_of FROM dup_marks WHERE memory_id='new'").fetchone()
     assert row and row[0] == "a"
+
+
+# ---------------------------------------------------------------- plan TC-DDP-05
+# (band 90, similarity 0.88 -> survivor updated, loser deleted, tombstone with union
+#  ranges. 0.88 is deliberately chosen: threshold_for(90)=0.875 so it merges at 90,
+#  while threshold_for(80)=0.90 means the same pair is left alone at 80. At >=90 the
+#  scan also widens to user-wide, so project_id must NOT be in the filters.)
+
+
+def test_plan_ddp_05_band90_similarity_088_merges_with_union_tombstone(cfg, reg):
+    c = cfg(90)
+    assert dedupe.threshold_for(90) == pytest.approx(0.875)
+
+    _seed_session(reg, c.machine_id, "s1")
+    reg.link_memory("old", c.machine_id, "s1", event_range=[0, 2])
+    reg.link_memory("new", c.machine_id, "s1", event_range=[7, 11])
+    reg.con.execute("UPDATE memories SET created_at='2026-01-01T00:00:00+00:00' "
+                    "WHERE memory_id='old'")
+    reg.con.execute("UPDATE memories SET created_at='2026-06-01T00:00:00+00:00' "
+                    "WHERE memory_id='new'")
+    reg.con.commit()
+
+    s = FakeSearcher(neighbours=[{"id": "old", "score": 0.88,
+                                  "memory": "The service listens on port 8080",
+                                  "created_at": "2026-01-01T00:00:00+00:00"}])
+    mem = FakeMem()
+    res = dedupe.run_post_pass(
+        c, reg,
+        new_memories=[{"id": "new",
+                       "text": "The service listens on port 8080 behind nginx"}],
+        searcher=s, mem=mem, user_id="u", project_id="projX")
+
+    assert res["merged"] == 1
+    # survivor = older, updated with the longer text
+    assert mem.updates and mem.updates[0]["id"] == "old"
+    assert "nginx" in mem.updates[0]["text"]
+    # loser deleted
+    assert mem.deletes == ["new"]
+    # tombstone records the replacement and the union of the event ranges
+    tomb = reg.get_tombstone("new")
+    assert tomb["reason"] == "dedupe-merge" and tomb["replaced_by"] == "old"
+    surv = reg.get_memory("old")
+    assert surv["event_range_start"] == 0 and surv["event_range_end"] == 11
+    # >=90 widens the scan to user-wide (TC-DDP-07): no project filter
+    assert all("project_id" not in call["filters"] for call in s.calls)
+
+
+def test_plan_ddp_05b_same_pair_left_alone_at_band80(cfg, reg):
+    """0.88 is below threshold_for(80)=0.90, so band 80 must not merge it."""
+    c = cfg(80)
+    _seed_session(reg, c.machine_id, "s1")
+    reg.link_memory("old", c.machine_id, "s1", event_range=[0, 2])
+    reg.link_memory("new", c.machine_id, "s1", event_range=[7, 11])
+    reg.con.execute("UPDATE memories SET created_at='2026-01-01T00:00:00+00:00' "
+                    "WHERE memory_id='old'")
+    reg.con.commit()
+    s = FakeSearcher(neighbours=[{"id": "old", "score": 0.88, "memory": "a fact",
+                                  "created_at": "2026-01-01T00:00:00+00:00"}])
+    mem = FakeMem()
+    res = dedupe.run_post_pass(c, reg,
+                               new_memories=[{"id": "new", "text": "a longer fact here"}],
+                               searcher=s, mem=mem, user_id="u", project_id="projX")
+    assert res["merged"] == 0 and res["marked"] == 0
+    assert mem.deletes == [] and mem.updates == []
+    assert reg.get_tombstone("new") is None

@@ -200,3 +200,23 @@ def test_par_12_forward_tolerance(tmp_path):
     assert asst and asst[0].data["content"] == "future model output"
     # raw events preserved (unknown fields never dropped)
     assert any("brandNewFieldV2" in json.dumps(e) for e in p.events)
+
+
+# ---------------------------------------------------------------- plan TC-PAR-07
+# (TEST-PLAN 9: the per-line-objects chatsessions fixture yields messages with
+#  session_id=None - the local-harness session id is exempt from provenance per
+#  ADR-003. The existing test_par_08 covers the {"records": [...]} wrapper shape,
+#  which the plan numbers TC-PAR-08; this pins the per-line shape.)
+
+
+def test_plan_par_07_chatsessions_per_line_objects_session_id_none(tmp_path):
+    hash_dir = tmp_path / "h"
+    cs = hash_dir / "chatSessions"
+    cs.mkdir(parents=True)
+    shutil.copy2(FIX / "chatsessions_basic.jsonl", cs / "basic.jsonl")
+
+    p = parsers.local_chatsessions.parse(cs / "basic.jsonl", 0)
+
+    assert p.session_id is None
+    kinds = [r.kind for r in p.records]
+    assert "user" in kinds and "assistant" in kinds

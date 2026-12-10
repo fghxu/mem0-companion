@@ -351,6 +351,7 @@ class Config:
         self.search_scope: str = raw["search_scope"]
         self.min_query_chars: int = raw["min_query_chars"]
         self.hook_log_max_chars: int = raw["hook_log_max_chars"]
+        self.transcript_search_roots: list = raw["transcript_search_roots"]
         self.on_demand_recall: dict = raw["on_demand_recall"]
         self.archive: dict = raw["archive"]
         self.exclude: dict = raw["exclude"]

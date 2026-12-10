@@ -194,3 +194,36 @@ def test_tra_10_append_then_read(tmp_path):
     assert len(events2) == 2
     assert [e["data"]["content"] for e in events2] == ["two", "three"]
     assert off2 == p.stat().st_size
+
+
+# ---------------------------------------------------------------- plan TC-TRA-06
+# (TEST-PLAN 5: partial line -> complete lines only, new_offset at the last \n,
+#  and the NEXT call with appended bytes returns only the tail. The existing
+#  test_tra_02 asserts the first half and test_tra_10 the append half separately;
+#  this pins the two together as one contract, which is what makes a "lost tail"
+#  or "duplicated tail" regression visible in a single failure.)
+
+
+def test_plan_tra_06_partial_line_resume_returns_only_the_tail(tmp_path):
+    p = tmp_path / "events.jsonl"
+    write_lines(p, [
+        {"type": "session.start", "data": {"sessionId": "s"}},
+        {"type": "user.message", "data": {"content": "one"}},
+    ])
+    partial = '{"type":"assistant.message","data":{"content":"tw'
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write(partial)
+
+    events, off, _stats = read_events(p, 0)
+    assert [e["data"].get("content") for e in events if e["type"] != "session.start"] == ["one"]
+    assert off == len(p.read_bytes().rsplit(b"\n", 1)[0]) + 1, \
+        "cursor must sit at the last newline"
+
+    # complete the line and add another; the next read must see exactly the tail
+    with p.open("a", encoding="utf-8") as fh:
+        fh.write('o"}}\n')
+        fh.write(json.dumps({"type": "user.message", "data": {"content": "three"}}) + "\n")
+
+    events2, off2, _ = read_events(p, off)
+    assert [e["data"]["content"] for e in events2] == ["two", "three"]
+    assert off2 == p.stat().st_size

@@ -1,15 +1,28 @@
-"""Incremental JSONL transcript reader (DESIGN §7.1).
+"""Transcript resolution (DESIGN §7.1) + incremental JSONL reader.
 
+`resolve(...)` answers "where is this session's transcript and what kind is it"; the
+kind is what R-TRA-02 requires to be persisted in the registry.
 `read_events(path, start_offset) -> (events, new_offset, stats)` — tolerant, never
 raises on bad lines; only complete lines (a trailing partial line is deferred).
 """
 from __future__ import annotations
 
+import glob as _glob
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from mem0_adapter import platforms
+
+TRANSCRIPT_KINDS = ("session-state", "copilot-chat-transcript", "payload", "custom")
+
+
+@dataclass
+class TranscriptRef:
+    path: Path
+    kind: str
+    session_id: str
 
 
 @dataclass
@@ -17,6 +30,89 @@ class ReadStats:
     lines_read: int = 0
     lines_skipped: int = 0
     bytes_read: int = 0
+
+
+# --------------------------------------------------------------------- resolve
+
+
+def _is_file(path) -> bool:
+    """isfile() that never raises on a hostile value (R-TRA-03: resolution is not fatal)."""
+    try:
+        return bool(path) and Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _newest(paths: list[str]) -> str | None:
+    found = [p for p in paths if _is_file(p)]
+    if not found:
+        return None
+    try:
+        return max(found, key=lambda p: os.stat(p).st_mtime)
+    except OSError:
+        return found[0]
+
+
+def resolve(
+    session_id: str,
+    hook_input: dict | None = None,
+    *,
+    transcript_search_roots: list[str] | None = None,
+    home: str | None = None,
+    platform: str | None = None,
+) -> TranscriptRef | None:
+    """Locate a session's transcript in the R-TRA-01 order and report its kind.
+
+    1. ``~/.copilot/session-state/<sid>/events.jsonl``  -> ``session-state``
+    2. the hook payload's ``transcript_path``/``transcriptPath`` -> ``payload``
+    3. ``<VS Code User>/workspaceStorage/*/GitHub.copilot-chat/transcripts/<sid>.jsonl``,
+       newest mtime wins -> ``copilot-chat-transcript``
+    4. each glob in ``transcript_search_roots`` (``<sid>`` substituted) -> ``custom``
+
+    Returns ``None`` when nothing is readable; the caller records
+    ``status='missing-transcript'`` (R-TRA-03). Never raises.
+    """
+    if not session_id:
+        return None
+    home_s = str(home) if home else None
+
+    # 1. copilot-harness session-state
+    ss = Path(platforms._home(home_s, platform)) / ".copilot" / "session-state" / session_id / "events.jsonl"
+    if _is_file(ss):
+        return TranscriptRef(path=ss, kind="session-state", session_id=session_id)
+
+    # 2. hook payload
+    if hook_input:
+        for key in ("transcript_path", "transcriptPath"):
+            value = hook_input.get(key)
+            if isinstance(value, (str, os.PathLike)) and _is_file(value):
+                return TranscriptRef(
+                    path=Path(value), kind="payload", session_id=session_id
+                )
+
+    # 3. VS Code workspaceStorage transcripts (newest wins)
+    user = platforms.vscode_user_dir(home=home_s, platform=platform)
+    pattern = os.path.join(
+        user, "workspaceStorage", "*", "GitHub.copilot-chat", "transcripts",
+        f"{session_id}.jsonl",
+    )
+    hit = _newest(_glob.glob(pattern))
+    if hit:
+        return TranscriptRef(path=Path(hit), kind="copilot-chat-transcript",
+                             session_id=session_id)
+
+    # 4. configured extra roots
+    for root in transcript_search_roots or []:
+        try:
+            expanded = os.path.expandvars(os.path.expanduser(str(root)))
+        except (OSError, ValueError):
+            continue
+        expanded = expanded.replace("<sid>", session_id)
+        hit = _newest(_glob.glob(expanded))
+        if hit:
+            return TranscriptRef(path=Path(hit), kind="custom", session_id=session_id)
+
+    return None
 
 
 def read_events(path: Path, start_offset: int) -> tuple[list[dict], int, ReadStats]:

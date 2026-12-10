@@ -38,7 +38,7 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
 | C | TC-HST-01..08 (single camelCase spelling) | DONE 2026-12-09 (24 tests; suite 396 passed / 1 skipped) |
 | D | TC-SEC-01..04 | DONE 2026-12-09 (16 tests; suite 431 passed / 1 skipped) |
 | E | TC-NET-03..06 | DONE 2026-12-09 (40 tests; suite 471 passed / 1 skipped) |
-| F | TC-SWP-02/03/04, TC-CAP-08, TC-PAR-07, TC-TRA-06, TC-DDP-01/05 | OPEN |
+| F | TC-SWP-02/03/04, TC-CAP-08, TC-PAR-07, TC-TRA-06, TC-DDP-01/05 | DONE 2026-12-09 (22 new tests; suite 493 passed / 1 skipped) |
 | G | TC-FLT-02..05 | OPEN |
 | H | TC-INS-07..10 | OPEN |
 | I | TC-LLM-01..15, TC-NET-07 | OPEN |
@@ -92,6 +92,40 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
   registry's `sync_log` is `(ts, kind, detail)` with kinds `sync_state`/`tombstone`/
   `dup_rate` — it has no per-flush row to select. `duplicate_rate` reuses the `dup_rate`
   detail line, matching `provenance.last_dup_rate()`.
+- **D26 (2026-12-09)** — new helper **`platforms.vscode_user_dir()`**. R-TRA-01 step 3
+  requires `<VS Code User>\workspaceStorage\...` but DESIGN §6.3/platforms lists no
+  helper for it. Derived from `home` alone (not `%APPDATA%`/`$XDG_CONFIG_HOME`) so the
+  result is reproducible in tests (TEST-PLAN §0.7) and cannot point at a different
+  profile than every other path helper here; a redirected APPDATA is what
+  `transcript_search_roots` (step 4) exists for.
+- **D27 (2026-12-09)** — `copilot_events.parse()` now accepts a transcript **file** as
+  well as a session directory. The two authority docs conflict: §7.2 gives the signature
+  `parse(session_dir)` while §9 hands the parser `ref.path` (a file) for every
+  non-`session-state` kind. Resolved by widening the parser so §9's call site runs
+  verbatim; the session-id fallback uses the file stem for a file and the directory name
+  for a directory.
+- **D28 (2026-12-09)** — capture also **updates** `transcript_path`/`transcript_kind` on
+  an existing registry row when the resolved location changes. R-TRA-02 only requires
+  recording them; without the update, a session whose `session-state` dir was cleaned up
+  and is now served from workspaceStorage would keep pointing at a dead path.
+- **D29 (2026-12-09)** — DESIGN §8 names the evidence-store key `last_injected_context`,
+  which the vendored `EvidenceStore` does not have. The real API holding the same data is
+  `mark_injected()` / `injected_memories(session_id, repo_id)` (already used by
+  `local_swap`), so `capture._injected_lines()` reads that. The lookup is best-effort: a
+  missing store/repo simply strips nothing, because capture must never fail because the
+  echo guard could not be consulted.
+- **D30 (2026-12-09)** — registry `_migrate()`/`_ensure_column()`. `CREATE TABLE IF NOT
+  EXISTS` is a no-op on an existing DB, so a registry created before `transcript_kind`
+  existed would fail every upsert. Adds the column in place; no data rewrite.
+- **D31 (2026-12-09)** — **test-ID numbering collision, important for anyone auditing
+  coverage.** The steps-1..14 tests use their *own* `TC-*` numbering, which collides with
+  the handoff plan's. Example: `test_capture.py::test_swp_02_nothing_to_flush` is plan
+  **TC-SWP-04**, and `test_local_swap.py::test_swp_05_real_key_ignored_sentinel_returned`
+  is plan **TC-SWP-03**. A naive ID-string diff therefore over-reports gaps (it claimed
+  64; the real figure was 29). Where a plan case was already covered under the old number
+  the plan ID is now written into the test's docstring/comment so the mapping is greppable
+  (TC-SWP-02/03/04, TC-PAR-07, TC-TRA-06). Renaming the tests was rejected: it would
+  churn 400+ passing tests for no behavioural gain.
 ## Build steps (DESIGN §20)
 
 | # | Step | Status |
@@ -280,3 +314,4 @@ The only remaining work is the **user-driven stage-3 production run** (SPEC §7 
 - 2026-12-09 (21) — BATCH B DONE (pythonw stdio safety). Key insight: `print(msg, file=None)` does NOT raise, it silently targets **stdout** — so a naive "must not raise" test passes while corrupting the "stdout carries exactly one JSON object" recall contract. Fix is structural: `platforms.log_stderr()` is the single diagnostic write path and a static guard test fails the build if any module under adapter\mem0_adapter (except platforms.py) mentions `file=sys.stderr`/`file=sys.stdout` (deviation D22). Converted capture, local_swap, install, archive, archive_index, dedupe, backfill, eval, transcript, parsers\copilot_events, __main__. `dispatcher.read_payload()` tolerates a missing stdin; `_parse_args()` never calls sys.exit (exit_on_error=False + default action; main catches ArgumentError AND SystemExit -> exit 0, deviation D23); the `no-stdout` marker is emitted at most once. `install.self_test_hook()`/`install_gate_ok()` implement DESIGN 6.8 so the installer proves the rendered command runs before writing it. New tests/unit/test_pythonw_stdio.py (19) = TC-PYW-08/09/10 + TC-DIS-07. Suite -> 415 passed / 1 skipped. Commit a7264be.
 - 2026-12-09 (22) — BATCH D DONE (secret hygiene, TC-SEC-01..04). TC-SEC-01 already passed via the vendored `memory_core.redact` (patterns cover sk-/m0-/AKIA/ASIA/ghp_/github_pat_/xox*/private keys/Bearer) — kept as a regression pin. TC-SEC-02 needed a new config key `hook_log_max_chars` (default 2000, deviation D24); `dispatcher.log_payload` now redacts BEFORE truncating (a secret straddling the cut cannot survive) and records `payload_chars` + `truncated: true`. TC-SEC-03: `capture.IDENTITY_KEYS`/`strip_identity_keys()` and the strip lives INSIDE `build_metadata()` so no call site can forget — mem0 promotes user_id/agent_id/run_id out of the payload, so a copy in metadata is a second identity. TC-SEC-04: new `status.py` (deviation D25) — `status_report(paths_only=)` + `main()`, JSON on stdout, `_redact_mapping` masks credential-shaped keys and inline secret patterns, LLM key reported only as config/env/unset; imports no mem0/fastembed/network so it works with the stack down. Caught a real defect while testing it: my first registry query guessed a `sync_log.status` column that does not exist (real schema is `(ts, kind, detail)`), and the broad `except sqlite3.Error` made it silently return zeros — worse than an error for a diagnostic. Rewrote against the real schema and added a test that SEEDS a registry (sessions/sync_log/dup_rate) so the numbers are asserted, not just the shape. Also wired `python -m mem0_adapter status` as a verb. Suite -> 431 passed / 1 skipped. sync_core --check OK.
 - 2026-12-09 (23) - BATCH E DONE (runtime no-cloud gates, TC-NET-03..06). New tests/unit/test_no_cloud_runtime.py (40). The socket spy records every connect attempt and blocks all of them; blocking loopback too is deliberate (no test may touch the live store) so the invariant under test is "no NON-LOOPBACK host", not "no sockets" - the local recall path legitimately dials 127.0.0.1:6333. SocketBlocked subclasses ConnectionRefusedError (an OSError) so health probes and degrade paths behave exactly as with a genuinely refused port, while a guarded leak still fails with an unmistakable message. TC-NET-04 passes VACUOUSLY in the repo venv (requests/httpx/openai/mem0/anthropic/boto3/posthog are not installed), so test_net_04c is a positive control that fabricates a fake `requests` in sys.modules and proves the detector detects; AUDITED_MODULES is derived from rglob so a new module cannot escape the audit. TC-NET-06 was already pinned by test_swp_05 and is re-pinned here from the no-cloud angle across all four key env vars. REAL BUG FOUND AND FIXED (not a contract change): local_swap._local_forget_repo built `memory(cfg)` OUTSIDE its try block, so with Qdrant down forget_remote_repo raised instead of degrading like every other local_* helper (violates DESIGN 1.4 "anything that can fail is wrapped" / 5.7). Moved construction inside the guard. Suite -> 471 passed / 1 skipped. sync_core --check OK.
+- 2026-12-09 (24) - BATCH F DONE (transcript resolution + echo guard, 22 new tests). KEY FINDING (deviation D31): the steps 1-14 tests use their OWN TC-* numbering which collides with the handoff plan's, so an ID-string diff over-reports gaps (claimed 64, real 29). Re-did the gap analysis semantically. Implemented the DESIGN 7.1 resolver `transcript.resolve(session_id, hook_input, *, transcript_search_roots, home, platform) -> TranscriptRef|None` in the R-TRA-01 order (session-state -> payload -> workspaceStorage newest-mtime -> custom globs) - it did not exist before; capture had a private `resolve_transcript` with only 3 candidates and no kind. New tests/unit/test_transcript_resolve.py (13). R-TRA-02: added the `transcript_kind` column to the registry DDL + SESSION_COLUMNS + a `_migrate()`/`_ensure_column()` that ALTERs an existing DB (CREATE TABLE IF NOT EXISTS is a no-op there, so an old registry would otherwise fail every upsert) - deviation D30. capture now records the kind on create AND updates path/kind when the resolved location changes (D28); missing transcript now sets registry status='missing-transcript' and returns {"status":"error","reason":"missing-transcript"} per R-TRA-03 (was an ad-hoc `transcript-not-found:<sid>` string nothing asserted). New helper platforms.vscode_user_dir() (D26). copilot_events.parse() widened to accept a transcript FILE as well as a directory, because DESIGN 7.2 (directory signature) and DESIGN 9 (passes ref.path, a file, for non-session-state kinds) conflict - resolved so 9's call site runs verbatim (D27). TC-DDP-01 found a REAL gap: capture called to_messages(parsed.events, cfg) with no injected_lines, so recalled text was re-extracted as a new fact even though the normalizer supported stripping; wired capture._injected_lines() to the evidence store's injected_memories() (DESIGN 8 calls the key last_injected_context, which the vendored EvidenceStore does not have - D29) and pinned it with a dedupe=0 test that failed for exactly the plan's stated reason ("echo reaches the LLM"). TC-DDP-05 pinned at band 90 / similarity 0.88 (threshold_for(90)=0.875 merges, threshold_for(80)=0.90 leaves the same pair alone) incl. union event ranges on the survivor and the user-wide scan with no project filter. TC-SWP-02/03/04, TC-PAR-07 and TC-TRA-06 were already covered under the old numbering - plan IDs written into those tests so the mapping greps. Suite -> 493 passed / 1 skipped. sync_core --check OK. Fork untouched.

@@ -40,8 +40,24 @@ def _result_text(result) -> str:
 
 
 def parse(session_dir: Path, start_offset: int = 0) -> ParsedSession:
+    """Parse a copilot-harness session.
+
+    Accepts either the session directory (``session-state/<sid>/``) or the transcript
+    file itself (``<sid>.jsonl`` under workspaceStorage, R-TRA-01 step 3), because
+    DESIGN §9 hands the parser ``ref.path`` for every non-session-state kind.
+    """
     session_dir = Path(session_dir)
-    path = session_dir / "events.jsonl"
+    if session_dir.is_file():
+        path = session_dir
+        # session-state/<sid>/events.jsonl keeps its id in the directory; a
+        # workspaceStorage transcript keeps it in the file stem.
+        id_source = (
+            session_dir.parent.name
+            if session_dir.name == "events.jsonl"
+            else session_dir.stem
+        )
+    else:
+        path, id_source = session_dir / "events.jsonl", session_dir.name
     events, new_offset, stats = read_events(path, start_offset)
 
     out = ParsedSession(
@@ -75,8 +91,9 @@ def parse(session_dir: Path, start_offset: int = 0) -> ParsedSession:
         out.producer = data.get("producer") or out.producer
         break
     if out.session_id is None:
-        # fall back to the harness directory name (session-state\<uuid>)
-        out.session_id = session_dir.name
+        # fall back to the harness directory name (session-state\<uuid>) or, for a
+        # workspaceStorage transcript, the file stem (<uuid>.jsonl)
+        out.session_id = id_source
     out.harness_session_id = out.session_id
     out.host = "vscode" if out.producer == "vscode-copilot-migration" else "unknown"
 

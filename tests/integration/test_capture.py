@@ -22,6 +22,8 @@ for p in (ROOT / "adapter", ROOT / "adapter" / "core"):
 import memory_core  # vendored (patched: local_swap applied at import)
 import mem0_adapter.local_swap as swp
 from mem0_adapter import capture
+from mem0_adapter import normalizer
+from mem0_adapter import platforms
 from mem0_adapter.config import load_config
 from mem0_adapter.provenance import open_registry
 
@@ -266,6 +268,7 @@ def test_swp_01_flush_delegates_to_capture(cfg, fake_memory, tmp_path):
 
 
 def test_swp_02_nothing_to_flush(cfg, fake_memory, tmp_path):
+    # plan TC-SWP-04 (no new transcript bytes -> nothing-to-flush, LLM not called again)
     sid = "sess-swp02"
     sdir = _write_session(tmp_path, sid, _events(("user", "A fact.")))
     store, repo = _seed_store(tmp_path, sid)
@@ -327,3 +330,138 @@ def test_swp_04_retry_semantics(cfg, tmp_path, monkeypatch):
     # a third flush with no new events -> nothing-to-flush (no double capture)
     r3 = swp.local_flush_session(store, hook_input, "session-end", cfg=cfg)
     assert r3["status"] == "nothing-to-flush"
+
+
+# ---------------------------------------------------------------- TC-CAP-08
+# (R-TRA-02: the registry records the resolved transcript_kind, not just the path.
+#  The session-state dir is the common case; this pins the workspaceStorage variant
+#  because that is the one where the path alone is not enough to re-parse later.)
+
+
+def test_cap_08_workspace_storage_transcript_records_kind(cfg, fake_memory, tmp_path, monkeypatch):
+    sid = "sess-cap08"
+    home = tmp_path / "home"
+    ws = (home / "AppData" / "Roaming" / "Code" / "User" / "workspaceStorage" / "ws1"
+          / "GitHub.copilot-chat" / "transcripts")
+    ws.mkdir(parents=True)
+    tx = ws / f"{sid}.jsonl"
+    tx.write_text(
+        "\n".join(json.dumps(e) for e in _events(("user", "We use Redis for the cache layer."))) + "\n",
+        encoding="utf-8",
+    )
+
+    # No session-state dir and no payload path: resolution must fall through to
+    # workspaceStorage under the injected home.
+    monkeypatch.setattr(platforms, "_home", lambda h=None, p=None: str(home))
+
+    res = capture.capture_session(sid, reason="stop", cfg=cfg, hook_input=None)
+    assert res["status"] == "semantic-succeeded", res
+
+    reg = open_registry(cfg)
+    try:
+        row = reg.get_session(cfg.machine_id, sid)
+        assert row["transcript_path"] == str(tx)
+        assert row["transcript_kind"] == "copilot-chat-transcript"
+    finally:
+        reg.close()
+
+
+def test_cap_08b_session_state_kind_recorded(cfg, fake_memory, tmp_path, monkeypatch):
+    sid = "sess-cap08b"
+    home = tmp_path / "home"
+    sdir = home / ".copilot" / "session-state" / sid
+    sdir.mkdir(parents=True)
+    (sdir / "events.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in _events(("user", "The build uses MSBuild."))) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(platforms, "_home", lambda h=None, p=None: str(home))
+
+    res = capture.capture_session(sid, reason="stop", cfg=cfg, hook_input=None)
+    assert res["status"] == "semantic-succeeded", res
+
+    reg = open_registry(cfg)
+    try:
+        row = reg.get_session(cfg.machine_id, sid)
+        assert row["transcript_kind"] == "session-state"
+        assert row["transcript_path"] == str(sdir / "events.jsonl")
+    finally:
+        reg.close()
+
+
+def test_cap_08d_payload_kind_recorded(cfg, fake_memory, tmp_path):
+    """A payload path outside session-state is recorded as kind='payload'."""
+    sid = "sess-cap08d"
+    sdir = _write_session(tmp_path, sid, _events(("user", "We deploy with Docker Compose.")))
+
+    res = _capture(cfg, sid, sdir)
+    assert res["status"] == "semantic-succeeded", res
+
+    reg = open_registry(cfg)
+    try:
+        row = reg.get_session(cfg.machine_id, sid)
+        assert row["transcript_kind"] == "payload"
+    finally:
+        reg.close()
+
+
+def test_cap_08c_missing_transcript_records_status(cfg, fake_memory, tmp_path):
+    """R-TRA-03: no transcript => status='missing-transcript', error, never an exception."""
+    sid = "sess-cap08c"
+    res = capture.capture_session(
+        sid, reason="stop", cfg=cfg,
+        hook_input={"session_id": sid, "cwd": "C:/proj"},
+    )
+    assert res == {"status": "error", "reason": "missing-transcript"}
+
+    reg = open_registry(cfg)
+    try:
+        row = reg.get_session(cfg.machine_id, sid)
+        assert row is not None and row["status"] == "missing-transcript"
+    finally:
+        reg.close()
+
+
+# ---------------------------------------------------------------- TC-DDP-01
+# (DESIGN 8 + 13 band 1-39: injected-span stripping is a *guard*, independent of the
+#  dedupe knob, so it must run at dedupe=0 too. The dispatcher records what recall put
+#  into the conversation (evidence store); capture reads it back and hands it to the
+#  normalizer. Without that wiring the recalled text is re-extracted as if it were a
+#  new fact - the echo bug.)
+
+RECALLED_SPAN = (
+    "The user prefers pnpm over npm for JavaScript package management in this repo"
+)
+
+
+def test_ddp_01_injected_span_stripped_at_dedupe_zero(cfg, fake_memory, tmp_path, monkeypatch):
+    sid = "sess-ddp01"
+    sdir = _write_session(tmp_path, sid, _events(
+        ("user", f"Given that {RECALLED_SPAN}, please update the CI config."),
+        ("assistant", "Sure, I will switch the CI job to pnpm."),
+    ))
+
+    # The recall pass injected the span earlier this session; the dispatcher recorded it.
+    store = memory_core.EvidenceStore(tmp_path / "evidence.sqlite3")
+    repo = memory_core.RepoContext(
+        cwd="C:/proj", root="C:/proj", identity="github.com/o/repo", app_id="app",
+        branch="master", head_sha="sha", project_id="proj", directory="o/repo")
+    store.mark_injected(sid, repo.identity,
+                        [{"id": "mem-inj", "memory": RECALLED_SPAN, "score": 0.9}])
+
+    c = load_config(data_dir=tmp_path / "cfg",
+                    env={"MEM0_USER_ID": "smoke-test", "MEM0_CODE_DEDUPE": "0"})
+    assert c.dedupe == 0
+
+    res = capture.capture_session(
+        sid, reason="stop", cfg=c, repo=repo, store=store,
+        hook_input={"session_id": sid, "cwd": "C:/proj",
+                    "transcript_path": str(sdir / "events.jsonl")},
+    )
+    assert res["status"] == "semantic-succeeded", res
+
+    sent = "\n".join(m["content"] for call in fake_memory.add_calls
+                     for m in call["messages"])
+    assert RECALLED_SPAN not in sent, "recalled text must not be re-extracted"
+    assert normalizer.ELIDED in sent
+    assert "please update the CI config" in sent  # surrounding text kept

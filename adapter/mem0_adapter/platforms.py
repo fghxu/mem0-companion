@@ -77,6 +77,30 @@ def logs_dir(*, home: str | None = None, platform: str | None = None) -> str:
     return _norm(platform, joiner.join(data_dir(home=home, platform=platform), "logs"))
 
 
+def vscode_user_dir(*, home: str | None = None, platform: str | None = None) -> str:
+    """VS Code's ``User`` directory (R-TRA-01 step 3).
+
+    Windows: ``<home>\\AppData\\Roaming\\Code\\User``. Linux: ``~/.config/Code/User``.
+    macOS: ``~/Library/Application Support/Code/User``.
+
+    Derived from ``home`` alone rather than ``%APPDATA%``/``$XDG_CONFIG_HOME`` so the
+    result is reproducible in tests (TEST-PLAN §0.7) and cannot silently point at a
+    different profile than the one used for every other path here. A redirected APPDATA
+    is what ``config.transcript_search_roots`` (R-TRA-01 step 4) is for.
+    """
+    joiner = _joiner(platform)
+    base = _home(home, platform)
+    plat = (platform or sys.platform).lower()
+    if "darwin" in plat:
+        return _norm(
+            platform,
+            joiner.join(base, "Library", "Application Support", "Code", "User"),
+        )
+    if "win" in plat:
+        return _norm(platform, joiner.join(base, "AppData", "Roaming", "Code", "User"))
+    return _norm(platform, joiner.join(base, ".config", "Code", "User"))
+
+
 def _home(home: str | None, platform: str | None) -> str:
     if home:
         return home

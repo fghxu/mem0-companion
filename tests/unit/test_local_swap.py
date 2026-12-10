@@ -17,6 +17,7 @@ import mem0_adapter.local_swap as swp
 
 
 def test_swp_05_real_key_ignored_sentinel_returned(capsys, monkeypatch):
+    # plan TC-SWP-03 (_local_api_key() -> "local-stack")
     monkeypatch.setenv("MEM0_API_KEY", "mk-live-should-never-be-used")
     key = swp._local_api_key()
     assert key == swp.LOCAL_API_KEY_SENTINEL == "local-stack"
@@ -135,6 +136,7 @@ def test_apply_raises_on_missing_upstream_symbol():
 
 
 def test_apply_is_idempotent_and_rebinds():
+    # plan TC-SWP-02 (apply(ns) twice -> idempotent, no error)
     ns = {name: (lambda: "orig") for name in swp.REQUIRED_UPSTREAM_SYMBOLS}
     swp.apply(ns)
     first = ns["flush_session"]

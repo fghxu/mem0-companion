@@ -21,7 +21,9 @@ from mem0_adapter import CAPTURE_VERSION
 from mem0_adapter import archive as archive_mod
 from mem0_adapter import normalizer
 from mem0_adapter import platforms
+from mem0_adapter import transcript as transcript_mod
 from mem0_adapter.parsers import get_parser, resolve_parser
+from mem0_adapter.transcript import TranscriptRef
 
 DEFAULT_PARSER = "copilot-events"
 
@@ -61,27 +63,23 @@ def _now_iso() -> str:
 
 
 def resolve_transcript(cfg, session_id: str, hook_input: dict | None,
-                       row: dict | None) -> Path | None:
-    """Locate the live ``events.jsonl`` for a session.
+                       row: dict | None) -> TranscriptRef | None:
+    """Locate the live transcript for a session (DESIGN §7.1, R-TRA-01).
 
-    Priority: registry row > hook payload > derived VS Code Copilot session-state dir.
+    A path already recorded in the registry wins first — it is the location a previous
+    pass verified and the parser was chosen for — and then the R-TRA-01 order runs.
+    The returned ``kind`` is persisted alongside the path (R-TRA-02).
     """
-    candidates: list[str] = []
     if row and row.get("transcript_path"):
-        candidates.append(row["transcript_path"])
-    if hook_input:
-        for key in ("transcript_path", "transcriptPath", "session_path"):
-            v = hook_input.get(key)
-            if v:
-                candidates.append(str(v))
-    # derived: ~/.copilot/session-state/<session_id>/events.jsonl
-    base = Path.home() / ".copilot" / "session-state" / session_id / "events.jsonl"
-    candidates.append(str(base))
-    for c in candidates:
-        p = Path(c)
-        if p.is_file():
-            return p
-    return None
+        recorded = Path(row["transcript_path"])
+        if recorded.is_file():
+            kind = row.get("transcript_kind") or "session-state"
+            return TranscriptRef(path=recorded, kind=kind, session_id=session_id)
+    return transcript_mod.resolve(
+        session_id,
+        hook_input,
+        transcript_search_roots=getattr(cfg, "transcript_search_roots", None),
+    )
 
 
 # ----------------------------------------------------------------- metadata (§11.2)
@@ -109,6 +107,26 @@ def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -
     # The registry row legitimately carries identity columns; they must not ride along
     # into metadata (TC-SEC-03), so the strip lives here rather than at each call site.
     return strip_identity_keys(md)
+
+
+def _injected_lines(store, repo, session_id: str) -> list[str]:
+    """Text the recall pass already put into this conversation (DESIGN §8).
+
+    Best-effort: no store, no repo or an evidence-store failure simply means nothing is
+    stripped — capture must never fail because the guard could not be consulted.
+    """
+    if store is None or repo is None or not session_id:
+        return []
+    try:
+        identity = getattr(repo, "identity", None) or str(repo)
+        return [
+            str(m.get("memory"))
+            for m in store.injected_memories(session_id, identity)
+            if m.get("memory")
+        ]
+    except Exception as exc:  # the guard is optional; capture is not
+        _log(f"injected-span lookup failed for {session_id}: {exc}")
+        return []
 
 
 def _directory_chain(directory: str) -> list[str]:
@@ -143,13 +161,29 @@ def capture_session(
         parser = resolve_parser(parser_name, origin)
         cursor = int((row or {}).get("cursor") or 0)
 
-        transcript = resolve_transcript(cfg, session_id, hook_input, row)
-        if transcript is None:
-            return {"status": "error", "reason": f"transcript-not-found:{session_id}"}
-        session_dir = transcript.parent
+        ref = resolve_transcript(cfg, session_id, hook_input, row)
+        if ref is None:
+            # R-TRA-03: record the miss, never a silent success, never an exception.
+            # set_status only updates an existing row, so create one when absent.
+            if row is None:
+                registry.upsert_session(
+                    cfg.machine_id, session_id,
+                    {"origin": origin, "source_agent": "copilot-harness",
+                     "parser": parser_name, "parser_version": "1",
+                     "status": "missing-transcript"},
+                )
+            else:
+                registry.set_status(cfg.machine_id, session_id, "missing-transcript")
+            return {"status": "error", "reason": "missing-transcript"}
+        transcript = ref.path
+        # DESIGN §9: the copilot-events parser is handed the session *directory* for
+        # kind="session-state" and the transcript file itself otherwise (a
+        # workspaceStorage transcript is a single <sid>.jsonl with no directory of its
+        # own). copilot_events.parse accepts both shapes.
+        parse_target = transcript.parent if ref.kind == "session-state" else transcript
 
         # 3. parse new bytes only
-        parsed = parser.parse(session_dir, cursor)
+        parsed = parser.parse(parse_target, cursor)
         new_checkpoint = any(
             ev.get("type") == "session.compaction_complete" for ev in parsed.events
         )
@@ -174,8 +208,18 @@ def capture_session(
                     "branch": getattr(repo, "branch", None) if repo else None,
                     "session_start": parsed.session_start,
                     "transcript_path": str(transcript),
+                    "transcript_kind": ref.kind,
                     "status": "suspect" if parsed.suspect else "ok",
                 },
+            )
+        elif (row.get("transcript_path") != str(transcript)
+              or row.get("transcript_kind") != ref.kind):
+            # R-TRA-02: keep the recorded location in step with reality — a session
+            # whose session-state dir was cleaned up and is now served from
+            # workspaceStorage must not keep pointing at the dead path.
+            row = registry.upsert_session(
+                cfg.machine_id, session_id,
+                {"transcript_path": str(transcript), "transcript_kind": ref.kind},
             )
 
         # 4. archive the raw bytes [cursor, new_offset) + compaction checkpoints
@@ -219,8 +263,13 @@ def capture_session(
                 if cp and Path(cp).is_file():
                     arc.copy_checkpoint(session_id, int(data.get("compactionNumber", i)), Path(cp))
 
-        # 5. normalize -> messages
-        messages = normalizer.to_messages(parsed.events, cfg)
+        # 5. normalize -> messages. Injected-span stripping is a *guard*, not a dedupe
+        # band feature (DESIGN §8, §13 "1–39: guards only"), so it runs at dedupe=0 too:
+        # text the recall pass put into the conversation must not be re-extracted as a
+        # new fact. The dispatcher records what it injected (evidence store).
+        messages = normalizer.to_messages(
+            parsed.events, cfg, injected_lines=_injected_lines(store, repo, session_id)
+        )
         if not messages:
             registry.advance_cursor(
                 cfg.machine_id, session_id, cursor=parsed.new_offset,

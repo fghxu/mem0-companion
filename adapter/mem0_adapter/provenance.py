@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   parser TEXT NOT NULL, parser_version TEXT NOT NULL,
   workspace_path TEXT, project_id TEXT, repo_root TEXT, git_remote TEXT, branch TEXT,
   session_start TEXT, session_end TEXT,
-  transcript_path TEXT, archive_path TEXT,
+  transcript_path TEXT, transcript_kind TEXT, archive_path TEXT,
   content_hash TEXT, cursor INTEGER NOT NULL DEFAULT 0, bytes INTEGER DEFAULT 0,
   event_count INTEGER DEFAULT 0, lines_skipped INTEGER DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS sync_log(
 SESSION_COLUMNS = (
     "origin", "source_agent", "host", "status", "parser", "parser_version",
     "workspace_path", "project_id", "repo_root", "git_remote", "branch",
-    "session_start", "session_end", "transcript_path", "archive_path",
+    "session_start", "session_end", "transcript_path", "transcript_kind", "archive_path",
     "content_hash",
 )
 CURSOR_COLUMNS = ("cursor", "bytes", "event_count", "lines_skipped")
@@ -72,7 +72,22 @@ class Registry:
         self.con.execute("PRAGMA foreign_keys=ON")
         self.con.execute("PRAGMA busy_timeout=30000")
         self.con.executescript(DDL)
+        self._migrate()
         self.con.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a registry was first created.
+
+        ``CREATE TABLE IF NOT EXISTS`` is a no-op on an existing DB, so a database
+        written before R-TRA-02 existed would otherwise lack ``transcript_kind`` and
+        every upsert would fail.
+        """
+        self._ensure_column("sessions", "transcript_kind", "TEXT")
+
+    def _ensure_column(self, table: str, column: str, declaration: str) -> None:
+        cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            self.con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
 
     def close(self) -> None:
         try:
