@@ -18,6 +18,51 @@ prerequisites exist.
 (the stack venv `C:\git\ad-hoc\mem0-install\.venv` has **no pytest and no pip** — use `uv` for repo tooling;
 `conftest.py` at repo root puts `adapter\` on `sys.path`).
 
+## Handoff-2026-12-09 conformance (session 7, started 2026-12-09)
+
+**Authority switched to `docs\handoff-2026-12-09\{SPEC,DESIGN,TEST-PLAN}.md`** (186 cases, 16
+interview decisions, 16-step build order). The repo already implemented steps 1-14 against the
+*older* `docs\*.md` set, so this session is a **delta** pass, not a rebuild. Baseline before any
+edit: `307 passed, 1 skipped`; `sync_core --check` OK; fork clean.
+
+**Gap analysis (mechanical):** 186 plan IDs vs 170 IDs referenced in `tests\` → **64 unimplemented
+IDs**: HST 9, PYW 10, XPL 5, SEC 4, NET 5, LLM 15, INS 4, FLT 4, SWP 3, CAP 1, DDP 2, PAR 1, TRA 1.
+The three structural deltas behind most of them: (a) hooks must register **one camelCase key per
+event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `platforms.hook_python`
++ `pythonw` stdio safety, (c) `llm_provider.py` dual-dialect extraction provider.
+
+| Batch | Cases | Status |
+|---|---|---|
+| A | TC-XPL-01..05, TC-PYW-01..06 + config surface (`hook_python`, `transcript_search_roots`, `llm.*`) | DONE 2026-12-09 (27 + 38 tests; suite 372 passed / 1 skipped) |
+| B | TC-PYW-07..10 (pythonw stdio safety) | OPEN |
+| C | TC-HST-01..08 (single camelCase spelling) | OPEN |
+| D | TC-SEC-01..04 | OPEN |
+| E | TC-NET-03..06 | OPEN |
+| F | TC-SWP-02/03/04, TC-CAP-08, TC-PAR-07, TC-TRA-06, TC-DDP-01/05 | OPEN |
+| G | TC-FLT-02..05 | OPEN |
+| H | TC-INS-07..10 | OPEN |
+| I | TC-LLM-01..15, TC-NET-07 | OPEN |
+
+**Deviations from the design docs (dated, per the prompt's rule):**
+- **D18 (2026-12-09)** — `llm.provider` value naming: DESIGN §22.2 lists the enum as
+  `{auto, stack, openai, anthropic, aws_bedrock}`, but TEST-PLAN TC-LLM-01 writes
+  `provider="local"`. Tests are authoritative, so `config.LLM_PROVIDERS` accepts **`local` as an
+  alias of `stack`** (both mean "use the stack config untouched, zero egress"). No other behaviour
+  changes.
+- **D19 (2026-12-09)** — `llm.model` validation for `aws_bedrock` is a **strict** prefix test
+  (`startswith`), exactly as TEST-PLAN TC-LLM-12 requires (`us.anthropic.…` must be rejected).
+  Consequence: Bedrock *cross-region inference-profile* ids (`us.anthropic.claude-3-5-sonnet-…`)
+  are rejected by config validation. Documented in the `ConfigError` message, which points the
+  operator at `llm.provider="anthropic"` + the Bedrock `/anthropic` URL for those ids.
+- **D20 (2026-12-09)** — `config.load_config_safe` had a latent bug: `if warnings_sink:` is falsy
+  for an **empty list**, so the first warning was silently dropped when a caller passed
+  `warnings_sink=some_list.extend`. Fixed to `is not None`. (Surfaced by TC-LLM-03's safe-load
+  assertion.)
+- **D21 (2026-12-09)** — `platforms.expand_path` returns `os.path.normpath` output, i.e. the
+  **host's** separator. A config value written with `/` on Windows therefore comes back with `\`.
+  Chosen because TC-XPL-03 asserts expansion works "on the host OS" and every consumer needs a
+  usable host path.
+
 ## Build steps (DESIGN §20)
 
 | # | Step | Status |
@@ -201,3 +246,4 @@ The only remaining work is the **user-driven stage-3 production run** (SPEC §7 
 - 2026-12-08 (13) — USER-REQUESTED VERIFICATION (no script run, no code fix): `scripts\install.ps1` will **not** run correctly on this PC — 9 findings (D1 stack venv can't resolve `-m mem0_adapter.*`; D2 `import mem0_local` probe fails from repo cwd; D3 adapter stdout never `ConvertFrom-Json`'d; D4 `--llm-required` not passed so LLM-down aborts, contradicting Installation.md step 2; D5 registered MCP entry unrunnable; D6 `bridge.py`/`conversation_mcp.py` lack the `dispatcher.py` sys.path bootstrap; D7 `install.py` works by direct path; D8 smoke gate runs on the repo venv so it can't catch D1/D5/D6; D9 `-WhatIf` style note). Written to `docs\Installation-Findings.md`; dated note appended to Installation.md §"What install does". Fix set recommended but NOT applied — awaiting user go-ahead.
 - 2026-12-09 (17) — PORTABILITY FIX (target-PC install failure, `ModuleNotFoundError: No module named 'mem0_local'`). Verified the target agent's diagnosis was WRONG: `git ls-files` at pinned `cae3d8cd` + the installed `mem0` package prove **neither `mem0_local.py` nor `mem0_mcp.py` exists in mem0** — both are per-machine hand-written bootstraps, so the missing file is expected; *our* `local_swap.py` was welded to this PC's filename. Rejected the offered A (shim in their stack) and B (import their `mem0_mcp` directly) for option C: `mem0_factory` config key (`module:function`, default `mem0_local:get_memory`) + `parse_factory_spec`/`resolve_factory` in `local_swap.py`; `stack_topology` overrides + rewritten layered `recall.load_topology` (stack `config.json` is now **optional** — it used to crash when absent, which is exactly the target PC's code-configured/no-`.env` shape); `install.py` gained `scan-stack`/`probe-stack` subcommands; `install.ps1` gained `-Mem0Factory` + auto-detect (1 candidate → use, >1 → exit 1 and ask, 0 → default + warn). Two new PS gotchas found while verifying: **PS 5.1 silently drops empty-string native args** (`--factory ''` → argparse exit 2; fixed with the argument-free `scan-stack`) and **`@($obj).prop` member-enumerates outside the array wrap** (single hit became a string, `$cands[0]` was `'m'`; fixed to `@((…|ConvertFrom-Json).candidates)`). New `tests/unit/test_stack_factory.py` (18 tests) green; full unit suite green; `install.ps1 -WhatIf` exit 0 under PS 5.1 + pwsh 7 printing `Detected mem0 factory: mem0_local:get_memory`; live check on the real stack: `local_swap.memory(cfg)` → `Memory`, `Searcher.search()` → 1 hit. Docs: User-Manual §6.1 rows + new §6.7a + §6.7 layering + §6.8/§9/§2 wording, Installation.md step 2 + `-Mem0Factory`, Installation-Findings.md **D14** section. Target PC: `install.ps1 -Mem0Install <CopilotMemory>` (auto-detects `mem0_mcp:build_memory`) + set `stack_topology` since that stack has no `config.json`. UNRESOLVED: whether their `build_memory` takes zero args, and whether that PC uses Copilot **CLI** (its MCP config was `~/.copilot/mcp-config.json`, but our installer writes VS Code's `%APPDATA%\Code\User\mcp.json`). Gates OK. No V-items touched.
 - 2026-12-09 (18) — Rewrote `docs\Installation.md` as a **target-machine-runnable** guide (the user is handing it to another PC's agent): new "Installing on a second machine" section (stack path / factory name / no-config.json topology / VS Code vs Copilot CLI), recommended first-run block, verification commands, symptom→cause→fix table, and full param docs. Writing it exposed **three more dev-PC hardcodes that would have blocked any other machine even after D14** — logged as D15–D17 in Installation-Findings.md and FIXED: **D15** vendor gate demanded the fork at hard-coded `C:\git\github\mem0-oss` → new `-Mem0Upstream` forwarded to `sync_core.py --check` and to `run_conformance.py --upstream` (new flag); **D16** MCP registration hard-wired to VS Code `%APPDATA%\Code\User\mcp.json` while the target's servers live in `~/.copilot/mcp-config.json` → new `-McpJson` on install **and** uninstall; **D17** missing repo `.venv` (pytest) only discovered at step 8 after writes → check moved to step 1b with the exact venv-creation command, smoke gate now calls the repo interpreter directly. Also fixed a real upgrade trap: **`write_config` clobbered hand-added keys** (a `stack_topology` block or tuned `top_k` was silently erased by the next install) → now merges, params win, corrupt file falls back; +2 tests. Verified: full suite **308 tests collected: 307 passed, 1 skipped**; `-WhatIf` exit 0 with `-Mem0Upstream`/`-McpJson`, exit 1 pre-write on a bad upstream; conformance `--upstream` ok; `uninstall.ps1 -WhatIf -McpJson` ok; **real** `install.ps1` exit 0 with a hand-added `top_k: 7` surviving the run (test key removed after, dispatcher still exit 0). User-Manual §3/§9 updated to match. Gates OK. No V-items touched.
+- 2026-12-09 (19) — HANDOFF-2026-12-09 CONFORMANCE started (session 7). Authority = docs\handoff-2026-12-09\* (186 cases). Gap scan: 64 plan IDs unimplemented (HST 9, PYW 10, XPL 5, SEC 4, NET 5, LLM 15, INS 4, FLT 4, SWP 3, CAP 1, DDP 2, PAR 1, TRA 1). **Batch A DONE**: new `platforms.py` (hook_python auto/python/pythonw with sibling existence check + loud warning, POSIX/Win path helpers, utc_now_iso), config gained `hook_python` enum, `transcript_search_roots`, full `llm` block with DESIGN 22.2 validation (loopback guard -> ConfigError naming the host, aws_bedrock region+prefix rules, max_tokens/concurrency domains). New tests: test_platforms.py (27), test_config_llm_provider.py (38). Suite 307+65 -> **372 passed / 1 skipped**. sync_core --check OK. Deviations D18 (local==stack alias), D19 (strict Bedrock prefix rejects us.anthropic.* profiles by design), D20 (load_config_safe falsy-sink bug fixed), D21 (expand_path normalizes to host separators). Gates OK. No V-items touched.

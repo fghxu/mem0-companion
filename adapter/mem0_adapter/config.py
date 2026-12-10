@@ -49,6 +49,8 @@ DEFAULTS: dict[str, Any] = {
         "dims": None,
     },
     "hook_coverage": "medium",
+    # auto | python | pythonw (SPEC §6, R-PYW-03). Resolved by platforms.hook_python.
+    "hook_python": "auto",
     "copilot_memory": "enabled",
     "warm_bridge": False,
     "bridge_port": 8791,
@@ -79,6 +81,26 @@ DEFAULTS: dict[str, Any] = {
     },
     "archive": {"enabled": True, "compress": False, "retention_days": None},
     "exclude": {"reasoning_text": False, "tool_results": False, "injected_spans": True},
+    # Extra transcript globs, R-TRA-01 step 4.
+    "transcript_search_roots": [],
+    # Extraction-only LLM provider (SPEC §6, DESIGN §22.2). Embeddings and recall never
+    # use it; a non-loopback base_url is refused unless allow_cloud_egress is true.
+    "llm": {
+        "provider": "auto",  # auto | stack | local | openai | anthropic | aws_bedrock
+        "model": "",
+        "base_url": "",
+        "api_key": "",
+        "api_key_env": "MEM0_LLM_API_KEY",
+        "aws_region": "us-east-1",
+        "aws_profile": "",
+        "max_tokens": 4096,
+        "temperature": 0.1,
+        "timeout_ms": 60000,
+        "max_retries": 3,
+        "concurrency": 1,
+        "redact_home_paths": True,
+        "allow_cloud_egress": False,
+    },
     "backfill": {"batch_size": 1, "llm_concurrency": 1},
     "eval": {"question_files": ["mini.jsonl", "full-50.jsonl"]},
     "machine_id": "",  # resolved from the registry `machines` row on first use
@@ -87,9 +109,19 @@ DEFAULTS: dict[str, Any] = {
 # Domains that must fail loud when a loaded value violates them (DESIGN §16).
 ENUMS: dict[str, tuple[str, ...]] = {
     "hook_coverage": ("full", "medium", "minimum"),
+    "hook_python": ("auto", "python", "pythonw"),
     "copilot_memory": ("enabled", "disabled"),
     "search_scope": ("repo", "dir", "mine"),
 }
+
+# DESIGN §22.2. "local" is accepted as an alias of "stack" because TEST-PLAN TC-LLM-01
+# names the value that way; both mean "use the stack config untouched, zero egress".
+LLM_PROVIDERS = ("auto", "stack", "local", "openai", "anthropic", "aws_bedrock")
+
+# Model-id prefixes Bedrock uses to name the upstream vendor (DESIGN §22.2).
+BEDROCK_MODEL_PREFIXES = ("anthropic.", "meta.", "mistral.", "cohere.", "amazon.", "ai21.")
+
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
 
 ENV_PREFIXES = ("PLUGIN_OPTION_", "MEM0_CODE_")
 
@@ -215,6 +247,74 @@ def _validate(raw: Mapping[str, Any]) -> None:
     for key in ("warm_bridge", "bridge_fallback"):
         if not isinstance(raw.get(key), bool):
             raise ConfigError(f"config: {key}={raw.get(key)!r} is invalid; expected a boolean")
+    _validate_llm(raw.get("llm"))
+
+
+def _validate_llm(llm: Any) -> None:
+    """DESIGN §22.2 — validate the extraction-provider block. Never called from a hook."""
+    if llm is None:
+        return
+    if not isinstance(llm, dict):
+        raise ConfigError("config: llm must be a JSON object")
+    provider = llm.get("provider", "auto")
+    if provider not in LLM_PROVIDERS:
+        raise ConfigError(
+            f"config: llm.provider={provider!r} is invalid; expected one of {list(LLM_PROVIDERS)}"
+        )
+    max_tokens = llm.get("max_tokens")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+        raise ConfigError(
+            f"config: llm.max_tokens={max_tokens!r} is invalid; expected an integer >= 1"
+        )
+    concurrency = llm.get("concurrency")
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 3:
+        raise ConfigError(
+            f"config: llm.concurrency={concurrency!r} is invalid; expected an integer in [1, 3]"
+        )
+    for key in ("timeout_ms", "max_retries"):
+        val = llm.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ConfigError(
+                f"config: llm.{key}={val!r} is invalid; expected a non-negative integer"
+            )
+    temperature = llm.get("temperature")
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not 0.0 <= temperature <= 2.0:
+        raise ConfigError(
+            f"config: llm.temperature={temperature!r} is invalid; expected a number in [0, 2]"
+        )
+    base_url = str(llm.get("base_url") or "").strip()
+    host = _url_host(base_url)
+    if host and host not in LOOPBACK_HOSTS and not llm.get("allow_cloud_egress"):
+        raise ConfigError(
+            f"config: llm.allow_cloud_egress is false but base_url host is {host}; "
+            f"set llm.allow_cloud_egress=true to permit egress"
+        )
+    if provider == "aws_bedrock":
+        if not str(llm.get("aws_region") or "").strip():
+            raise ConfigError(
+                "config: llm.provider=aws_bedrock requires llm.aws_region "
+                "(e.g. us-east-1)"
+            )
+        model = str(llm.get("model") or "").strip()
+        if not model.startswith(BEDROCK_MODEL_PREFIXES):
+            raise ConfigError(
+                f"config: llm.model={model!r} is invalid for aws_bedrock; it must start with "
+                f"an upstream provider prefix {list(BEDROCK_MODEL_PREFIXES)}. Region-prefixed "
+                f"inference-profile ids (e.g. us.anthropic.…) are not accepted here — use "
+                f'llm.provider="anthropic" with the Bedrock /anthropic URL instead.'
+            )
+
+
+def _url_host(url: str) -> str:
+    """Host portion of a URL without resolving anything (empty when not a URL)."""
+    if not url or "://" not in url:
+        return ""
+    rest = url.split("://", 1)[1]
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    host = authority.rsplit("@", 1)[-1]
+    if host.startswith("["):  # IPv6 literal
+        return host.split("]", 1)[0] + "]"
+    return host.split(":", 1)[0]
 
 
 class Config:
@@ -232,6 +332,7 @@ class Config:
         self.mem0_factory: str = raw["mem0_factory"]
         self.user_id: str = raw["user_id"]
         self.hook_coverage: str = raw["hook_coverage"]
+        self.hook_python: str = raw["hook_python"]
         self.copilot_memory: str = raw["copilot_memory"]
         self.warm_bridge: bool = raw["warm_bridge"]
         self.bridge_port: int = raw["bridge_port"]
@@ -246,6 +347,7 @@ class Config:
         self.on_demand_recall: dict = raw["on_demand_recall"]
         self.archive: dict = raw["archive"]
         self.exclude: dict = raw["exclude"]
+        self.llm: dict = raw["llm"]
         self.backfill: dict = raw["backfill"]
         self.eval: dict = raw["eval"]
         self._trigger_regex: re.Pattern[str] | None = None
@@ -447,6 +549,6 @@ def load_config_safe(warnings_sink: Callable[[Iterable[str]], None] | None = Non
         raw["registry_path"] = str(data / "provenance.db")
         raw["machine_id"] = ""
         cfg = Config(raw, data_dir=data, warnings=[str(exc)])
-        if warnings_sink:
+        if warnings_sink is not None:
             warnings_sink(cfg.warnings)
         return cfg
