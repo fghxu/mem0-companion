@@ -9,6 +9,7 @@
 | **Related change** | VS Code user settings (two keys, panel-tab variant of the same complaint) |
 | **Tests** | TC-PYW-22, TC-PYW-23 (added to `tests\unit\test_pythonw_stdio.py`) |
 | **Progress** | `PROGRESS.md` items 33 and 34 |
+| **Design rationale** | `docs\handoff-2026-12-10\DESIGN-pythonw-window-removal.md` |
 | **Investigation history** | `docs\handoff-2026-12-10\HANDOFF-terminal-popup-investigation.md` (§13, §14) |
 
 ---
