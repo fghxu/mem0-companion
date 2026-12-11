@@ -141,6 +141,11 @@ patched module).
   `DETACHED_PROCESS`) or the bridge spawn (`bridge.py`, already detached + `STARTF_USESHOWWINDOW`).
 - `telemetry.py:566` has a flagless `Popen`, but telemetry is hard-disabled
   (`is_enabled() → False`), so it never runs. Leave it; note it in the commit message.
+- **If any drill stop/starts Qdrant, use the `QdrantServer` scheduled task** (its action carries an
+  explicit `--config-path` and working directory). A bare `Start-Process qdrant.exe` inherits the
+  caller's working directory and Qdrant's default `./storage` then points at a different, usually
+  empty, store — that is how the 2026-12-10 "memories disappeared" incident happened (see
+  `PROGRESS.md` item 30 and User-Manual §7.5).
 
 ## 4. Tests — write these first (red), then implement
 

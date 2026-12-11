@@ -398,6 +398,8 @@ Invoke-WebRequest -UseBasicParsing http://127.0.0.1:6333/collections/mem0
 | Suspect a wrong/leaked memory | — | `memory_sources <id>` → session + event range; `provenance.db` `tombstones` |
 | Install aborts at pre-flight | Qdrant down, hooks dir missing, or vendor drift | read the `failed` list in the message; see §9 for the fork requirement |
 | Install prints a Python `>>>` banner or `JSONDecodeError` | known PS 5.1 driver bugs | already fixed (D1–D13); see [Installation-Findings.md](./Installation-Findings.md) |
+| **Memories that definitely existed are gone; search/list returns nothing** | Qdrant is serving a **different storage directory** (not a deletion) | check `points_count`; follow [§7.5](#75-memories-disappear-but-nothing-was-deleted-wrong-qdrant-store) — do **not** re-add or re-run backfill first |
+| Qdrant up but `collections/mem0` shows `points: 0` right after a restart | a bare `qdrant.exe` start inherits the caller's working directory, and Qdrant's default storage is `./storage` relative to it | same section; restart through the `QdrantServer` task |
 
 ### 7.3 Run the test gates
 ```powershell
@@ -413,9 +415,66 @@ JSON report to `<data_dir>\reports\`.
   (`smoke-probe-<ts>`) and delete by **point id** via Qdrant REST — `Memory.delete_user()`
   does **not** exist in mem0ai 2.2.1 and `get_all()` now requires a user/agent/run filter.
   `scratch\stack_probe.py` and `scratch\llm_roundtrip_probe.py` are the known-good patterns.
-- Baseline of the real collection on this PC: **`alex` 6, `conc` 3, `frank` 1 = 10 points.**
+- Baseline of the real collection on this PC: **`alex` 6, `conc` 3, `frank` 2 = 11 points**
+  (the `frank` pair is "nickname is Sparky" plus one leaked test fixture from session `sess-net07`).
+  A lower `points_count` with no DELETE rows in `history.db` means Qdrant opened the wrong store —
+  see [§7.5](#75-memories-disappear-but-nothing-was-deleted-wrong-qdrant-store).
 - The upstream fork `C:\git\github\mem0-oss` is **read-only**; upstream code enters this repo
   only through `scripts\sync_core.py`.
+
+### 7.5 Memories "disappear" but nothing was deleted (wrong Qdrant store)
+
+**Symptom.** MCP `search_memory` / `list_memories` return empty, yet `provenance.db` still lists
+the sessions and memories, and `history.db` has **no DELETE rows** for the missing facts.
+
+**Cause.** Qdrant is serving a different storage directory than the one holding the data. Qdrant's
+default `storage_path` is **`./storage` relative to the process working directory**, so any start
+without an explicit path — a bare `qdrant.exe`, a fault drill, a task with no working directory —
+silently opens another (usually empty) store. The data is not deleted; it is in the other folder.
+
+**Diagnose (read-only).**
+```powershell
+# 0 points while you expect some = wrong store
+$c = Invoke-RestMethod http://127.0.0.1:6333/collections/mem0; $c.result.points_count
+
+# Which root is live? Its raft_state.json mtime equals the running process's start time
+Get-CimInstance Win32_Process -Filter "Name='qdrant.exe'" | Select ProcessId, CommandLine
+Get-ChildItem C:\git\ad-hoc\mem0-install -Directory | Where-Object Name -match 'storage|qdrant'
+(Get-Item C:\git\ad-hoc\mem0-install\storage\raft_state.json).LastWriteTimeUtc
+
+# Cross-check: was anything deleted? (ADD/UPDATE only, no DELETE = wrong store, not data loss)
+# history.db lives at <stack>\data\history.db; query `history` where event='DELETE'.
+```
+
+**Recover without risking the original** — mount a *copy* on a spare port and count its points:
+```powershell
+$dst = 'C:\temp\qdrant-oldstore-copy'
+robocopy C:\git\ad-hoc\mem0-install\data\qdrant-server $dst /E /R:0 /W:0
+$env:QDRANT__STORAGE__STORAGE_PATH = $dst
+$env:QDRANT__SERVICE__HTTP_PORT = '6335'; $env:QDRANT__SERVICE__GRPC_PORT = '6336'
+$p = Start-Process C:\git\ad-hoc\mem0-install\bin\qdrant.exe -WindowStyle Hidden -PassThru
+Start-Sleep 8
+(Invoke-RestMethod http://127.0.0.1:6335/collections/mem0).result.points_count   # expected baseline
+Stop-Process -Id $p.Id -Force
+```
+
+**Fix permanently (option A, used on this PC).**
+1. Stop the wrong instance (`Get-Process qdrant | Stop-Process -Force`).
+2. Pin the store with **absolute** paths in `<stack>\config\config.yaml`:
+   ```yaml
+   storage:
+     storage_path: C:/git/ad-hoc/mem0-install/data/qdrant-server
+     snapshots_path: C:/git/ad-hoc/mem0-install/data/qdrant-server/snapshots
+   ```
+3. Re-register the task **from an elevated shell** (`Register-ScheduledTask` fails with
+   *access denied* otherwise): action `qdrant.exe --config-path "<abs>\config\config.yaml"`,
+   working directory = the stack root, trigger AtLogOn, RunLevel Limited.
+   The idempotent script used here is `C:\temp\qdrant-repoint.ps1`.
+4. Verify: `points_count` back at baseline, task `Running`, and a memory query answers.
+
+**Rule.** Never start Qdrant with a bare `qdrant.exe` or an unqualified `Start-Process` — always
+through the `QdrantServer` task, or with `--config-path` given explicitly. Fault drills that
+stop/start the service must do the same.
 
 ---
 
