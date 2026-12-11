@@ -740,3 +740,60 @@ def test_pyw_21_detached_children_keep_their_flags(monkeypatch, isolated_data):
     else:
         assert seen.get("start_new_session") is True
 
+
+# --------------------------------------------------------------------------- TC-PYW-22/23
+# A uv/pipx-style venv Scripts\pythonw.exe is a launcher trampoline that re-execs the console
+# python.exe with no hidden console. Spawned by a GUI parent (the Copilot runtime) Windows then
+# allocates a NEW console per hook and Windows Terminal shows a window titled with the trampoline
+# path - the "a terminal pops up when the agent finishes" defect (PROGRESS item 34). hook_python()
+# must resolve the real interpreter from pyvenv.cfg `home` instead.
+
+
+def _fake_venv(tmp_path: Path) -> tuple[Path, Path]:
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "python.exe").write_bytes(b"real")
+    (base / "pythonw.exe").write_bytes(b"real")
+    (base / "python311.dll").write_bytes(b"dll")
+    venv = tmp_path / "venv"
+    scripts = venv / "Scripts"
+    scripts.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text(
+        f"home = {base}\nimplementation = CPython\nuv = 0.11.13\n", encoding="utf-8"
+    )
+    (scripts / "python.exe").write_bytes(b"trampoline")
+    (scripts / "pythonw.exe").write_bytes(b"trampoline")
+    return scripts, base
+
+
+def test_TC_PYW_22_trampoline_unwrapped_to_real_interpreter(tmp_path):
+    """TC-PYW-22: a venv trampoline resolves to the real GUI interpreter from pyvenv.cfg home."""
+    from mem0_adapter import platforms
+
+    scripts, base = _fake_venv(tmp_path)
+    warnings: list[str] = []
+    resolved = platforms.hook_python(
+        str(scripts / "python.exe"), platform="win32", warnings=warnings
+    )
+    assert resolved == str(base / "pythonw.exe")
+    assert any("trampoline" in w for w in warnings), warnings
+    # an explicit pythonw argument is unwrapped too (the live hooks file passed pythonw.exe)
+    assert platforms.hook_python(
+        str(scripts / "pythonw.exe"), platform="win32", warnings=[]
+    ) == str(base / "pythonw.exe")
+
+
+def test_TC_PYW_23_real_interpreter_is_left_alone(tmp_path):
+    """TC-PYW-23: an interpreter that has python*.dll beside it is never rewritten."""
+    from mem0_adapter import platforms
+
+    _scripts, base = _fake_venv(tmp_path)
+    warnings: list[str] = []
+    assert platforms.hook_python(
+        str(base / "python.exe"), platform="win32", warnings=warnings
+    ) == str(base / "pythonw.exe")
+    assert warnings == []
+    # posix + launchers stay untouched
+    assert platforms.hook_python("python3", platform="linux") == "python3"
+    assert platforms.hook_python("/usr/bin/python3", platform="linux") == "/usr/bin/python3"
+    assert platforms.hook_python("py", platform="win32") == "py"

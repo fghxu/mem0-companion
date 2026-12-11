@@ -448,3 +448,6 @@ Fake-server fixture: `tests\fixtures\fake_anthropic.py` (loopback, validates the
 | R-OBS-01..03 | TC-DIS-01/07, TC-INS-10, TC-SEC-01/02 |
 | R-ACC-01..03 | TC-INS, TC-FLT, TC-PER, TC-EVL, TC-HST-09 |
 | R-LLM-01..10 | TC-LLM-01..15, TC-NET-06/07 |
+
+| **TC-PYW-22** | U | `hook_python()` unwraps a venv launcher **trampoline**: a `Scripts\pythonw.exe` with no `python*.dll` beside it and `pyvenv.cfg` `home = <base>` resolves to `<base>\pythonw.exe`; a warning in `warnings` names the trampoline. An explicit `pythonw` argument is unwrapped too. (PROGRESS item 34: the trampoline re-execs a console python.exe and Windows shows a terminal window per hook.) |
+| **TC-PYW-23** | U | An interpreter that has `python*.dll` beside it is returned unchanged with no warning; POSIX paths and the `py` launcher are never rewritten. |

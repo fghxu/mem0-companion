@@ -162,12 +162,12 @@ def hook_python(
     if base.lower() not in ("python.exe", "pythonw.exe"):
         return python_exe  # launcher (py, uv run) — do not guess a sibling
     if base.lower() == "pythonw.exe":
-        return python_exe
+        return _unwrap_trampoline(python_exe, warnings)
     candidate = os.path.join(os.path.dirname(python_exe), _pythonw_name(base))
     if mode == "pythonw":
-        return candidate  # explicit: the caller accepts the risk
+        return _unwrap_trampoline(candidate, warnings)  # explicit: the caller accepts the risk
     if os.path.isfile(candidate):
-        return candidate
+        return _unwrap_trampoline(candidate, warnings)
     message = (
         f"platforms: {candidate} not found next to {python_exe}; hooks will run "
         f"{base} (a console window may appear per hook). Install the full Python "
@@ -185,6 +185,63 @@ def _pythonw_name(base: str) -> str:
     stem = base[: len(base) - len("python.exe")]
     ext = base[len(base) - len(".exe") :]
     return f"{stem}pythonw{ext}"
+
+
+def _has_python_dll(directory: str) -> bool:
+    """True when ``directory`` looks like a real CPython install (``python3XX.dll`` beside it).
+
+    A venv created by ``uv`` (and pipx-style tools) puts a small **launcher trampoline** at
+    ``Scripts\\pythonw.exe`` with no ``python*.dll`` around it; the real interpreter lives in
+    the ``home =`` directory of ``pyvenv.cfg``.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return False
+    return any(n.lower().startswith("python") and n.lower().endswith(".dll") for n in names)
+
+
+def _venv_home(scripts_dir: str) -> str | None:
+    """Return the ``home =`` path of the venv whose ``Scripts`` directory is ``scripts_dir``."""
+    cfg = os.path.join(os.path.dirname(scripts_dir), "pyvenv.cfg")
+    try:
+        with open(cfg, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                key, sep, value = line.partition("=")
+                if sep and key.strip().lower() == "home":
+                    return value.strip() or None
+    except OSError:
+        return None
+    return None
+
+
+def _unwrap_trampoline(exe: str, warnings: list[str] | None) -> str:
+    """Return a real interpreter for ``exe``, skipping a venv launcher trampoline (PROGRESS 34).
+
+    ``Scripts\\pythonw.exe`` of a uv venv is a 45 KB trampoline that re-execs the *console*
+    ``python.exe`` with no hidden console. A GUI parent (the Copilot runtime) therefore makes
+    Windows allocate a NEW console per hook, and Windows Terminal shows a window whose title
+    is the trampoline path — the "terminal pops up when the agent finishes" defect. The real
+    ``pythonw.exe`` from ``pyvenv.cfg`` ``home`` is a GUI-subsystem interpreter, so it never
+    allocates a console. The adapter is stdlib-only, so the base install is sufficient.
+    """
+    scripts_dir = os.path.dirname(exe)
+    if not os.path.isfile(exe) or _has_python_dll(scripts_dir):
+        return exe  # real interpreter (or nothing to check): leave it alone
+    home = _venv_home(scripts_dir)
+    if home:
+        real = os.path.join(home, os.path.basename(exe))
+        if os.path.isfile(real) and _has_python_dll(home):
+            message = (
+                f"platforms: {exe} is a launcher trampoline (no python*.dll beside it); "
+                f"hooks use the real interpreter {real} instead, because the trampoline "
+                f"re-execs a console python.exe and Windows then shows a terminal window per hook."
+            )
+            if warnings is None:
+                warnings = []
+            warnings.append(message)
+            return real
+    return exe
 
 
 def log_stderr(message: str) -> None:
