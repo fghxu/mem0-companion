@@ -14,37 +14,65 @@ approved AWS Bedrock endpoint instead of the local one — see
 provenance registry stay local in every mode.
 
 > **Installing on a machine that is not the original dev PC?** Read
-> [Installing on a second machine](#installing-on-a-second-machine) below **before** you
-> run anything. Four things differ between machines and three of them abort the install
-> with a confusing error.
-
-> **Upgrading an existing install?** Do not re-run the commands on this page first — follow
-> [Installation-Patch-2026-12-09.md](./Installation-Patch-2026-12-09.md). It re-renders the hooks
-> file (one camelCase key per event, `pythonw.exe` on Windows), merges the new config keys into your
-> existing `config.json`, and has the single-fire / no-console-window verification steps.
+> [Fresh-machine pre-flight checklist](#fresh-machine-pre-flight-checklist) below **before** you
+> run anything. Several things differ between machines and most of them abort the install with a
+> confusing error.
+>
+> **Upgrading an install made before 2026-12-09?** Follow
+> [Installation-Patch-2026-12-09.md](./Installation-Patch-2026-12-09.md) first: it re-renders the
+> hooks file (one camelCase key per event, `pythonw.exe` on Windows) and merges the new config keys.
+> The two later fixes (`docs\handoff-2026-12-10\FIX-*.md`) change code only — no re-render needed.
 
 ## Prerequisites
 
+> The **installer is Windows-only** (`install.ps1` / `uninstall.ps1`, `\.venv\Scripts\` layout).
+> The Python package itself is OS-portable, but a POSIX install is a manual, out-of-scope path.
+
 1. **The mem0 local stack installed and running**, with its own `.venv`:
    - Qdrant healthy on `127.0.0.1:6333` (`GET /healthz` → `healthz check passed`).
-     Required — install aborts without it.
+     Required, and the port is **hard-coded in the pre-flight probe** — a stack on another
+     host/port aborts the install here.
    - An OpenAI-compatible LLM on `127.0.0.1:3030/v1`. **Optional** — with it down, fact
-     extraction is unavailable but recall, archive and the MCP tools all still work.
+     extraction is unavailable but recall, archive and the MCP tools all still work. The probe is
+     tolerant, so a machine that extracts with Bedrock instead can leave `:3030` off.
    - A **memory factory**: a zero-argument function in the stack folder that returns a
      configured mem0 `Memory`. See [`-Mem0Factory`](#-mem0factory) — this file is *not*
      part of mem0 and its name differs per machine.
-2. **This repo checked out**, plus a repo virtualenv containing `pytest` (the smoke gate
-   runs it; the stack venv deliberately has none):
+   - The stack venv must be able to import the runtime it is built from:
+     ```powershell
+     & '<stack>\.venv\Scripts\python.exe' -c "import mem0, qdrant_client, fastembed, openai, mcp; print('ok')"
+     ```
+     Add `anthropic` (Anthropic Messages route) or `boto3` (SigV4 route) **only** if that machine
+     extracts through Bedrock — see [LLM provider (extraction)](#llm-provider-extraction).
+2. **This repo checked out**, plus a repo virtualenv **at exactly `<repo>\.venv`** containing
+   `pytest` (the smoke gate runs it; the stack venv deliberately has none):
    ```powershell
    cd C:\path\to\mem0-companion
-   py -3.11 -m venv .venv
+   py -3.11 -m venv .venv          # use `python -m venv` if the py launcher is absent
    .\.venv\Scripts\pip install pytest
    ```
-3. **A clone of the mem0 fork** — only for the vendor-drift gate in step 1, never at
-   runtime. See [`-Mem0Upstream`](#-mem0upstream).
-4. Windows PowerShell 5.1 or pwsh 7.
+   `install.ps1` refuses to start if `<repo>\.venv\Scripts\python.exe` is missing.
+3. **`git` on PATH and a real clone of the upstream mem0 fork** — the `fghxu/mem0` repository, **not**
+   `mem0-companion`. It is used only by the vendor-drift gate, never at runtime; its location is
+   arbitrary (pass `-Mem0Upstream`). The clone must be at the pinned commit and must contain `.git`. See
+   [`-Mem0Upstream`](#-mem0upstream) for why a copied folder is not enough.
+4. **The hooks directory exists**: `%USERPROFILE%\.copilot\hooks`. The pre-flight checks it and
+   aborts if it is missing — on a machine where Copilot has never used hooks it will not exist yet:
+   ```powershell
+   New-Item -ItemType Directory -Force "$env:USERPROFILE\.copilot\hooks" | Out-Null
+   ```
+5. Windows PowerShell 5.1 or pwsh 7. Corporate policy may block unsigned scripts; run the driver
+   explicitly in that case:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -WhatIf
+   ```
 
 ## Run
+
+> The defaults point at the **dev PC** (`-Mem0Install C:\git\ad-hoc\mem0-install`,
+> `-Mem0Upstream C:\git\github\mem0-oss`). On any other machine pass your own values — see the
+> [checklist](#fresh-machine-pre-flight-checklist) and the parameterized block under
+> [Recommended first run](#recommended-first-run-on-a-new-machine).
 
 ```powershell
 cd C:\path\to\mem0-companion
@@ -70,11 +98,21 @@ Where the adapter keeps its state: `config.json`, `provenance.db`, `archive\`,
 Default: `%USERPROFILE%\.mem0\vscode-copilot-plugin`. Uninstall never deletes this unless
 `-PurgeData`.
 
+Pass it explicitly when `%USERPROFILE%` is redirected or read-only (OneDrive folder redirection,
+roaming profiles, a locked-down company image). It may live outside the repo and the stack.
+
 ### -Mem0Install
 
 Path to the existing mem0 stack (its `.venv\Scripts\python.exe` is the runtime for the
 hooks, dispatcher, MCP server, and bridge). Default: `C:\git\ad-hoc\mem0-install` — **this
 is the original dev PC's path; almost every other machine must override it.**
+
+Verify it before installing (the installer aborts if this interpreter cannot import the factory):
+
+```powershell
+Test-Path '<stack>\.venv\Scripts\python.exe'          # must be True
+Test-Path '<stack>\.venv\Scripts\pythonw.exe'         # expected on Windows; hooks use it
+```
 
 ### -Mem0Factory
 
@@ -103,24 +141,49 @@ $env:PYTHONPATH = "C:\path\to\mem0-companion\adapter"
 
 ### -Mem0Upstream
 
-Path to a clone of the mem0 fork (must contain
-`integrations\agent-plugin-core\python\*.py`). Default: `C:\git\github\mem0-oss`.
+Path to a clone of the **upstream mem0 repository** — the user's fork `fghxu/mem0`, **not** this
+product repo (`mem0-companion`, which is installed from wherever you cloned it; see `-InstallRoot`).
+The vendor pipeline reads `integrations\agent-plugin-core\python\*.py` from it (6 files) and copies
+them, patched, into `adapter\core\`. Default: `C:\git\github\mem0-oss` — a dev-PC convenience only.
 
-Used **only** by the vendor-drift gate (step 1), which proves the vendored `adapter\core\`
-still matches upstream and that the cloud-neutralising patches still apply. It is a
-supply-chain check, run at install so drift fails loudly. Nothing at runtime reads this
-path.
+**The location is free.** Any folder on any drive works, as long as you pass it with `-Mem0Upstream`
+and it contains the subpath above. Nothing at runtime reads this path — the adapter uses only the
+vendored copy committed in this repo; the clone is opened read-only by the install-time check and by
+`run_conformance.py --group install`.
 
-If the clone is absent you get `sync_core: upstream source dir not found: <path>` and the
-install aborts before writing anything. Either clone it or point at an existing copy:
+**It must be a real git clone at the pinned commit.** `.sync-manifest.json` in the vendored tree
+records commit `cae3d8cd` plus per-file hashes; the check rebuilds the tree from the clone and
+byte-compares it **manifest included**, and the manifest's commit comes from `git rev-parse HEAD`.
+So a folder copied **without `.git`** — or a machine **without `git` on PATH** — produces
+`"commit": "unknown"` and the install stops with:
 
-```powershell
-git clone git@github.com:fghxu/mem0 D:\src\mem0-oss
-.\scripts\install.ps1 -Mem0Upstream D:\src\mem0-oss -Mem0Install D:\stacks\CopilotMemory
+```text
+.sync-manifest.json: differs from pipeline output (drift)
 ```
 
-There is deliberately no `-SkipVendorCheck` switch (DESIGN §17 requires the check to fail
-loudly on drift).
+Get the clone one of two ways:
+
+```powershell
+# network + git available (https avoids SSH keys on a locked-down PC)
+git clone https://github.com/fghxu/mem0 D:\src\mem0-oss
+git -C D:\src\mem0-oss checkout cae3d8cd
+
+# no network: copy the whole folder from a machine that already has it, .git included
+robocopy \\dev-pc\share\mem0-oss D:\src\mem0-oss /E
+```
+
+If the clone is at a **different** commit, do not fake it: re-vendor deliberately and review the
+diff, because this rewrites `adapter\core\`:
+
+```powershell
+python .\scripts\sync_core.py --upstream D:\src\mem0-oss    # rewrites adapter\core + manifest
+python .\scripts\sync_core.py --check --upstream D:\src\mem0-oss
+```
+
+The gate exists to prove the vendored core still matches upstream and that the cloud-neutralising
+patches still apply; there is deliberately no `-SkipVendorCheck` switch.
+
+Used **only** by that gate (step 1); nothing at runtime reads this path.
 
 ### -McpJson
 
@@ -133,7 +196,8 @@ Which MCP config file to register `mem0-companion` in. Default:
 
 Pass the same value to `uninstall.ps1 -McpJson` or the entry will not be removed. The
 server-map key is detected from the file (`servers` vs `mcpServers`), and a
-`.mem0-companion.bak` backup is written.
+`.mem0-companion.bak` backup is written. **The file and its parent folder are created if they do
+not exist**, so a machine that has never configured an MCP server works without preparation.
 
 ### -HookCoverage
 
@@ -179,6 +243,10 @@ Switch. Print the plan and exit without writing anything.
 
 ## What install does (DESIGN §17)
 
+0. **Before anything is written** it refuses to continue unless: the repo venv exists
+   (`<repo>\.venv`), the fork clone passes the vendor check, Qdrant answers on
+   `127.0.0.1:6333`, and `%USERPROFILE%\.copilot\hooks` exists. Those four are the failures a
+   fresh machine hits first — see the checklist below.
 1. Vendor drift check (`sync_core.py --check --upstream <Mem0Upstream>`) — fails loudly
    before writing. Also fails early, before any writes, if the repo `.venv` is missing.
 2. Pre-flight: Qdrant `/healthz`, LLM `/v1/models`, hooks dir exists, and the stack venv
@@ -233,8 +301,9 @@ registry are always local. The provider is selected from `config.json`:
 }
 ```
 
-`auto` detects the dialect from `base_url` with the same rules as
-`C:\git\cc\pretoolhook\src\LlmReview.ps1`:
+`auto` detects the dialect from `base_url` with the same rules as the reference Anthropic client
+used on the dev PC (`LlmReview.ps1`; the rules are restated in DESIGN §22.4, so the script itself
+is not needed here):
 
 | `base_url` | Dialect sent |
 |---|---|
@@ -358,10 +427,26 @@ dedupe. Secret patterns are always redacted and home paths are masked when
 **7. To go back to local:** set `"base_url": ""` (or delete the `llm` block) and, if you like,
 `"allow_cloud_egress": false`. Nothing else changes; already-extracted memories are untouched.
 
+## Fresh-machine pre-flight checklist
+
+Every row is a **hard requirement of the installer**; the first four abort the run *before* anything
+is written. Run this on the target PC and fix any ✗ before touching `install.ps1`.
+
+| # | Requirement | Verify with | If it fails |
+|---|---|---|---|
+| 1 | Windows + PowerShell 5.1/7 | `$PSVersionTable.PSVersion` | the installer is Windows-only |
+| 2 | `git` on PATH | `git --version` | install Git for Windows — the vendor check shells out to it |
+| 3 | Repo venv at **`<repo>\.venv`** with pytest | `Test-Path .\.venv\Scripts\pytest.exe` | `py -3.11 -m venv .venv ; .\.venv\Scripts\pip install pytest` |
+| 4 | Fork clone at commit **`cae3d8cd`, `.git` included** | `git -C D:\src\mem0-oss rev-parse HEAD` | see [`-Mem0Upstream`](#-mem0upstream); a `.git`-less copy yields `"commit": "unknown"` → drift → abort |
+| 5 | Hooks dir exists | `Test-Path "$env:USERPROFILE\.copilot\hooks"` | `New-Item -ItemType Directory -Force "$env:USERPROFILE\.copilot\hooks"` |
+| 6 | Stack venv imports the runtime | `& '<stack>\.venv\Scripts\python.exe' -c "import mem0, qdrant_client, fastembed, openai, mcp; print('ok')"` | fix the stack; add `anthropic`/`boto3` only for Bedrock |
+| 7 | Qdrant on **127.0.0.1:6333** (hard-coded) | `(Invoke-WebRequest http://127.0.0.1:6333/healthz -UseBasicParsing).Content` | a stack on another host/port must be exposed on 6333 first |
+| 8 | Extraction LLM (optional) | `(Invoke-WebRequest http://127.0.0.1:3030/v1/models -UseBasicParsing).StatusCode` | install still succeeds; capture queues until a local LLM or Bedrock is configured |
+
 ## Installing on a second machine
 
-The adapter is machine-agnostic **by configuration**, not by assumption. Four things differ
-between machines; check them before the first run.
+The adapter is machine-agnostic **by configuration**, not by assumption. The four things that most
+often differ are below; the checklist above covers the rest.
 
 ### 1. Where the stack lives → `-Mem0Install`
 
@@ -418,8 +503,13 @@ using the **Copilot CLI** — pass `-McpJson` (see above), and pass the same val
 ### Recommended first run on a new machine
 
 ```powershell
+# once per machine
+git clone https://github.com/fghxu/mem0 D:\src\mem0-oss ; git -C D:\src\mem0-oss checkout cae3d8cd
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.copilot\hooks" | Out-Null
 cd C:\path\to\mem0-companion
-py -3.11 -m venv .venv ; .\.venv\Scripts\pip install pytest      # once
+py -3.11 -m venv .venv ; .\.venv\Scripts\pip install pytest
+
+# dry run, then real run
 .\scripts\install.ps1 -WhatIf `
     -Mem0Install  D:\stacks\CopilotMemory `
     -Mem0Upstream D:\src\mem0-oss `
@@ -449,7 +539,7 @@ Get-Content "$env:USERPROFILE\.mem0\vscode-copilot-plugin\logs\hooks.jsonl" -Tai
 & "<stack>\.venv\Scripts\python.exe" "<repo>\adapter\mem0_adapter\conversation_mcp.py"   # send initialize
 
 # 5. inventory: paths, sizes, resolved interpreter
-$env:PYTHONPATH = '<repo>\adapter;<repo>\adapter\core'
+$env:PYTHONPATH = '<repo>\adapter'
 & '<stack>\.venv\Scripts\python.exe' -m mem0_adapter status --paths
 ```
 
@@ -544,6 +634,13 @@ The `mem0-companion` MCP server also exposes `conversation_search` / `conversati
 | Install succeeds, recall returns nothing | Wrong collection/dims for that stack | Set `stack_topology` (§3 above) |
 | MCP tools missing in VS Code | Registered into the wrong file | Re-run with `-McpJson` pointing at the file that holds the machine's other servers |
 | Hooks never fire | Hooks file stale or wrong python | Re-run `install.ps1 -Force`, then reload the window |
+| `.sync-manifest.json: differs from pipeline output (drift)` | the fork clone is missing `.git`/`git`, or is at a different commit than `cae3d8cd` | clone at the pinned commit with `.git`, or re-vendor deliberately (`sync_core.py --upstream …`) and review the diff |
+| Pre-flight fails on `hooks_dir` | `%USERPROFILE%\.copilot\hooks` does not exist yet (fresh machine) | `New-Item -ItemType Directory -Force "$env:USERPROFILE\.copilot\hooks"` |
+| Pre-flight fails on `qdrant` although Qdrant runs | it is not on `127.0.0.1:6333` — the probe is hard-coded | expose/forward port 6333, or move the stack |
+| `Multiple mem0 factory candidates found` | the stack root has more than one `get_memory`/`build_memory`/`make_memory`/`get_mem0` definition | re-run with `-Mem0Factory <module:function>` |
+| `Mem0Factory … is not callable with no arguments` / pre-flight `venv_import` | the factory needs parameters, or the stack venv lacks a dependency | wrap it in a zero-argument function in the stack root, or install the missing package |
+| MCP tools missing but the file has the entry | the `mcp` package is absent from the stack venv | `& '<stack>\.venv\Scripts\python.exe' -m pip install "mcp>=1.9,<2"` |
+| Everything worked, then stopped after moving folders | the hooks file and MCP entry contain **absolute paths** to the repo, the dispatcher and the stack interpreter | re-run `install.ps1 -Force` from the new location (and pass the same `-McpJson`) |
 | `ConvertFrom-Json : … keys with different casing` on the hooks file | pre-2026-12-09 file with both spellings | Expected on an unpatched machine — apply [the patch guide](./Installation-Patch-2026-12-09.md); a correctly rendered file parses |
 | Hooks file shows 8 keys at `medium` | `-Force` was omitted (installer refuses a differing managed file) or an old backup was restored | `install.ps1 -Force`, then re-check the key count |
 | A console window still flashes per hook | rendered interpreter is `python.exe` — no sibling `pythonw.exe`, or `-HookPython python` | check `install-state.json` → `hook_python_resolved`; pass `-HookPython pythonw` on a full Python install |
