@@ -451,3 +451,10 @@ Fake-server fixture: `tests\fixtures\fake_anthropic.py` (loopback, validates the
 
 | **TC-PYW-22** | U | `hook_python()` unwraps a venv launcher **trampoline**: a `Scripts\pythonw.exe` with no `python*.dll` beside it and `pyvenv.cfg` `home = <base>` resolves to `<base>\pythonw.exe`; a warning in `warnings` names the trampoline. An explicit `pythonw` argument is unwrapped too. (PROGRESS item 34: the trampoline re-execs a console python.exe and Windows shows a terminal window per hook.) |
 | **TC-PYW-23** | U | An interpreter that has `python*.dll` beside it is returned unchanged with no warning; POSIX paths and the `py` launcher are never rewritten. |
+
+| **TC-PYW-24** | I (Windows) | The real uv venv's `Scripts\pythonw.exe` is PE subsystem **3 (console)** and `hook_python(<venv>\python.exe)` resolves to a path with subsystem **2 (GUI)**. Skips when the venv is absent or not Windows. |
+| **TC-PYW-25** | U | `pyvenv.cfg` parsing is lenient: CRLF + padded `home   =   <base>` + extra keys unwraps; a missing `home` key and an empty file return the input unchanged without raising. |
+| **TC-PYW-26** | U | Fail-safe paths: nonexistent input, `home` without the named exe, `home` without `python*.dll`, and no `pyvenv.cfg` all return the input unchanged and never raise. |
+| **TC-PYW-27** | U | `mode="python"` never switches or unwraps (documented opt-out); `mode="pythonw"` resolves the sibling and unwraps a trampoline. |
+| **TC-PYW-28** | U | Warning contract: exactly one warning naming the trampoline and the substitute on substitution; no warning when the interpreter is real. |
+| **TC-PYW-29** | U | `render_hooks(..., coverage="medium", platform="win32")` renders all four events against the substituted GUI interpreter and none against the venv `Scripts` directory. |

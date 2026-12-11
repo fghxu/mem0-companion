@@ -797,3 +797,171 @@ def test_TC_PYW_23_real_interpreter_is_left_alone(tmp_path):
     assert platforms.hook_python("python3", platform="linux") == "python3"
     assert platforms.hook_python("/usr/bin/python3", platform="linux") == "/usr/bin/python3"
     assert platforms.hook_python("py", platform="win32") == "py"
+
+# --------------------------------------------------------------------------- TC-PYW-24..29
+# Extended TDD matrix for the trampoline guard (DESIGN-pythonw-window-removal.md §8).
+# TC-PYW-22/23 pin the substitution itself; the cases below pin the edge cases, the
+# fail-safe paths, the explicit modes, the warning contract and the renderer wiring.
+
+REAL_VENV_PY = Path(r"C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe")
+
+
+def _pe_subsystem(path: Path) -> int:
+    """IMAGE_OPTIONAL_HEADER.Subsystem: 2 = GUI (no console possible), 3 = CONSOLE."""
+    import struct
+
+    with open(path, "rb") as fh:
+        data = fh.read(4096)
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[e_lfanew : e_lfanew + 4] == b"PE\0\0"
+    return struct.unpack_from("<H", data, e_lfanew + 4 + 20 + 68)[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PE subsystem is a Windows concept")
+def test_TC_PYW_24_resolved_interpreter_is_gui_subsystem():
+    """TC-PYW-24: the resolved hook interpreter is GUI (cannot create a console).
+
+    Also pins the defect itself: the venv trampoline is a CONSOLE binary.
+    Skips when the uv venv is absent (other machines, CI).
+    """
+    from mem0_adapter import platforms
+
+    venv_pythonw = REAL_VENV_PY.with_name("pythonw.exe")
+    if not REAL_VENV_PY.is_file() or not venv_pythonw.is_file():
+        pytest.skip("uv venv not present on this machine")
+    assert _pe_subsystem(venv_pythonw) == 3, "venv trampoline should be a CONSOLE binary"
+    resolved = platforms.hook_python(str(REAL_VENV_PY), platform="win32", warnings=[])
+    assert _pe_subsystem(Path(resolved)) == 2, resolved
+
+
+def test_TC_PYW_25_pyvenv_cfg_variants(tmp_path):
+    """TC-PYW-25: pyvenv.cfg is parsed leniently; anything unparsable means 'no substitution'."""
+    from mem0_adapter import platforms
+
+    base = tmp_path / "base"
+    base.mkdir()
+    for name in ("python.exe", "pythonw.exe", "python311.dll"):
+        (base / name).write_bytes(b"x")
+
+    counter = {"n": 0}
+
+    def make(cfg_text: str) -> Path:
+        counter["n"] += 1
+        scripts = tmp_path / f"venv-{counter['n']}" / "Scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "python.exe").write_bytes(b"trampoline")
+        (scripts / "pythonw.exe").write_bytes(b"trampoline")
+        (scripts.parent / "pyvenv.cfg").write_text(cfg_text, encoding="utf-8", newline="")
+        return scripts
+
+    # CRLF, padded key/value, other keys first -> still resolved
+    s1 = make(f"implementation = CPython\r\nhome   =   {base}   \r\nversion_info = 3.11.15\r\n")
+    assert platforms.hook_python(
+        str(s1 / "python.exe"), platform="win32", warnings=[]
+    ) == str(base / "pythonw.exe")
+
+    # no `home` key -> unchanged, no exception
+    s2 = make("implementation = CPython\nversion_info = 3.11.15\n")
+    assert platforms.hook_python(
+        str(s2 / "python.exe"), platform="win32", warnings=[]
+    ) == str(s2 / "pythonw.exe")
+
+    # empty file -> unchanged
+    s3 = make("")
+    assert platforms.hook_python(
+        str(s3 / "python.exe"), platform="win32", warnings=[]
+    ) == str(s3 / "pythonw.exe")
+
+
+def test_TC_PYW_26_fail_safe_paths(tmp_path):
+    """TC-PYW-26: every incomplete layout returns the input unchanged (never raises)."""
+    from mem0_adapter import platforms
+
+    # the input itself does not exist
+    missing = tmp_path / "nope" / "python.exe"
+    assert platforms.hook_python(
+        str(missing), platform="win32", warnings=[]
+    ) == str(missing)
+
+    def venv(name: str, home: Path | None) -> Path:
+        scripts = tmp_path / name / "Scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "python.exe").write_bytes(b"trampoline")
+        (scripts / "pythonw.exe").write_bytes(b"trampoline")
+        if home is not None:
+            (scripts.parent / "pyvenv.cfg").write_text(f"home = {home}\n", encoding="utf-8")
+        return scripts
+
+    # home exists but lacks the named exe
+    base_noexe = tmp_path / "base-noexe"
+    base_noexe.mkdir()
+    (base_noexe / "python311.dll").write_bytes(b"x")
+    s1 = venv("venv-a", base_noexe)
+    assert platforms.hook_python(
+        str(s1 / "python.exe"), platform="win32", warnings=[]
+    ) == str(s1 / "pythonw.exe")
+
+    # home has the exe but no python*.dll (not a CPython root)
+    base_nodll = tmp_path / "base-nodll"
+    base_nodll.mkdir()
+    (base_nodll / "pythonw.exe").write_bytes(b"x")
+    s2 = venv("venv-b", base_nodll)
+    assert platforms.hook_python(
+        str(s2 / "python.exe"), platform="win32", warnings=[]
+    ) == str(s2 / "pythonw.exe")
+
+    # no pyvenv.cfg at all (embedded / portable layout)
+    s3 = venv("venv-c", None)
+    assert platforms.hook_python(
+        str(s3 / "python.exe"), platform="win32", warnings=[]
+    ) == str(s3 / "pythonw.exe")
+
+
+def test_TC_PYW_27_modes(tmp_path):
+    """TC-PYW-27: mode="python" is the documented opt-out; mode="pythonw" still unwraps."""
+    from mem0_adapter import platforms
+
+    scripts, base = _fake_venv(tmp_path)
+    assert platforms.hook_python(
+        str(scripts / "python.exe"), mode="python", platform="win32", warnings=[]
+    ) == str(scripts / "python.exe")
+    assert platforms.hook_python(
+        str(scripts / "python.exe"), mode="pythonw", platform="win32", warnings=[]
+    ) == str(base / "pythonw.exe")
+
+
+def test_TC_PYW_28_warning_contract(tmp_path):
+    """TC-PYW-28: exactly one warning when substituting; none when not."""
+    from mem0_adapter import platforms
+
+    scripts, base = _fake_venv(tmp_path)
+    warnings: list[str] = []
+    platforms.hook_python(str(scripts / "python.exe"), platform="win32", warnings=warnings)
+    assert len(warnings) == 1
+    assert "trampoline" in warnings[0]
+    assert str(base / "pythonw.exe") in warnings[0]
+
+    clean: list[str] = []
+    platforms.hook_python(str(base / "python.exe"), platform="win32", warnings=clean)
+    assert clean == []
+
+
+def test_TC_PYW_29_render_hooks_uses_the_gui_interpreter(tmp_path):
+    """TC-PYW-29: every rendered medium-coverage hook names the substituted interpreter."""
+    scripts, base = _fake_venv(tmp_path)
+    warnings: list[str] = []
+    obj = install.render_hooks(
+        str(scripts / "python.exe"),
+        str(DISPATCHER),
+        coverage="medium",
+        platform="win32",
+        warnings=warnings,
+    )
+    hooks = obj["hooks"]
+    assert set(hooks) == {"sessionStart", "userPromptSubmitted", "agentStop", "preCompact"}
+    expected_exe = str(base / "pythonw.exe")
+    for key, entries in hooks.items():
+        cmd = entries[0]["hooks"][0]["command"]
+        assert expected_exe in cmd, (key, cmd)
+        assert str(scripts) not in cmd, (key, cmd)
+    assert any("trampoline" in w for w in warnings)
