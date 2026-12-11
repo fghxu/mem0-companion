@@ -21,10 +21,10 @@ the rollback.
 
 1. Read §1–§7 (problem, constraints, decisions). Do **not** re-open the alternatives: §7 records why
    they were rejected.
-2. Write the tests in §10 **first** and watch them fail for the stated reason (§10.5).
-3. Implement §8 exactly; copy the code in §9.2 (it is the reference implementation).
-4. Run the acceptance checklist in §16. Done = every box ticked.
-5. Apply to the live machine with §12, then verify with §11.
+2. Write the tests in §9 **first** and watch them fail for the stated reason (§9.3 matrix, §9.5 protocol).
+3. Implement §8 exactly; copy the code in §8.2 (it is the reference implementation).
+4. Run the acceptance checklist in §15. Done = every box ticked.
+5. Apply to the live machine with §11, then verify with §10.
 
 **Hard rules (violations are defects):**
 
@@ -230,7 +230,7 @@ _unwrap_trampoline(exe, warnings):
 
 - One camelCase hook key per event; 4 keys for `medium` (R-HST-01). Unchanged.
 - The command is `<interpreter> "<dispatcher>" <action>`; only the interpreter token changes.
-- Warning text is appended **once per call** (§10, TC-PYW-28).
+- Warning text is appended **once per call** (§9, TC-PYW-28).
 
 ### 5.6 Exact warning text (§8.4)
 
@@ -290,7 +290,7 @@ then shows a terminal window per hook.
 | File | Change |
 |---|---|
 | `adapter/mem0_adapter/platforms.py` | Add 3 helpers; wrap 3 return points in `hook_python()` (§8.2). |
-| `tests/unit/test_pythonw_stdio.py` | Add 8 tests + 2 helpers (§10.4). |
+| `tests/unit/test_pythonw_stdio.py` | Add 8 tests + 2 helpers (§9.2, §9.4). |
 | `docs/handoff-2026-12-09/TEST-PLAN.md` | Append TC-PYW-22…29 rows (append-only). |
 | `PROGRESS.md` | Append one dated item (append-only). |
 
@@ -412,7 +412,9 @@ cd C:\git\mem0-companion
 
 ### 9.2 Fixtures and helpers (add to the test file)
 
-`_fake_venv` already exists in the file (introduced with TC-PYW-22); `_pe_subsystem` is new:
+`_fake_venv` already exists in the file (introduced with TC-PYW-22); `_pe_subsystem` is new.
+Both are shown here for orientation — the §9.4 block already contains them, so paste §9.4 **once**
+and do not define `_fake_venv` twice.
 
 ```python
 REAL_VENV_PY = Path(r"C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe")
@@ -455,16 +457,63 @@ def _fake_venv(tmp_path: Path) -> tuple[Path, Path]:
 |---|---|---|---|
 | **TC-PYW-22** | **Yes** | Trampoline unwrapped to `<base>\pythonw.exe`; explicit `pythonw` input unwrapped too; warning mentions "trampoline". | `hook_python` returns the trampoline unchanged. |
 | **TC-PYW-23** | No (regression pin) | An interpreter with `python*.dll` beside it is untouched; POSIX and `py` untouched. | — (guards against over-reach) |
-| **TC-PYW-24** | No (defect pin + integration) | The venv stub is CONSOLE (3) and the resolved interpreter is GUI (2). Skipped when the venv is absent / non-Windows. | — (pins the physical property) |
+| **TC-PYW-24** | **Yes** on a machine with the uv venv (skips otherwise) | The venv stub is CONSOLE (3) and the resolved interpreter is GUI (2). | The resolved interpreter is still the CONSOLE trampoline (subsystem 3, not 2). |
 | **TC-PYW-25** | **Yes** (sub-case a) | `pyvenv.cfg` parsing: CRLF + padding + extra keys unwrap; missing `home` and empty file do not. | No parsing existed. |
 | **TC-PYW-26** | No (fail-safe pin) | Nonexistent input, `home` without the exe, `home` without DLL, no `pyvenv.cfg` → input returned unchanged, no exception. | — |
 | **TC-PYW-27** | **Yes** | `mode="python"` never unwraps (opt-out); `mode="pythonw"` unwraps. | `pythonw` mode returned the trampoline. |
 | **TC-PYW-28** | **Yes** | Exactly one warning on substitution; none otherwise. | No warning existed. |
 | **TC-PYW-29** | **Yes** | `render_hooks(..., coverage="medium", platform="win32")` names the substituted interpreter in all 4 events. | Renderer used the trampoline. |
 
-Expected red evidence (captured 2026-12-10): TC-PYW-22/25a/27/28/29 fail with
-`assert '…\\.venv\\Scripts\\pythonw.exe' == '…\\base\\pythonw.exe'` (or a missing warning);
-TC-PYW-23/24/26 pass and stay green.
+Expected red evidence, **measured 2026-12-10 by reverting only `platforms.py` to `e81cac5^`**
+(command in §9.5): **6 failures** —
+`TC-PYW-22`, `TC-PYW-24`, `TC-PYW-25`, `TC-PYW-27`, `TC-PYW-28`, `TC-PYW-29` —
+while `TC-PYW-23` and `TC-PYW-26` stay green (they pin the *absence* of over-reach and the fail-safe
+paths). Typical assertion text:
+
+```
+assert '…\.venv\Scripts\pythonw.exe' == '…\base\pythonw.exe'
+assert 3 == 2        # TC-PYW-24: resolved interpreter is still the CONSOLE trampoline
+assert 0 == 1        # TC-PYW-28: the substitution warning was not emitted
+```
+
+### 9.5 Red/green protocol (exact steps)
+
+The implementation already exists in this repository at `e81cac5`, so a code agent starting from
+`master` must **reproduce red deliberately** before touching anything. Run these steps in order and
+paste the red output into the PR/commit description.
+
+```powershell
+cd C:\git\mem0-companion
+
+# 1) RED — put the pre-fix implementation in place (56e73e6 = e81cac5^)
+git checkout e81cac5^ -- adapter/mem0_adapter/platforms.py
+& .\.venv\Scripts\python.exe -m pytest tests/unit/test_pythonw_stdio.py -q --tb=line
+#    EXPECT 6 failed: TC-PYW-22, TC-PYW-24, TC-PYW-25, TC-PYW-27, TC-PYW-28, TC-PYW-29
+#    EXPECT TC-PYW-23 and TC-PYW-26 to pass (regression / fail-safe pins)
+
+# 2) RESTORE — never leave the reverted file behind
+git checkout HEAD -- adapter/mem0_adapter/platforms.py
+git status --short          # must be empty
+
+# 3) IMPLEMENT — apply §8.2 (this is the step the red run proves is needed)
+
+# 4) GREEN — the same command must now report 39 passed
+& .\.venv\Scripts\python.exe -m pytest tests/unit/test_pythonw_stdio.py -q
+
+# 5) FULL GATE — 520 collected, 0 failed; no vendored-core drift
+& .\.venv\Scripts\python.exe -m pytest tests/unit tests/fault -q --tb=short
+& .\.venv\Scripts\python.exe scripts\sync_core.py --check
+```
+
+**If you are implementing on a revision that predates `e81cac5`** (no trampoline guard exists), skip
+step 1: the red run is what you get from step 4 before step 3. The expected failure set is identical.
+
+**If `TC-PYW-24` reports `skipped`**, the uv venv is absent on that machine — the other five red
+failures are still the gate; do not delete or weaken the test.
+
+Notes for the test file: `os`, `sys`, `pytest`, `Path` and the `sys.path` bootstrap already exist at
+the top of `tests/unit/test_pythonw_stdio.py`; `struct` is imported locally inside `_pe_subsystem`.
+Do not add new imports or new dependencies.
 
 ### 9.4 Verbatim test code (append to `tests/unit/test_pythonw_stdio.py`)
 
