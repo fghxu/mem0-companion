@@ -38,6 +38,7 @@ from memory_core import bounded
 from mem0_adapter import recall as _recall
 from mem0_adapter import trigger
 from mem0_adapter.config import load_config_safe
+from mem0_adapter.payload import canonicalize
 
 # The §6.2 output contract lives in recall.format_recall (single source of truth).
 RECALL_HEADING = _recall.RECALL_HEADING
@@ -49,19 +50,19 @@ ACTIONS = ("session-start", "user-prompt", "stop", "flush")
 # ----------------------------------------------------------------- dialect sniffing
 
 
-_SNAKE_MARKERS = ("stop_hook_active", "tool_use_id", "session_id", "hook_event_name")
-
-
 def sniff_dialect(payload: dict) -> str:
-    """Return "copilot" or "local" (DESIGN §6.3).
+    """Return "copilot" or "local" (DESIGN §6.3, fixed by FIX-DESIGN 2026-12-11 F1).
 
-    Local-harness payloads carry snake_case marker fields and PascalCase event names;
-    Copilot-harness payloads use camelCase event names.
+    Local-harness payloads carry PascalCase event names (``"Stop"``) or a raw
+    ``tool_use_id`` with no Copilot ``sessionId``. ``stop_hook_active`` is NOT a
+    local marker: VS Code Copilot sends ``stop_hook_active: false`` too (RC-10), and
+    a camelCase ``sessionId`` wins over ``tool_use_id`` because Copilot's
+    ``toolUseId`` canonicalizes to it. Call with the *canonicalized* payload.
     """
-    if any(k in payload for k in ("stop_hook_active", "tool_use_id")):
-        return "local"
     event = str(payload.get("hook_event_name") or "")
     if event and event[0].isupper():
+        return "local"
+    if "tool_use_id" in payload and "sessionId" not in payload:
         return "local"
     return "copilot"
 
@@ -187,6 +188,16 @@ def _handle_user_prompt(store, payload, cfg, search_fn, *, dialect: str = "copil
 def run(action: str, payload: dict, *, cfg, store=None,
         search_fn: Callable | None = None, reason: str = "manual") -> dict | None:
     """Route one hook event. Returns the output dict to print, or None (silent)."""
+    # Canonicalize ONCE at the boundary (FIX-DESIGN F1): camelCase Copilot keys gain
+    # snake_case aliases before logging, evidence, scheduling or handoff. Original
+    # keys stay in the payload, so logs/hooks.jsonl keeps the delivered shape and the
+    # legacy snake_case dialect is untouched.
+    payload = canonicalize(payload)
+    if not payload:
+        # Empty stdin / invalid JSON / non-dict payload (S113): record the failure,
+        # touch no evidence, produce no stdout. A hook still exits 0 (§19).
+        _log_failure(cfg, ValueError("empty or non-dict hook payload"))
+        return None
     search_fn = search_fn or _default_search
     owns_store = store is None
     if store is None:

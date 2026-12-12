@@ -187,3 +187,132 @@ def test_dis_12_payload_logged_redacted(cfg, store):
     line = log.read_text(encoding="utf-8")
     assert "[REDACTED]" in line
     assert "sk-supersecretvalue123" not in line
+
+
+# ---------------------------------------------------------------- F1 canonicalization
+# FIX-DESIGN 2026-12-11 F1: camelCase Copilot payloads must record under the real
+# session id (never `unknown-session`), while the raw camelCase shape stays in the log.
+
+SID = "11111111-2222-3333-4444-555555555555"
+
+
+def _camel(**extra):
+    p = {"sessionId": SID, "timestamp": 1797030272575, "cwd": str(Path.cwd())}
+    p.update(extra)
+    return p
+
+
+def _event_session_ids(store):
+    return [r[0] for r in store.conn.execute("SELECT DISTINCT session_id FROM events")]
+
+
+def test_f1_camel_session_start_records_real_id(cfg, store):
+    """S101 logic: camelCase session-start → evidence under <sid>, no unknown-session."""
+    dispatcher.run("session-start", _camel(source="new", initialPrompt="hello"),
+                   cfg=cfg, store=store)
+    assert _event_session_ids(store) == [SID]
+
+
+def test_f1_camel_user_prompt_records_real_id(cfg, store):
+    """S102 logic."""
+    out = dispatcher.run("user-prompt", _camel(prompt="fix the flush worker"),
+                         cfg=cfg, store=store, search_fn=SpySearch())
+    assert out is None
+    assert _event_session_ids(store) == [SID]
+
+
+def test_f1_camel_stop_records_real_id(cfg, store, monkeypatch):
+    """S103 logic: stop_hook_active:false (VS Code) must not break the id."""
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: True)
+    dispatcher.run("stop", _camel(stop_hook_active=False, stopReason="end_turn",
+                                  last_assistant_message="done"),
+                   cfg=cfg, store=store)
+    assert _event_session_ids(store) == [SID]
+
+
+def test_f1_camel_flush_handoff_contains_session_id(cfg, store, monkeypatch):
+    """S104 logic: the pending handoff JSON carries session_id (and keeps sessionId)."""
+    launched: list[Path] = []
+    monkeypatch.setattr(hook_runner, "_launch_handoff",
+                        lambda p: launched.append(p) or True)
+    dispatcher.run("session-start", _camel(source="new"), cfg=cfg, store=store)
+    dispatcher.run("flush", _camel(trigger="auto"), cfg=cfg, store=store,
+                   reason="pre-compact")
+    # F3 makes the dispatcher a pure enqueuer (no prepare_flush); F1 only requires
+    # the handoff payload to carry the canonical id. Accept either lifecycle.
+    files = launched or list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert files, "flush must enqueue a handoff"
+    data = json.loads(Path(files[0]).read_text(encoding="utf-8"))
+    hook_input = data.get("hook_input", data)
+    assert hook_input.get("session_id") == SID
+    assert hook_input.get("sessionId") == SID
+
+
+def test_f1_legacy_snake_payloads_still_work(cfg, store, monkeypatch):
+    """S105 logic: the legacy dialect is untouched."""
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: True)
+    legacy = {"timestamp": "2026-12-11T05:14:19.229Z", "hook_event_name": "Stop",
+              "session_id": "e489282e-1111-2222-3333-444444444444",
+              "transcript_path": "x", "stop_hook_active": False,
+              "last_assistant_message": "finished",
+              "cwd": str(Path.cwd())}
+    assert dispatcher.sniff_dialect(canonicalize_payload(legacy)) == "local"
+    dispatcher.run("stop", legacy, cfg=cfg, store=store)
+    assert _event_session_ids(store) == ["e489282e-1111-2222-3333-444444444444"]
+
+
+def canonicalize_payload(p):
+    from mem0_adapter.payload import canonicalize as c
+    return c(p)
+
+
+def test_f1_both_spellings_snake_wins(cfg, store):
+    """S106 logic: both present and non-empty → snake value used everywhere."""
+    dispatcher.run("session-start",
+                   {"sessionId": "camel-id", "session_id": "snake-id",
+                    "cwd": str(Path.cwd())},
+                   cfg=cfg, store=store)
+    assert _event_session_ids(store) == ["snake-id"]
+
+
+@pytest.mark.parametrize("empty", ["", None])
+def test_f1_empty_snake_filled_from_camel(cfg, store, empty):
+    """S107 logic: an empty/None snake value must not hide the camel id."""
+    dispatcher.run("session-start",
+                   {"sessionId": SID, "session_id": empty, "cwd": str(Path.cwd())},
+                   cfg=cfg, store=store)
+    assert _event_session_ids(store) == [SID]
+
+
+def test_f1_dialect_sniff_copilot_stop_with_stop_hook_active():
+    """S114 logic: VS Code stop payloads stay `copilot`."""
+    payload = canonicalize_payload(_camel(stop_hook_active=False, stopReason="end_turn",
+                                          transcript_path="t"))
+    assert dispatcher.sniff_dialect(payload) == "copilot"
+
+
+def test_f1_dialect_sniff_tool_use_id_without_session_is_local():
+    """S116 logic: raw tool_use_id (no sessionId) is the local harness."""
+    assert dispatcher.sniff_dialect({"tool_use_id": "tu-1"}) == "local"
+    # camel wins: canonicalized Copilot postToolUse carries both → copilot
+    assert dispatcher.sniff_dialect(
+        canonicalize_payload({"toolUseId": "tu-1", "sessionId": SID})) == "copilot"
+
+
+def test_f1_raw_log_keeps_camel_keys(cfg, store):
+    """S117 logic: hooks.jsonl still records the delivered camelCase shape."""
+    dispatcher.run("session-start", _camel(source="new"), cfg=cfg, store=store)
+    line = (Path(cfg.data_dir) / "logs" / "hooks.jsonl").read_text(encoding="utf-8").strip()
+    record = json.loads(line)
+    inner = json.loads(record["payload"])
+    assert inner.get("sessionId") == SID  # original camelCase key survived
+    assert inner.get("session_id") == SID  # canonical alias too
+
+
+def test_f1_non_dict_payload_exits_clean(cfg, store):
+    """S113 logic: a non-dict payload records no evidence, logs the failure, no crash."""
+    assert dispatcher.run("session-start", [], cfg=cfg, store=store) is None
+    assert dispatcher.run("session-start", "str", cfg=cfg, store=store) is None
+    assert _event_session_ids(store) == []
+    err = Path(cfg.data_dir) / "plugin-errors.log"
+    assert err.is_file() and "non-dict" in err.read_text(encoding="utf-8")

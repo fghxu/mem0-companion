@@ -209,6 +209,17 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
   `config.json` and proves it with `doctor --llm`. The installer convenience flags and
   the "install the missing SDK into the stack venv" step would need new tests that the
   186-case plan does not contain, so they are recorded as open work rather than invented.
+- **D42 (2026-12-11)** — fix-2026-12-11 smoke suite: S1113 cannot be a blanket
+  "fail the suite on any change" guard on a machine whose live VS Code host runs the
+  installed hooks *during* the suite — it writes `~/.mem0/*/logs/hooks.jsonl`,
+  `evidence.sqlite3` and `flush-worker.log` at every turn boundary (observed mid-run).
+  The guard instead demands an explanation per change: a changed path naming test-tmp
+  space (`pytest-of-*`) always fails; any change with no growth in the live hook audit
+  log always fails (unexplained); changes while that log grew are attributed to the
+  host and tolerated (printed with `RUN_SMOKE_VERBOSE=1`). Tests run with
+  `USERPROFILE`/`HOME` in temp dirs, so a test writing live is structurally impossible
+  — the guard's real job is catching a test that leaked its temp path into a config.
+  Snapshots are `(path, mtime_ns, size)` (not content hashes): `~/.copilot` is ~153 MB.
 
 ## Build steps (DESIGN §20)
 
