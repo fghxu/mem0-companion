@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -181,6 +182,76 @@ def _pending_handoffs(data_dir: Path) -> dict[str, int]:
         return {"queued": 0, "running": 0}
 
 
+# F2: directories the pre-fix install split its state into (core default and the
+# old --harness copilot derivation). They are reported, never merged.
+LEGACY_DATA_DIR_NAMES = ("mem0-plugin", "copilot-plugin")
+
+
+def _legacy_data_dirs(current: Path) -> list[dict[str, Any]]:
+    """Legacy split data dirs under ~/.mem0 that still exist (FIX-DESIGN F2)."""
+    out: list[dict[str, Any]] = []
+    try:
+        base = Path.home() / ".mem0"
+    except (OSError, RuntimeError):
+        return out
+    for name in LEGACY_DATA_DIR_NAMES:
+        candidate = base / name
+        try:
+            if candidate.resolve() == current.resolve():
+                continue
+            if not candidate.is_dir():
+                continue
+        except OSError:
+            continue
+        entry: dict[str, Any] = {"path": str(candidate), "pending": 0}
+        try:
+            entry["pending"] = sum(1 for _ in (candidate / "pending").glob("*.json"))
+        except OSError:
+            pass
+        out.append(entry)
+    return out
+
+
+def quarantine_legacy(*, dry_run: bool = False) -> dict[str, Any]:
+    """One-shot cleanup of legacy split-dir handoff jobs (FIX-DESIGN F2, S212).
+
+    Moves ``pending/*.json`` and ``pending/*.running`` from each legacy data dir
+    into ``<data>/pending-quarantine/`` so the worker can never pick them up.
+    Nothing else is touched — SQLite files and evidence stay in place and are
+    never merged, because old evidence is not authoritative.
+    """
+    current = Path(load_config_safe().data_dir)
+    moved: list[str] = []
+    failed: list[str] = []
+    target = current / "pending-quarantine"
+    for entry in _legacy_data_dirs(current):
+        legacy = Path(entry["path"])
+        for pattern in ("*.json", "*.running"):
+            try:
+                jobs = sorted((legacy / "pending").glob(pattern))
+            except OSError:
+                continue
+            for job in jobs:
+                dest = target / f"{legacy.name}-{job.name}"
+                if dry_run:
+                    moved.append(str(dest))
+                    continue
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(job), str(dest))
+                    moved.append(str(dest))
+                except OSError as exc:
+                    platforms.log_stderr(f"quarantine-legacy: {job}: {exc}")
+                    failed.append(str(job))
+    return {
+        "data_dir": str(current),
+        "target": str(target),
+        "moved": moved,
+        "failed": failed,
+        "dry_run": dry_run,
+    }
+
+
 def _llm_key_source(cfg) -> str:
     """Where the extraction key would come from — reported as a *source*, never a value."""
     llm = getattr(cfg, "llm", {}) or {}
@@ -221,6 +292,7 @@ def status_report(*, paths_only: bool = False) -> dict[str, Any]:
 
     report["hooks"] = _hook_summary(hooks_file)
     report["pending_handoffs"] = _pending_handoffs(data_dir)
+    report["legacy_data_dirs"] = _legacy_data_dirs(data_dir)
     report["registry"] = _registry_summary(Path(cfg.registry_path))
     report["llm"] = {
         "provider": (getattr(cfg, "llm", {}) or {}).get("provider"),

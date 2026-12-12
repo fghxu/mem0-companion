@@ -140,6 +140,67 @@ def test_cfg_03_data_dir_env_beats_file(tmp_path):
     assert cfg.data_dir == other.resolve()
 
 
+# ------------------------------------------------- F2 (2026-12-11): read_dir + expansion
+
+
+def test_cfg_f2_env_dir_is_self_containing(tmp_path):
+    # S203: MEM0_CODE_DATA_DIR=X must also read config.json from X, not the default.
+    x = tmp_path / "x"
+    write_json(x / "config.json", {"top_k": 9})
+    cfg = load_config(data_dir=None, env={"MEM0_CODE_DATA_DIR": str(x)},
+                      home=tmp_path / "home")
+    assert cfg.data_dir == x.resolve()
+    assert cfg.top_k == 9
+
+
+def test_cfg_f2_env_wins_over_config_inside_env_dir(tmp_path):
+    # S204: env X, config inside X declares Y → env wins; config still read from X.
+    x = tmp_path / "x"
+    write_json(x / "config.json", {"data_dir": str(tmp_path / "y"), "top_k": 7})
+    cfg = load_config(data_dir=None, env={"MEM0_CODE_DATA_DIR": str(x)},
+                      home=tmp_path / "home")
+    assert cfg.data_dir == x.resolve()
+    assert cfg.top_k == 7
+
+
+def test_cfg_f2_relative_data_dir_resolves(tmp_path):
+    # S206: relative configured dir resolves against the argument/default dir.
+    write_json(tmp_path / "config.json", {"data_dir": "data"})
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.data_dir == (tmp_path / "data").resolve()
+
+
+@pytest.mark.parametrize("suffix", ["", os.sep, "/"])
+def test_cfg_f2_trailing_separator_same_dir(tmp_path, suffix):
+    # S207: trailing slash/backslash must not produce a different or broken dir.
+    cfg = load_config(data_dir=str(tmp_path / "data") + suffix, env={})
+    assert cfg.data_dir == (tmp_path / "data").resolve()
+
+
+def test_cfg_f2_percent_var_expansion(tmp_path, monkeypatch):
+    # S216: %VAR% in a configured data_dir expands before resolve.
+    monkeypatch.setenv("MEM0_TEST_DIR", str(tmp_path / "expanded"))
+    cfg = load_config(data_dir=r"%MEM0_TEST_DIR%", env=os.environ.copy())
+    assert cfg.data_dir == (tmp_path / "expanded").resolve()
+
+
+def test_cfg_f2_percent_var_from_env_mapping(tmp_path):
+    # Expansion honours the supplied env mapping; unset vars stay verbatim.
+    cfg = load_config(data_dir=None, env={"MEM0_CODE_DATA_DIR": r"%F2_MISSING_VAR%\sub"},
+                      home=tmp_path / "home")
+    assert "%F2_MISSING_VAR%" in str(cfg.data_dir)
+
+
+def test_cfg_f2_tilde_expansion(tmp_path, monkeypatch):
+    # S216: ~ expands to home; no directory literally named "~" is produced.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cfg = load_config(data_dir="~/mem0", env=os.environ.copy(),
+                      home=tmp_path / "home")
+    assert cfg.data_dir == (tmp_path / "home" / "mem0").resolve()
+    assert not (tmp_path / "~").exists()
+
+
 # ---------------------------------------------------------------- TC-CFG-04
 
 

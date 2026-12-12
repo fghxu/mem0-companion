@@ -118,3 +118,64 @@ def test_ins_10_cli_paths_flag_prints_the_inventory(tmp_path, monkeypatch, capsy
     # --paths is the cheap mode: no registry scan, no hooks summary.
     assert "registry" not in out
     assert "hooks" not in out
+
+
+# ------------------------------------------------- F2 (2026-12-11): legacy split dirs
+
+
+def _make_legacy(tmp_path: Path, name: str, *, running: bool = False) -> Path:
+    legacy = tmp_path / "home" / ".mem0" / name / "pending"
+    legacy.mkdir(parents=True, exist_ok=True)
+    (legacy / "job-1.json").write_text("{}", encoding="utf-8")
+    if running:
+        (legacy / "job-2.running").write_text("", encoding="utf-8")
+    # A SQLite file that must NEVER be moved or merged.
+    (legacy.parent / "evidence.sqlite3").write_text("keep", encoding="utf-8")
+    return legacy
+
+
+def test_f2_status_reports_legacy_data_dirs(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_legacy(tmp_path, "mem0-plugin")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    report = status_mod.status_report()
+    legacy = {Path(e["path"]).name: e for e in report["legacy_data_dirs"]}
+    assert "mem0-plugin" in legacy
+    assert legacy["mem0-plugin"]["pending"] == 1
+
+
+def test_f2_quarantine_moves_pending_only(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    legacy = _make_legacy(tmp_path, "copilot-plugin", running=True)
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    result = status_mod.quarantine_legacy()
+    assert result["failed"] == []
+    assert len(result["moved"]) == 2  # job-1.json + job-2.running
+    target = data / "pending-quarantine"
+    assert len(list(target.glob("*.json"))) == 1
+    assert len(list(target.glob("*.running"))) == 1
+    # the legacy pending dir is now empty; the SQLite file stays put (never merged)
+    assert list(legacy.glob("*.json")) == []
+    assert (legacy.parent / "evidence.sqlite3").read_text() == "keep"
+
+
+def test_f2_quarantine_dry_run_moves_nothing(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    legacy = _make_legacy(tmp_path, "mem0-plugin")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    result = status_mod.quarantine_legacy(dry_run=True)
+    assert len(result["moved"]) == 1
+    assert list(legacy.glob("*.json"))  # still there
+    assert not (data / "pending-quarantine").exists()

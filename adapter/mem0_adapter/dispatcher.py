@@ -200,9 +200,10 @@ def run(action: str, payload: dict, *, cfg, store=None,
         return None
     search_fn = search_fn or _default_search
     owns_store = store is None
-    if store is None:
-        store = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
     try:
+        if store is None:
+            # S211: an unusable data dir must be contained like every other failure.
+            store = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
         log_payload(cfg, action, payload)
         session_id = str(payload.get("session_id") or "unknown-session")
         dialect = sniff_dialect(payload)
@@ -235,7 +236,7 @@ def run(action: str, payload: dict, *, cfg, store=None,
         _log_failure(cfg, exc)
         return None
     finally:
-        if owns_store:
+        if owns_store and store is not None:
             store.close()
 
 
@@ -277,13 +278,37 @@ def _parse_args(argv: list[str] | None):
         return argparse.Namespace(action="unknown", reason="manual", harness="")
 
 
+def _align_core_data_dir(cfg, harness: str = "") -> None:
+    """F2 (RC-2): one data directory end to end, hook process and worker alike.
+
+    Export ``MEM0_CODE_DATA_DIR`` from the *loaded* config before any vendored-core
+    path is resolved, and pass ``data_dir_name`` explicitly so ``--harness copilot``
+    can never derive a ``copilot-plugin`` directory (S213: the harness name is
+    identity/telemetry only; the dir name always comes from the config).
+    ``hook_runner._launch_handoff`` copies the env into the detached worker, so
+    evidence, pending, flush-worker.log, provenance and archive all live under
+    ``cfg.data_dir``. A mismatch between the config dir and the core dir is now a
+    bug, not an expected state: log it once (S211-style divergence diagnostic).
+    """
+    os.environ["MEM0_CODE_DATA_DIR"] = str(cfg.data_dir)
+    memory_core.configure_harness(
+        harness or memory_core.harness_config()["name"] or "vscode-copilot",
+        data_dir_name=Path(cfg.data_dir).name,
+    )
+    try:
+        if Path(memory_core.data_dir()).resolve() != Path(cfg.data_dir).resolve():
+            _log_failure(cfg, RuntimeError(
+                f"data-dir divergence: config {cfg.data_dir} vs core "
+                f"{memory_core.data_dir()} (FIX-DESIGN F2: this is a bug)"))
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
 
-    if args.harness:
-        memory_core.configure_harness(args.harness)
-
     cfg = load_config_safe()
+    _align_core_data_dir(cfg, args.harness)
 
     # pythonw gives us no console: diagnostics stay in files, and we record once that the
     # harness output was dropped on purpose (capture still runs).

@@ -103,26 +103,38 @@ def test_hst_04_timeouts_and_actions(coverage, expected):
         assert entry["timeout"] == timeout, key
         assert entry["type"] == "command"
         assert f'"{DISPATCHER}"' in entry["command"], entry["command"]
-    assert commands(obj)["sessionStart"].endswith("session-start")
-    assert commands(obj)["agentStop"].endswith("stop")
+    # F2: every command carries the explicit harness identity.
+    assert commands(obj)["sessionStart"].endswith(
+        "session-start --harness vscode-copilot")
+    assert commands(obj)["agentStop"].endswith("stop --harness vscode-copilot")
     if coverage == "medium":
-        assert commands(obj)["userPromptSubmitted"].endswith("user-prompt")
-        assert commands(obj)["preCompact"].endswith("flush --reason pre-compact")
+        assert commands(obj)["userPromptSubmitted"].endswith(
+            "user-prompt --harness vscode-copilot")
+        assert commands(obj)["preCompact"].endswith(
+            "flush --reason pre-compact --harness vscode-copilot")
 
 
 def test_hst_04b_full_actions():
     obj = install.render_hooks(PY, DISPATCHER, coverage="full")
     cmds = commands(obj)
-    assert cmds["postToolUse"].endswith("post-tool-use")
-    assert cmds["subagentStart"].endswith("subagent-start")
-    assert cmds["subagentStop"].endswith("subagent-stop")
-    assert cmds["sessionEnd"].endswith("session-end")
+    assert cmds["postToolUse"].endswith("post-tool-use --harness vscode-copilot")
+    assert cmds["subagentStart"].endswith("subagent-start --harness vscode-copilot")
+    assert cmds["subagentStop"].endswith("subagent-stop --harness vscode-copilot")
+    assert cmds["sessionEnd"].endswith("session-end --harness vscode-copilot")
 
 
 def test_hst_04c_command_starts_with_the_resolved_interpreter():
     obj = install.render_hooks(PY, DISPATCHER, coverage="medium")
     for key, cmd in commands(obj).items():
         assert cmd.startswith(PY), f"{key}: {cmd}"
+
+
+@pytest.mark.parametrize("coverage", ("minimum", "medium", "full"))
+def test_hst_04d_every_command_names_the_harness(coverage):
+    # F2: telemetry/config identity is explicit in every rendered command.
+    obj = install.render_hooks(PY, DISPATCHER, coverage=coverage)
+    for key, cmd in commands(obj).items():
+        assert "--harness vscode-copilot" in cmd, f"{key}: {cmd}"
 
 
 # ------------------------------------------------------------------ TC-HST-05

@@ -100,7 +100,10 @@ def render_hooks(
     hooks: dict[str, Any] = {}
     exe = hook_py if " " not in hook_py else f'"{hook_py}"'
     for key, action, timeout in events:
-        cmd = f'{exe} "{dispatcher_path}" {action}'
+        # F2: the harness identity is explicit in every command so telemetry and
+        # configure_harness() agree even when the env override is absent. It never
+        # derives a path — the dispatcher always passes data_dir_name from config.
+        cmd = f'{exe} "{dispatcher_path}" {action} --harness vscode-copilot'
         hooks[key] = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
     # Invariants asserted in code, not only in tests (DESIGN §6.1).
     assert len(hooks) == len(events)

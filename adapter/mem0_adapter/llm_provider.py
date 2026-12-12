@@ -790,8 +790,21 @@ def main(argv: list[str] | None = None) -> int:
                                      description="Probe the configured providers.")
     parser.add_argument("--llm", action="store_true",
                         help="run one minimal round-trip through the extraction LLM")
+    parser.add_argument("--quarantine-legacy", action="store_true",
+                        help="move legacy split-dir pending handoff jobs into "
+                             "<data>/pending-quarantine (never merges SQLite)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --quarantine-legacy: report, don't move")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
+    if args.quarantine_legacy:
+        import json
+
+        from mem0_adapter import status as status_mod
+
+        result = status_mod.quarantine_legacy(dry_run=bool(args.dry_run))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if not result.get("failed") else 1
     if not args.llm:
         parser.print_help()
         return 2

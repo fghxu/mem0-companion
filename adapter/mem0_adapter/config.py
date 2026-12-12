@@ -404,7 +404,13 @@ def _build_trigger_regex(odr: Mapping[str, Any]) -> re.Pattern[str] | None:
 def _machine_id(data_dir: Path, override: str, warnings: list[str]) -> tuple[str, Path]:
     """Registry `machines` row: created on first use, reused thereafter (DESIGN §16)."""
     registry = data_dir / "provenance.db"
-    registry.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # S211 (FIX-DESIGN 2026-12-11): an unusable data dir (a file in the way,
+        # read-only, ...) must degrade to a warning, never crash the hook.
+        registry.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        warnings.append(f"config: cannot create data dir {registry.parent}: {exc}")
+        return (override or default_user_id()), registry
     try:
         con = sqlite3.connect(str(registry))
     except sqlite3.Error as exc:  # pragma: no cover - unreadable data dir
@@ -481,12 +487,38 @@ def load_config(
     warnings: list[str] = []
 
     # 1. data dir: env > config.json > argument > default(<home>\.mem0\...)
+    # F2 (FIX-DESIGN 2026-12-11): ``~``/``%VAR%`` expand *before* resolving, and the
+    # env override also moves where config.json is read from — a relocated data dir
+    # must be self-contained (RC-2: the old ``read_dir = arg_dir or default_dir``
+    # read the config from one dir while writing runtime data into another).
     home_path = Path(home) if home else Path.home()
     default_dir = home_path / ".mem0" / DEFAULT_DATA_DIR_NAME
-    arg_dir = Path(data_dir) if data_dir else None
+
+    def _expand(value: Path) -> Path:
+        # Expand ~ then %VAR% / $VAR / ${VAR} against the *supplied* env mapping
+        # (not just os.environ) so a caller-provided environment is honoured and
+        # tests stay deterministic. An unset variable is left verbatim.
+        text = str(value)
+        text = re.sub(
+            r"\$\{(\w+)\}|%(\w+)%|\$(\w+)",
+            lambda m: env.get(m.group(1) or m.group(2) or m.group(3), m.group(0)),
+            text,
+        )
+        try:
+            return Path(text).expanduser()
+        except (OSError, ValueError):  # hostile env value: keep it verbatim
+            return value
+
+    arg_dir = _expand(Path(data_dir)) if data_dir else None
+    env_dir = None
+    for prefix in ENV_PREFIXES:
+        v = _env_get(env, prefix + "DATA_DIR")
+        if v:
+            env_dir = _expand(Path(v))
+            break
     file_dir = None
     raw_file: dict[str, Any] = {}
-    read_dir = arg_dir or default_dir
+    read_dir = env_dir or arg_dir or default_dir
     cfg_file = read_dir / "config.json"
     if cfg_file.exists():
         try:
@@ -497,15 +529,9 @@ def load_config(
         if isinstance(loaded, dict):
             raw_file = loaded
             if isinstance(raw_file.get("data_dir"), str) and raw_file["data_dir"].strip():
-                file_dir = Path(raw_file["data_dir"])
+                file_dir = _expand(Path(raw_file["data_dir"]))
         elif loaded is not None:
             warnings.append(f"config: {cfg_file} is not a JSON object; using defaults")
-    env_dir = None
-    for prefix in ENV_PREFIXES:
-        v = _env_get(env, prefix + "DATA_DIR")
-        if v:
-            env_dir = Path(v)
-            break
     data = env_dir or file_dir or arg_dir or default_dir
     if not data.is_absolute():
         data = (arg_dir or default_dir) / data
