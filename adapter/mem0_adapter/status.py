@@ -259,7 +259,13 @@ def _llm_key_source(cfg) -> str:
         return "config"
     import os
 
-    if os.environ.get(str(llm.get("api_key_env") or ""), ""):
+    from mem0_adapter.config import API_KEY_ENV_RE
+
+    env_name = str(llm.get("api_key_env") or "").strip()
+    if env_name and not API_KEY_ENV_RE.match(env_name):
+        # F6/S610: the config holds a value where a variable name belongs.
+        return "invalid-name"
+    if env_name and os.environ.get(env_name, ""):
         return "env"
     return "unset"
 

@@ -1898,3 +1898,440 @@ def test_s510_session_start_reaps_and_recovers(isolated_env, cfg, launched, db,
     rows = db(data / "evidence.sqlite3",
               "SELECT status, error FROM flushes WHERE packet_id = ?", (packet,))
     assert rows[0]["status"] == "error" and rows[0]["error"] == "orphaned-handoff"
+
+
+# ------------------------------------------------------- F6: stack decoupling
+
+
+def _bedrock_llm(**extra):
+    llm = {"provider": "aws_bedrock", "model": "anthropic.claude-sonnet-4-5",
+           "aws_region": "us-east-1", "allow_cloud_egress": True}
+    llm.update(extra)
+    return llm
+
+
+def _write_cfg(cfg, **keys):
+    raw = json.loads((Path(cfg.data_dir) / "config.json").read_text(encoding="utf-8"))
+    raw.update(keys)
+    (Path(cfg.data_dir) / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+
+
+@pytest.mark.p1
+def test_s601_raising_stack_loader_does_not_block_build(isolated_env, cfg, stub_stack,
+                                                        monkeypatch, capsys):
+    """S601: a stack module whose load_config() raises -> Bedrock build continues."""
+    from mem0_adapter import llm_provider, stack_config
+
+    # The target PC has <mem0_install>/config.json even when the module is broken.
+    (stub_stack / "config.json").write_text(json.dumps(
+        {"vector_store": {"provider": "qdrant",
+                          "config": {"host": "127.0.0.1", "port": 6333}}}),
+        encoding="utf-8")
+    monkeypatch.setattr(cfg, "mem0_install", str(stub_stack))
+    for key, value in _bedrock_llm().items():
+        monkeypatch.setitem(cfg.llm, key, value)
+
+    stack_config._warned.clear()
+    base = llm_provider._stack_base(cfg)  # must not raise
+    section = llm_provider.build_mem0_config(base, cfg)["llm"]
+    assert section["provider"] == "aws_bedrock"
+    assert base["vector_store"]["config"]["host"] == "127.0.0.1"
+
+    # The fallback warning is logged exactly once per process.
+    stack_config._warned.clear()
+    capsys.readouterr()
+    llm_provider._stack_base(cfg)
+    llm_provider._stack_base(cfg)
+    err = capsys.readouterr().err
+    assert err.count("stack load_config() failed") == 1
+
+
+@pytest.mark.p1
+def test_s601b_sys_exit_loader_caught(isolated_env, cfg, monkeypatch):
+    """S601 edge: a loader calling sys.exit (BaseException) must not kill the hook."""
+    import sys
+
+    from mem0_adapter import llm_provider, stack_config
+
+    root = isolated_env / "exitstub"
+    root.mkdir()
+    (root / "mem0_local.py").write_text(
+        "import sys\n"
+        "def load_config(*a, **kw):\n"
+        "    sys.exit('check_llm failed')\n",
+        encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setattr(cfg, "mem0_install", str(root))
+    monkeypatch.setitem(cfg._raw, "stack_topology",
+                        {"host": "127.0.0.1", "port": 6333, "collection": "c",
+                         "embed_model": "e", "dims": 384})
+    stack_config._warned.clear()
+    sys.modules.pop("mem0_local", None)
+    try:
+        base = llm_provider._stack_base(cfg)
+        assert base["vector_store"]["config"]["host"] == "127.0.0.1"
+    finally:
+        sys.modules.pop("mem0_local", None)
+
+
+@pytest.mark.p1
+def test_s602_factory_missing_falls_back_to_install_json(isolated_env, cfg, monkeypatch):
+    """S602: no factory module -> <mem0_install>/config.json -> topology -> error."""
+    import sys
+
+    from mem0_adapter import llm_provider, stack_config
+    from mem0_adapter.llm_provider import LLMProviderError
+
+    root = isolated_env / "nostub"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps(
+        {"vector_store": {"provider": "qdrant",
+                          "config": {"host": "10.0.0.9", "port": 6333}}}),
+        encoding="utf-8")
+    monkeypatch.setattr(cfg, "mem0_install", str(root))
+    monkeypatch.setattr(cfg, "mem0_factory", "nonexistent_stack_mod:get_memory",
+                        raising=False)
+    sys.modules.pop("mem0_local", None)
+    base = llm_provider._stack_base(cfg)
+    assert base["vector_store"]["config"]["host"] == "10.0.0.9"
+
+    # All three sources missing -> clear llm-config error naming the keys.
+    monkeypatch.setattr(cfg, "mem0_install", str(isolated_env / "nothing"))
+    monkeypatch.setitem(cfg._raw, "stack_topology",
+                        {"host": "", "port": None, "collection": "",
+                         "embed_model": "", "dims": None})
+    with pytest.raises(LLMProviderError) as exc:
+        llm_provider._stack_base(cfg)
+    assert "llm.base_config" in str(exc.value) and "stack_topology" in str(exc.value)
+
+
+@pytest.mark.p1
+def test_s603_explicit_path_bom_env_and_errors(isolated_env, cfg, monkeypatch):
+    """S603: explicit base_config path: BOM, ${ENV}, spaces, invalid JSON, relative."""
+    from mem0_adapter import llm_provider
+    from mem0_adapter.llm_provider import LLMProviderError
+
+    data = Path(cfg.data_dir)
+    # BOM + ${ENV} + a directory with spaces; relative to the data dir.
+    sub = data / "cfg with spaces"
+    sub.mkdir()
+    target = sub / "base.json"
+    body = json.dumps({"vector_store": {"provider": "qdrant", "config": {
+        "host": "${S603_HOST}", "port": 6333}}})
+    target.write_text("\ufeff" + body, encoding="utf-8")
+    monkeypatch.setenv("S603_HOST", "10.1.2.3")
+    monkeypatch.setitem(cfg.llm, "base_config", "cfg with spaces/base.json")
+    base = llm_provider._stack_base(cfg)
+    assert base["vector_store"]["config"]["host"] == "10.1.2.3"
+
+    # Invalid JSON -> clear error mentioning llm.base_config.
+    bad = data / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    monkeypatch.setitem(cfg.llm, "base_config", str(bad))
+    with pytest.raises(LLMProviderError) as exc:
+        llm_provider._stack_base(cfg)
+    assert "llm.base_config" in str(exc.value)
+
+    # Missing file -> clear error.
+    monkeypatch.setitem(cfg.llm, "base_config", str(data / "gone.json"))
+    with pytest.raises(LLMProviderError):
+        llm_provider._stack_base(cfg)
+
+
+@pytest.mark.p1
+def test_s604_none_builds_from_topology_or_errors(isolated_env, cfg, monkeypatch):
+    """S604: base_config=none + complete topology builds; host-only -> llm-config."""
+    from mem0_adapter import llm_provider
+    from mem0_adapter.llm_provider import LLMProviderError
+
+    monkeypatch.setitem(cfg.llm, "base_config", "none")
+    monkeypatch.setitem(cfg._raw, "stack_topology",
+                        {"host": "127.0.0.1", "port": 6333, "collection": "mem0x",
+                         "embed_model": "bge", "dims": 384})
+    base = llm_provider._stack_base(cfg)
+    assert base["vector_store"]["config"]["collection_name"] == "mem0x"
+    assert base["embedder"]["config"]["model"] == "bge"
+
+    monkeypatch.setitem(cfg._raw, "stack_topology",
+                        {"host": "127.0.0.1", "port": None, "collection": "",
+                         "embed_model": "", "dims": None})
+    with pytest.raises(LLMProviderError) as exc:
+        llm_provider._stack_base(cfg)
+    assert exc.value.reason == "llm-config"
+    assert "llm.base_config" in str(exc.value)
+
+
+@pytest.mark.p1
+def test_s605_non_stack_never_calls_factory(isolated_env, cfg, stub_stack, monkeypatch):
+    """S605: a non-stack provider never calls the stack factory get_memory."""
+    import sys
+
+    from mem0_adapter import llm_provider
+
+    root = isolated_env / "sentinel"
+    root.mkdir()
+    (root / "mem0_local.py").write_text(
+        "CALLS = {'get_memory': 0, 'load_config': 0}\n"
+        "def load_config(*a, **kw):\n"
+        "    CALLS['load_config'] += 1\n"
+        "    return {'vector_store': {'provider': 'qdrant', 'config': {}}}\n"
+        "def get_memory(*a, **kw):\n"
+        "    CALLS['get_memory'] += 1\n",
+        encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setattr(cfg, "mem0_install", str(root))
+    monkeypatch.setitem(cfg.llm, "provider", "anthropic")
+    monkeypatch.setitem(cfg.llm, "model", "claude-x")
+    monkeypatch.setitem(cfg.llm, "base_url", "https://api.anthropic.com")
+    monkeypatch.setitem(cfg.llm, "allow_cloud_egress", True)
+    sys.modules.pop("mem0_local", None)
+    try:
+        base = llm_provider._stack_base(cfg)
+        assert base["vector_store"]["provider"] == "qdrant"
+        import mem0_local
+        assert mem0_local.CALLS["get_memory"] == 0
+        assert mem0_local.CALLS["load_config"] == 1
+    finally:
+        sys.modules.pop("mem0_local", None)
+
+
+@pytest.mark.p1
+def test_s606_api_key_env_valid_name(isolated_env, cfg, monkeypatch, capsys):
+    """S606: valid env name + env set -> key resolved, value never logged."""
+    from mem0_adapter import llm_provider
+
+    monkeypatch.setitem(cfg.llm, "api_key", "")
+    monkeypatch.setitem(cfg.llm, "api_key_env", "S606_KEY")
+    monkeypatch.setenv("S606_KEY", "sk-secret-value-123")
+    assert llm_provider.resolve_key(cfg) == "sk-secret-value-123"
+    out = capsys.readouterr()
+    assert "sk-secret-value-123" not in out.out + out.err
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize("bad", ["sk-abc123def456", "m0-abcdef",
+                                 "1234567890abcdef1234567890abcdef",
+                                 "1KEY", "MY-KEY", "\\nKEY", "ke y", "ключ"])
+def test_s607_s608_token_shaped_api_key_env(isolated_env, tmp_path, monkeypatch, bad):
+    """S607/S608: token-shaped api_key_env -> ConfigError w/o value; resolve_key ""."""
+    from mem0_adapter import llm_provider
+    from mem0_adapter.config import ConfigError, load_config
+    from mem0_adapter.status import _llm_key_source
+
+    monkeypatch.setattr(llm_provider, "_keyring_key", lambda: "")
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text(
+        json.dumps({"llm": {"api_key": "", "api_key_env": bad}}), encoding="utf-8")
+    with pytest.raises(ConfigError) as exc:
+        load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+    assert "environment variable" in str(exc.value)
+    assert bad.strip() not in str(exc.value)
+
+    # A config that still carries the invalid name (e.g. written after load):
+    # resolve_key returns "" and status says invalid-name; the value is never echoed.
+    from mem0_adapter.config import load_config_safe
+
+    safe = load_config_safe(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+    monkeypatch.setitem(safe.llm, "api_key_env", bad)
+    assert llm_provider.resolve_key(safe) == ""
+    assert _llm_key_source(safe) == "invalid-name"
+
+
+@pytest.mark.p1
+def test_s608_whitespace_stripped_empty_allowed(isolated_env, tmp_path):
+    """S608: surrounding whitespace is stripped before validation; empty allowed."""
+    from mem0_adapter.config import load_config
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text(
+        json.dumps({"llm": {"api_key_env": " MY_KEY "}}), encoding="utf-8")
+    cfg = load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+    assert cfg.llm["api_key_env"] == " MY_KEY "  # stored raw, validated trimmed
+
+    (data / "config.json").write_text(
+        json.dumps({"llm": {"api_key_env": ""}}), encoding="utf-8")
+    load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+
+
+@pytest.mark.p2
+def test_s609_literal_api_key_wins(isolated_env, cfg, monkeypatch, capsys):
+    """S609: literal llm.api_key wins over env; no key appears in logs."""
+    from mem0_adapter import llm_provider
+
+    monkeypatch.setitem(cfg.llm, "api_key", "literal-key-999")
+    monkeypatch.setitem(cfg.llm, "api_key_env", "S609_KEY")
+    monkeypatch.setenv("S609_KEY", "env-key-111")
+    assert llm_provider.resolve_key(cfg) == "literal-key-999"
+    out = capsys.readouterr()
+    assert "literal-key-999" not in out.out + out.err
+    assert "env-key-111" not in out.out + out.err
+
+
+@pytest.mark.p2
+def test_s610_status_key_source(isolated_env, tmp_path, monkeypatch):
+    """S610: status reports config/env/unset/invalid-name — never a value."""
+    from mem0_adapter.status import _llm_key_source
+
+    def make(llm):
+        data = tmp_path / f"d{abs(hash(repr(sorted(llm.items()))))}"
+        data.mkdir(exist_ok=True)
+        (data / "config.json").write_text(json.dumps({"llm": llm}), encoding="utf-8")
+        from mem0_adapter.config import load_config_safe
+
+        return load_config_safe(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+
+    assert _llm_key_source(make({"api_key": "k"})) == "config"
+    monkeypatch.setenv("S610_KEY", "v")
+    assert _llm_key_source(make({"api_key": "", "api_key_env": "S610_KEY"})) == "env"
+    assert _llm_key_source(make({"api_key": "", "api_key_env": "S610_UNSET"})) == "unset"
+    # invalid-name: a loaded config whose api_key_env holds a value, not a name
+    bad = make({"api_key": ""})
+    monkeypatch.setitem(bad.llm, "api_key_env", "sk-tok")
+    assert _llm_key_source(bad) == "invalid-name"
+
+
+@pytest.mark.p1
+def test_s611_bedrock_ids(isolated_env, tmp_path):
+    """S611: region-prefixed + plain ids accepted; junk + missing region rejected."""
+    from mem0_adapter.config import ConfigError, load_config
+
+    counter = iter(range(100))
+
+    def load(model, **extra):
+        data = tmp_path / f"d{next(counter)}"
+        data.mkdir()
+        llm = {"provider": "aws_bedrock", "model": model, "aws_region": "us-east-1",
+               "allow_cloud_egress": True}
+        llm.update(extra)
+        (data / "config.json").write_text(json.dumps({"llm": llm}), encoding="utf-8")
+        return load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+
+    for ok in ["us.anthropic.claude-sonnet-4-5", "eu.anthropic.claude-v2",
+               "apac.meta.llama3-70b-instruct-v1:0", "global.anthropic.claude-v2",
+               "anthropic.claude-v2"]:
+        assert load(ok).llm["model"] == ok
+    with pytest.raises(ConfigError):
+        load("not-a-model")
+    with pytest.raises(ConfigError):
+        load("arn:aws:bedrock:us-east-1:1234:inference-profile/x")
+    with pytest.raises(ConfigError) as exc:
+        load("anthropic.claude-v2", aws_region="")
+    assert "aws_region" in str(exc.value)
+
+
+@pytest.mark.p1
+def test_s612_egress_gate(isolated_env, tmp_path):
+    """S612: Bedrock without allow_cloud_egress rejected; with it, accepted."""
+    from mem0_adapter.config import ConfigError, load_config
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text(json.dumps({"llm": {
+        "provider": "aws_bedrock", "model": "anthropic.claude-v2",
+        "aws_region": "us-east-1"}}), encoding="utf-8")
+    with pytest.raises(ConfigError) as exc:
+        load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+    assert "allow_cloud_egress" in str(exc.value)
+
+    (data / "config.json").write_text(json.dumps({"llm": {
+        "provider": "aws_bedrock", "model": "anthropic.claude-v2",
+        "aws_region": "us-east-1", "allow_cloud_egress": True}}), encoding="utf-8")
+    load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+
+
+@pytest.mark.p1
+def test_s613_base_url_hosts(isolated_env, tmp_path):
+    """S613: remote host needs egress; loopback allowed; userinfo stripped."""
+    from mem0_adapter.config import ConfigError, load_config
+
+    counter = iter(range(100))
+
+    def load(base_url, **extra):
+        data = tmp_path / f"d{next(counter)}"
+        data.mkdir()
+        llm = {"provider": "openai", "base_url": base_url}
+        llm.update(extra)
+        (data / "config.json").write_text(json.dumps({"llm": llm}), encoding="utf-8")
+        return load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+
+    for loop in ["http://127.0.0.1:3030/v1", "http://localhost:3030/v1",
+                 "http://[::1]:3030/v1"]:
+        load(loop)
+    with pytest.raises(ConfigError):
+        load("https://remote.example.com/v1")
+    load("https://remote.example.com/v1", allow_cloud_egress=True)
+    # Uppercase host and userinfo must not smuggle a remote host past the check.
+    with pytest.raises(ConfigError):
+        load("https://user:pass@REMOTE.example.com/v1")
+
+
+@pytest.mark.p1
+def test_s614_load_config_safe_degrades(isolated_env, tmp_path):
+    """S614: domain error -> defaults + warning, no secret in the warning."""
+    from mem0_adapter.config import load_config_safe
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text(
+        json.dumps({"llm": {"provider": "gpt-4-turbo", "api_key": "sk-super-secret"}}),
+        encoding="utf-8")
+    warnings: list[str] = []
+    cfg = load_config_safe(warnings_sink=warnings.extend, data_dir=data,
+                           env={"MEM0_USER_ID": "smoke"})
+    assert cfg.llm["provider"] == "auto"  # defaults
+    joined = " ".join(warnings)
+    assert "llm.provider" in joined
+    assert "sk-super-secret" not in joined
+
+
+@pytest.mark.p2
+def test_s615_doctor_bedrock_without_boto3(isolated_env, cfg, monkeypatch):
+    """S615: doctor --llm on Bedrock without boto3 -> warn, no crash, remediation."""
+    import builtins
+
+    from mem0_adapter import llm_provider
+
+    monkeypatch.setitem(cfg.llm, "provider", "aws_bedrock")
+    monkeypatch.setitem(cfg.llm, "model", "anthropic.claude-sonnet-4-5")
+    monkeypatch.setitem(cfg.llm, "aws_region", "us-east-1")
+    monkeypatch.setitem(cfg.llm, "allow_cloud_egress", True)
+
+    real_import = builtins.__import__
+
+    def no_boto3(name, *args, **kwargs):
+        if name == "boto3" or name.startswith("boto3."):
+            raise ImportError("no boto3")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_boto3)
+    report = llm_provider.doctor(cfg)
+    assert report["result"] == "warn"
+    assert "boto3" in report["reply"].lower()
+    assert "pip install boto3" in (report.get("remediation", "") + report["reply"])
+    assert report["region"] == "us-east-1"
+
+
+@pytest.mark.p2
+def test_s615b_doctor_bedrock_weird_import_error(isolated_env, cfg, monkeypatch):
+    """S615 edge: boto3 import raising a non-ImportError must not crash doctor."""
+    import builtins
+
+    from mem0_adapter import llm_provider
+
+    monkeypatch.setitem(cfg.llm, "provider", "aws_bedrock")
+    monkeypatch.setitem(cfg.llm, "model", "anthropic.claude-sonnet-4-5")
+    monkeypatch.setitem(cfg.llm, "aws_region", "us-east-1")
+    monkeypatch.setitem(cfg.llm, "allow_cloud_egress", True)
+
+    real_import = builtins.__import__
+
+    def weird(name, *args, **kwargs):
+        if name == "boto3":
+            raise RuntimeError("kaboom")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", weird)
+    report = llm_provider.doctor(cfg)
+    assert report["result"] == "warn"

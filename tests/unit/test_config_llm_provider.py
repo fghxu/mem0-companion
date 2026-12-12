@@ -163,7 +163,8 @@ def test_llm_concurrency_must_be_one_to_three(tmp_path, bad):
 def test_llm_aws_bedrock_requires_region(tmp_path):
     write_json(
         tmp_path / "config.json",
-        {"llm": {"provider": "aws_bedrock", "model": "anthropic.claude-v2", "aws_region": ""}},
+        {"llm": {"provider": "aws_bedrock", "model": "anthropic.claude-v2",
+                 "aws_region": "", "allow_cloud_egress": True}},
     )
     with pytest.raises(ConfigError) as exc:
         load_config(data_dir=tmp_path, env={})
@@ -172,12 +173,13 @@ def test_llm_aws_bedrock_requires_region(tmp_path):
 
 @pytest.mark.parametrize(
     "model",
-    ["", "claude-v2", "us.anthropic.claude-v2", "META.llama-3"],
+    ["", "claude-v2", "us.foo.bar", "META.llama-3", "us."],
 )
 def test_llm_aws_bedrock_model_needs_upstream_prefix(tmp_path, model):
     write_json(
         tmp_path / "config.json",
-        {"llm": {"provider": "aws_bedrock", "model": model, "aws_region": "us-east-1"}},
+        {"llm": {"provider": "aws_bedrock", "model": model, "aws_region": "us-east-1",
+                 "allow_cloud_egress": True}},
     )
     with pytest.raises(ConfigError) as exc:
         load_config(data_dir=tmp_path, env={})
@@ -193,15 +195,33 @@ def test_llm_aws_bedrock_model_needs_upstream_prefix(tmp_path, model):
         "cohere.command-r-plus-v1:0",
         "amazon.titan-text-premier-v1:0",
         "ai21.j2-ultra-v1",
+        # F6 (D19 relaxation): region-scoped inference-profile ids.
+        "us.anthropic.claude-sonnet-4-5",
+        "eu.anthropic.claude-v2",
+        "apac.meta.llama3-70b-instruct-v1:0",
+        "global.anthropic.claude-v2",
     ],
 )
 def test_llm_aws_bedrock_accepts_prefixed_models(tmp_path, model):
     write_json(
         tmp_path / "config.json",
-        {"llm": {"provider": "aws_bedrock", "model": model, "aws_region": "us-east-1"}},
+        {"llm": {"provider": "aws_bedrock", "model": model, "aws_region": "us-east-1",
+                 "allow_cloud_egress": True}},
     )
     cfg = load_config(data_dir=tmp_path, env={})
     assert cfg.llm["model"] == model
+
+
+def test_llm_aws_bedrock_requires_cloud_egress(tmp_path):
+    # F6/S612: a Bedrock call is cloud egress even with no base_url.
+    write_json(
+        tmp_path / "config.json",
+        {"llm": {"provider": "aws_bedrock", "model": "anthropic.claude-v2",
+                 "aws_region": "us-east-1"}},
+    )
+    with pytest.raises(ConfigError) as exc:
+        load_config(data_dir=tmp_path, env={})
+    assert "allow_cloud_egress" in str(exc.value)
 
 
 def test_llm_validation_does_not_run_for_other_providers(tmp_path):

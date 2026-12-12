@@ -92,6 +92,10 @@ DEFAULTS: dict[str, Any] = {
         "provider": "auto",  # auto | stack | local | openai | anthropic | aws_bedrock
         "model": "",
         "base_url": "",
+        # F6: where the provider template comes from. "auto" (default) reads the
+        # stack's own config (factory load_config() -> <mem0_install>/config.json),
+        # "none" builds it from stack_topology, anything else is a JSON path.
+        "base_config": "auto",
         "api_key": "",
         "api_key_env": "MEM0_LLM_API_KEY",
         "aws_region": "us-east-1",
@@ -123,6 +127,13 @@ LLM_PROVIDERS = ("auto", "stack", "local", "openai", "anthropic", "aws_bedrock")
 
 # Model-id prefixes Bedrock uses to name the upstream vendor (DESIGN §22.2).
 BEDROCK_MODEL_PREFIXES = ("anthropic.", "meta.", "mistral.", "cohere.", "amazon.", "ai21.")
+
+# F6 (D19 relaxation): region-scoped inference-profile ids start with one of these
+# and then carry a normal vendor prefix (e.g. "us.anthropic.claude-sonnet-4-5").
+BEDROCK_REGION_PREFIXES = ("us.", "eu.", "apac.", "global.")
+
+# F6: llm.api_key_env must name an environment variable, never contain a key value.
+API_KEY_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
 
@@ -189,12 +200,16 @@ def _coerce(value: Any, template: Any, key: str, warnings: list[str]) -> Any:
 
 
 def _deep_merge(base: dict, overlay: Mapping) -> dict:
-    out = dict(base)
+    # Nested dicts are copied, never aliased: a caller mutating cfg.llm must not
+    # be able to poison the module-level DEFAULTS mapping for the whole process.
+    out: dict[str, Any] = {}
+    for k, v in base.items():
+        out[k] = _deep_merge(v, {}) if isinstance(v, dict) else v
     for k, v in overlay.items():
         if isinstance(v, Mapping) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
-            out[k] = v
+            out[k] = dict(v) if isinstance(v, dict) else v
     return out
 
 
@@ -295,19 +310,37 @@ def _validate_llm(llm: Any) -> None:
             f"config: llm.allow_cloud_egress is false but base_url host is {host}; "
             f"set llm.allow_cloud_egress=true to permit egress"
         )
+    # F6: api_key_env names an env var; a token in it is a misconfiguration. The
+    # message must never echo the value (S607).
+    env_name = str(llm.get("api_key_env") or "")
+    if env_name.strip() and not API_KEY_ENV_RE.match(env_name.strip()):
+        raise ConfigError(
+            "config: llm.api_key_env must name an environment variable, not contain "
+            "a key value; the value was ignored"
+        )
     if provider == "aws_bedrock":
+        # F6: a Bedrock call is cloud egress even with no base_url.
+        if not llm.get("allow_cloud_egress"):
+            raise ConfigError(
+                "config: llm.provider=aws_bedrock requires llm.allow_cloud_egress=true "
+                "(a Bedrock call leaves this machine even without llm.base_url)"
+            )
         if not str(llm.get("aws_region") or "").strip():
             raise ConfigError(
                 "config: llm.provider=aws_bedrock requires llm.aws_region "
                 "(e.g. us-east-1)"
             )
         model = str(llm.get("model") or "").strip()
+        # D19 relaxation: region-scoped inference-profile ids (us./eu./apac./global.)
+        # wrap a normal vendor prefix and are accepted.
+        if model.startswith(BEDROCK_REGION_PREFIXES):
+            model = model.split(".", 1)[1]
         if not model.startswith(BEDROCK_MODEL_PREFIXES):
             raise ConfigError(
                 f"config: llm.model={model!r} is invalid for aws_bedrock; it must start with "
-                f"an upstream provider prefix {list(BEDROCK_MODEL_PREFIXES)}. Region-prefixed "
-                f"inference-profile ids (e.g. us.anthropic.…) are not accepted here — use "
-                f'llm.provider="anthropic" with the Bedrock /anthropic URL instead.'
+                f"an upstream provider prefix {list(BEDROCK_MODEL_PREFIXES)} "
+                f"(optionally behind a region prefix {list(BEDROCK_REGION_PREFIXES)}), "
+                f'e.g. "us.anthropic.claude-sonnet-4-5".'
             )
 
 
@@ -319,8 +352,8 @@ def _url_host(url: str) -> str:
     authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
     host = authority.rsplit("@", 1)[-1]
     if host.startswith("["):  # IPv6 literal
-        return host.split("]", 1)[0] + "]"
-    return host.split(":", 1)[0]
+        return (host.split("]", 1)[0] + "]").lower()
+    return host.split(":", 1)[0].lower()
 
 
 class Config:

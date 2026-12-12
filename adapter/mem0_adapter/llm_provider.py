@@ -26,7 +26,7 @@ from typing import Any, Callable
 from mem0_adapter import local_swap
 from mem0_adapter.platforms import log_stderr
 
-from mem0_adapter.config import Config, LLM_PROVIDERS
+from mem0_adapter.config import API_KEY_ENV_RE, Config, LLM_PROVIDERS
 
 #: Vendored flat-import modules (``memory_core``), added to sys.path on demand by
 #: :func:`_redact_secrets` rather than at import time — see gap G3.
@@ -191,6 +191,14 @@ def resolve_key(cfg: Config) -> str:
     if literal:
         return literal
     env_name = str(llm.get("api_key_env") or "").strip()
+    if env_name and not API_KEY_ENV_RE.match(env_name):
+        # F6/S607: the config holds something shaped like a key, not a variable
+        # name. Ignore it; never echo the value anywhere.
+        log_stderr(
+            "mem0-companion: llm.api_key_env must name an environment variable; "
+            "the configured value was ignored (it looks like a key, not a name)."
+        )
+        env_name = ""
     if env_name:
         value = (os.environ.get(env_name) or "").strip()
         if value:
@@ -222,11 +230,19 @@ def _sampling(cfg: Config) -> dict[str, Any]:
 
 
 def _stack_base(cfg: Config | None = None) -> dict[str, Any]:
-    """The stack's own config dict, used as the template for non-stack providers."""
-    local_swap._inject_stack_path(cfg)  # noqa: SLF001 - documented stack seam
-    from mem0_local import load_config  # noqa: PLC0415 - stack import, lazy by design
+    """The provider template, resolved by ``llm.base_config`` (F6, RC-6).
 
-    return load_config()
+    Never hardcodes the stack module: ``stack_config`` resolves factory ->
+    ``<mem0_install>/config.json`` -> ``stack_topology`` (or an explicit path),
+    catching every stack-loader failure so a broken stack cannot block a
+    Bedrock/Anthropic/OpenAI build. Raises ``LLMProviderError`` only when no
+    source can produce a template.
+    """
+    from mem0_adapter import stack_config  # noqa: PLC0415 - lazy: it imports us
+
+    if cfg is None:
+        cfg = _default_cfg()
+    return stack_config.resolve_base_config(cfg)
 
 
 def build_mem0_config(base: dict[str, Any], cfg: Config) -> dict[str, Any]:
@@ -628,10 +644,7 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
     if not key and provider != "aws_bedrock":
         report["auth"] += " (no key resolved)"
     if provider == "aws_bedrock":
-        report["result"] = "warn"
-        report["reply"] = ("native bedrock probe needs boto3 and AWS credentials; "
-                           "use the /anthropic or /openai route to probe")
-        return report
+        return _bedrock_report(report, cfg)
     if not base_url:
         report.update(result="error", error_class="bad-request",
                       reply="llm.base_url is empty",
@@ -642,6 +655,43 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
 
 #: §22.11 prints these labels, not the mem0 provider names.
 _DIALECT_LABELS = {"anthropic": "anthropic-messages", "openai": "openai-chat"}
+
+
+def _bedrock_report(report: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    """F6/S615: describe the Bedrock prerequisites without sending a request.
+
+    Reports boto3 availability, the credential chain and the region. Never
+    raises — any import or SDK failure degrades to a warn line.
+    """
+    region = str(cfg.llm.get("aws_region") or "").strip()
+    report["region"] = region or "-"
+    try:
+        import boto3  # noqa: PLC0415 - optional dependency, lazy by design
+    except BaseException as exc:  # noqa: BLE001 - a broken boto3 must not crash
+        report["boto3"] = f"missing ({type(exc).__name__})"
+        report["credentials"] = "unknown"
+        report["result"] = "warn"
+        report["reply"] = ("boto3 is not importable; install it with "
+                           "'pip install boto3' in the stack venv")
+        report["remediation"] = MISSING_DEPS["aws_bedrock"]
+        return report
+    report["boto3"] = getattr(boto3, "__version__", "present")
+    try:
+        import botocore.session  # noqa: PLC0415
+
+        profile = str(cfg.llm.get("aws_profile") or "").strip() or None
+        session = (boto3.session.Session(profile_name=profile) if profile
+                   else boto3.session.Session())
+        creds = session.get_credentials()
+        resolved = creds.get_frozen_credentials() if creds else None
+        report["credentials"] = ("present" if resolved and resolved.access_key
+                                 else "not found")
+    except BaseException as exc:  # noqa: BLE001 - doctor reports, never raises
+        report["credentials"] = f"unknown ({type(exc).__name__})"
+    report["result"] = "warn"
+    report["reply"] = ("no request sent; check boto3 + the AWS credential chain "
+                       "(use the /anthropic or /openai route to probe the wire)")
+    return report
 
 
 def _stack_endpoint(cfg: Config) -> tuple[str, str]:

@@ -15,6 +15,7 @@ not about whatever happens to be in ``C:\\git\\ad-hoc\\mem0-install\\config.json
 from __future__ import annotations
 
 import copy
+import json
 import os
 import sys
 from pathlib import Path
@@ -27,7 +28,7 @@ for p in (ROOT / "adapter", ROOT / "adapter" / "core"):
         sys.path.insert(0, str(p))
 
 from mem0_adapter import llm_provider as lp
-from mem0_adapter.config import load_config
+from mem0_adapter.config import ConfigError, load_config
 
 CLOUD_ANTHROPIC = "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"
 
@@ -141,6 +142,7 @@ def test_llm_02c_aws_bedrock_section_shape(tmp_path):
     cfg = make_cfg(tmp_path, llm={
         "provider": "aws_bedrock", "model": "anthropic.claude-sonnet-4-5",
         "aws_region": "us-east-1", "aws_profile": "corp",
+        "allow_cloud_egress": True,
     })
     llm = lp.build_mem0_config(stack_base(), cfg)["llm"]
     assert llm["provider"] == "aws_bedrock"
@@ -343,3 +345,127 @@ def test_llm_16_module_imports_without_core_on_path(tmp_path, as_module):
         assert "import-ok" in proc.stdout
         # redaction still works after the lazy import
         assert "sk-abc" not in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# F6 (2026-12-11 handoff): stack-config decoupling + api_key_env validation.
+# ---------------------------------------------------------------------------
+
+
+def _write_stack_stub(root: Path, body: str) -> None:
+    (root / "mem0_local.py").write_text(body, encoding="utf-8")
+
+
+def test_f6_raising_stack_loader_still_builds_bedrock(tmp_path, monkeypatch, capsys):
+    """FIX-DESIGN F6: a stack load_config() that raises must not block Bedrock."""
+    from mem0_adapter import llm_provider, stack_config
+
+    root = tmp_path / "stack"
+    root.mkdir()
+    _write_stack_stub(root, "def load_config(*a, **kw):\n    raise RuntimeError('check_llm')\n")
+    (root / "config.json").write_text(
+        '{"vector_store": {"provider": "qdrant", "config": {"host": "127.0.0.1", "port": 6333}}}',
+        encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    cfg = make_cfg(tmp_path, llm={
+        "provider": "aws_bedrock", "model": "anthropic.claude-sonnet-4-5",
+        "aws_region": "us-east-1", "allow_cloud_egress": True})
+    monkeypatch.setattr(cfg, "mem0_install", str(root))
+    monkeypatch.setattr(cfg, "mem0_factory", "mem0_local:get_memory", raising=False)
+    stack_config._warned.clear()
+    import sys
+
+    sys.modules.pop("mem0_local", None)
+    try:
+        base = llm_provider._stack_base(cfg)  # must not raise
+        out = llm_provider.build_mem0_config(base, cfg)
+        assert out["llm"]["provider"] == "aws_bedrock"
+        assert base["vector_store"]["config"]["host"] == "127.0.0.1"
+        assert "stack load_config() failed" in capsys.readouterr().err
+    finally:
+        sys.modules.pop("mem0_local", None)
+
+
+def test_f6_sys_exit_loader_is_caught(tmp_path, monkeypatch):
+    """A loader calling sys.exit raises BaseException - still must not kill the hook."""
+    import sys
+
+    from mem0_adapter import llm_provider, stack_config
+
+    root = tmp_path / "exitstack"
+    root.mkdir()
+    _write_stack_stub(root, "import sys\ndef load_config(*a, **kw):\n    sys.exit(3)\n")
+    monkeypatch.syspath_prepend(str(root))
+    cfg = make_cfg(tmp_path, llm={"provider": "aws_bedrock",
+                                  "model": "anthropic.claude-sonnet-4-5",
+                                  "aws_region": "us-east-1",
+                                  "allow_cloud_egress": True})
+    monkeypatch.setattr(cfg, "mem0_install", str(root / "missing"))
+    monkeypatch.setattr(cfg, "mem0_factory", "mem0_local:get_memory", raising=False)
+    monkeypatch.setitem(cfg._raw, "stack_topology",
+                        {"host": "127.0.0.1", "port": 6333})
+    stack_config._warned.clear()
+    sys.modules.pop("mem0_local", None)
+    try:
+        base = llm_provider._stack_base(cfg)
+        assert base["vector_store"]["config"]["port"] == 6333
+    finally:
+        sys.modules.pop("mem0_local", None)
+
+
+@pytest.mark.parametrize("bad", ["sk-abc123def456", "m0-abcdef", "MY KEY", "1KEY"])
+def test_f6_invalid_api_key_env_rejected_without_echo(tmp_path, bad):
+    """S607/S608 unit: ConfigError names the problem, never echoes the value."""
+    from mem0_adapter.config import load_config
+
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text(
+        json.dumps({"llm": {"api_key_env": bad}}), encoding="utf-8")
+    with pytest.raises(ConfigError) as exc:
+        load_config(data_dir=data, env={})
+    assert "environment variable" in str(exc.value)
+    assert bad.strip() not in str(exc.value)
+
+
+def test_f6_resolve_key_ignores_token_shaped_name(tmp_path, monkeypatch):
+    """A config that already holds a value in api_key_env yields no key, no echo."""
+    from mem0_adapter import llm_provider
+
+    monkeypatch.setattr(llm_provider, "_keyring_key", lambda: "")
+    cfg = make_cfg(tmp_path, llm={"api_key": ""})
+    monkeypatch.setitem(cfg.llm, "api_key_env", "sk-live-token-123")
+    assert llm_provider.resolve_key(cfg) == ""
+
+
+def test_f6_base_config_none_uses_topology(tmp_path):
+    """llm.base_config=none never touches the stack; topology builds the template."""
+    from mem0_adapter import llm_provider
+
+    cfg = make_cfg(tmp_path, llm={"provider": "anthropic", "base_url": "https://api.anthropic.com",
+                                  "model": "claude-x", "allow_cloud_egress": True,
+                                  "base_config": "none"})
+    cfg._raw["stack_topology"] = {"host": "10.1.2.3", "port": 7000,
+                                  "collection": "mem0x", "embed_model": "bge", "dims": 512}
+    base = llm_provider._stack_base(cfg)
+    vs = base["vector_store"]["config"]
+    assert vs["host"] == "10.1.2.3" and vs["port"] == 7000
+    assert vs["collection_name"] == "mem0x"
+    assert base["embedder"]["config"]["model"] == "bge"
+
+
+def test_f6_base_config_explicit_path_bom_and_env(tmp_path, monkeypatch):
+    """Explicit path: utf-8-sig BOM tolerated, ${ENV} expanded, relative to data_dir."""
+    from mem0_adapter import llm_provider
+
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("S603_HOST", "10.9.8.7")
+    body = ('{"vector_store": {"provider": "qdrant", "config": '
+            '{"host": "${S603_HOST}", "port": 6333}}}')
+    (data / "base.json").write_text("\ufeff" + body, encoding="utf-8")
+    cfg = make_cfg(tmp_path, llm={"provider": "anthropic", "base_url": "https://api.anthropic.com",
+                                  "model": "claude-x", "allow_cloud_egress": True,
+                                  "base_config": "base.json"})
+    base = llm_provider._stack_base(cfg)
+    assert base["vector_store"]["config"]["host"] == "10.9.8.7"
