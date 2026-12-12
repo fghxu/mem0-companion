@@ -28,6 +28,9 @@ param(
     # The resolved path is printed by render-write and stored in install-state.json.
     [ValidateSet('auto','python','pythonw')][string]$HookPython = 'auto',
     [bool]$WarmBridge = $false,
+    # Harness identity stamped on live-captured sessions (F7). Rarely changed; the
+    # default matches the adapter's built-in default.
+    [string]$SourceAgent = 'vscode-copilot',
     [switch]$RegisterTask,
     [switch]$Force,
     [switch]$WhatIf
@@ -139,7 +142,7 @@ function Write-JsonFile($obj, $name) {
     return $p
 }
 
-$params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory }
+$params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory; source_agent = $SourceAgent }
 $paramsFile = Write-JsonFile $params 'params'
 Invoke-AdapterJson @('-m','mem0_adapter.install','write-config','--data-dir',$DataDir,'--params-file',$paramsFile)
 

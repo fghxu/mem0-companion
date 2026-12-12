@@ -27,20 +27,48 @@ def index_path(cfg) -> Path:
     return Path(cfg.data_dir) / "archive-index.db"
 
 
+_CONV_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS conv USING fts5("
+             "session_id UNINDEXED, machine UNINDEXED, origin UNINDEXED, "
+             "host UNINDEXED, workspace UNINDEXED, project UNINDEXED, "
+             "session_start UNINDEXED, archive_path UNINDEXED, "
+             "user_text, assistant_text, title UNINDEXED, tokenize='unicode61')")
+
+
 class ArchiveIndex:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, registry=None) -> None:
+        """Open the index. ``registry`` (optional) enables auto-rebuild when the
+        table schema is stale (F7: a pre-title index is dropped and rebuilt)."""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(str(self.path), timeout=30)
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA busy_timeout=30000")
-        self.con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS conv USING fts5("
-                         "session_id UNINDEXED, machine UNINDEXED, origin UNINDEXED, "
-                         "host UNINDEXED, workspace UNINDEXED, project UNINDEXED, "
-                         "session_start UNINDEXED, archive_path UNINDEXED, "
-                         "user_text, assistant_text, tokenize='unicode61')")
+        self.con.execute(_CONV_DDL)
         self.con.commit()
+        self._ensure_schema(registry)
+
+    def _ensure_schema(self, registry) -> None:
+        """A pre-F7 conv table has no ``title`` column; FTS5 cannot ALTER it, so the
+        table is dropped, recreated, and rebuilt from the registry (S706)."""
+        row = self.con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='conv'"
+        ).fetchone()
+        if row and "title" in (row["sql"] or ""):
+            return
+        try:
+            self.con.execute("DROP TABLE IF EXISTS conv")
+            self.con.execute(_CONV_DDL)
+            self.con.commit()
+        except sqlite3.Error as exc:
+            _log(f"schema recreate failed: {exc}")
+            return
+        if registry is not None:
+            try:
+                n = rebuild_into(self, registry)
+                _log(f"rebuilt archive index with title schema: {n} rows")
+            except Exception as exc:
+                _log(f"archive index rebuild failed: {exc}")
 
     def close(self) -> None:
         try:
@@ -52,15 +80,17 @@ class ArchiveIndex:
     def upsert(self, *, session_id: str, machine: str, user_text: str, assistant_text: str,
                origin: str | None = None, host: str | None = None,
                workspace: str | None = None, project: str | None = None,
-               session_start: str | None = None, archive_path: str | None = None) -> None:
+               session_start: str | None = None, archive_path: str | None = None,
+               title: str | None = None) -> None:
         """Replace this session's row (incremental re-index)."""
         self.con.execute(
             "DELETE FROM conv WHERE machine=? AND session_id=?", (machine, session_id))
         self.con.execute(
             "INSERT INTO conv(session_id, machine, origin, host, workspace, project, "
-            "session_start, archive_path, user_text, assistant_text) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "session_start, archive_path, user_text, assistant_text, title) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (session_id, machine, origin, host, workspace, project, session_start,
-             archive_path, user_text, assistant_text),
+             archive_path, user_text, assistant_text, title),
         )
         self.con.commit()
 
@@ -77,7 +107,7 @@ class ArchiveIndex:
                limit: int = 10) -> list[dict[str, Any]]:
         """BM25 search with optional scalar filters. Returns the DESIGN §14 record shape."""
         sql = ("SELECT session_id, machine, origin, host, workspace, project, session_start, "
-               "archive_path, snippet(conv, 8, '[', ']', ' ~ ', 12) AS uex, "
+               "archive_path, title, snippet(conv, 8, '[', ']', ' ~ ', 12) AS uex, "
                "snippet(conv, 9, '[', ']', ' ~ ', 12) AS aex "
                "FROM conv WHERE conv MATCH ?")
         args: list[Any] = [_fts_query(query)]
@@ -141,10 +171,11 @@ def session_text(parsed) -> tuple[str, str]:
 
 
 def index_archive(cfg, session_id: str, machine: str, archive_dir: Path,
-                  row: dict[str, Any]) -> bool:
+                  row: dict[str, Any], *, index: "ArchiveIndex | None" = None) -> bool:
     """(Re-)index one archived session from its archive (the source of truth).
 
     Called from capture step 4b after the archive append. Returns True on success.
+    ``index`` lets the auto-rebuild path reuse an already-open handle.
     """
     from mem0_adapter.parsers import get_parser
 
@@ -154,7 +185,8 @@ def index_archive(cfg, session_id: str, machine: str, archive_dir: Path,
         user_text, assistant_text = session_text(parsed)
         if not user_text and not assistant_text:
             return False
-        idx = ArchiveIndex(index_path(cfg))
+        own = index is None
+        idx = index or ArchiveIndex(index_path(cfg))
         try:
             idx.upsert(
                 session_id=session_id,
@@ -167,9 +199,11 @@ def index_archive(cfg, session_id: str, machine: str, archive_dir: Path,
                 project=row.get("project_id"),
                 session_start=row.get("session_start") or parsed.session_start,
                 archive_path=str(archive_dir),
+                title=row.get("title"),
             )
         finally:
-            idx.close()
+            if own:
+                idx.close()
         return True
     except Exception as exc:  # index is disposable; never fail a capture for it
         _log(f"index failed for {session_id}: {exc}")
@@ -184,5 +218,18 @@ def rebuild(cfg, registry) -> int:
         if not ap:
             continue
         if index_archive(cfg, row["session_id"], row["machine_id"], Path(ap), row):
+            n += 1
+    return n
+
+
+def rebuild_into(index: ArchiveIndex, registry) -> int:
+    """Full rebuild into an already-open index (used by the auto-migration path)."""
+    n = 0
+    for row in registry.list_sessions():
+        ap = row.get("archive_path")
+        if not ap:
+            continue
+        if index_archive(None, row["session_id"], row["machine_id"], Path(ap), row,
+                         index=index):
             n += 1
     return n

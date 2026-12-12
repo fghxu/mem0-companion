@@ -217,3 +217,89 @@ def test_dup_marks_roundtrip(tmp_path):
     assert reg.is_dup_marked("b") is True
     assert reg.is_dup_marked("a") is False
     reg.close()
+
+
+# ---------------------------------------------------------------- F7: title column
+
+
+def test_f7_title_migration_from_old_schema(tmp_path):
+    """A v1 DB without title/transcript_kind gains both; old rows read back null."""
+    c = cfg(tmp_path)
+    path = Path(c.registry_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE sessions("
+        "machine_id TEXT NOT NULL, session_id TEXT NOT NULL,"
+        "origin TEXT NOT NULL, source_agent TEXT NOT NULL, host TEXT,"
+        "status TEXT NOT NULL DEFAULT 'ok', parser TEXT NOT NULL,"
+        "parser_version TEXT NOT NULL, workspace_path TEXT, project_id TEXT,"
+        "repo_root TEXT, git_remote TEXT, branch TEXT,"
+        "session_start TEXT, session_end TEXT, transcript_path TEXT,"
+        "archive_path TEXT, content_hash TEXT,"
+        "cursor INTEGER NOT NULL DEFAULT 0, bytes INTEGER DEFAULT 0,"
+        "event_count INTEGER DEFAULT 0, lines_skipped INTEGER DEFAULT 0,"
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        "PRIMARY KEY(machine_id, session_id));")
+    con.execute(
+        "INSERT INTO sessions(machine_id, session_id, origin, source_agent, parser,"
+        "parser_version, created_at, updated_at) VALUES('mA','old','live','x',"
+        "'copilot-events','1','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')")
+    con.commit()
+    con.close()
+
+    reg = Registry(path)
+    try:
+        row = reg.get_session("mA", "old")
+        assert row["title"] is None
+        assert row["transcript_kind"] is None
+        reg.upsert_session("mA", "old", {"title": "t"})
+        assert reg.get_session("mA", "old")["title"] == "t"
+    finally:
+        reg.close()
+
+
+def test_f7_title_upsert_semantics(tmp_path):
+    """Absent/empty title preserves; non-empty replaces (S705)."""
+    reg = open_registry(cfg(tmp_path))
+    try:
+        upsert(reg, "mA", "s1", title="first")
+        upsert(reg, "mA", "s1")
+        assert reg.get_session("mA", "s1")["title"] == "first"
+        upsert(reg, "mA", "s1", title="")
+        assert reg.get_session("mA", "s1")["title"] == "first"
+        upsert(reg, "mA", "s1", title="second")
+        assert reg.get_session("mA", "s1")["title"] == "second"
+    finally:
+        reg.close()
+
+
+def test_f7_update_link_does_not_steal_session(tmp_path):
+    """link_memory on an existing memory_id never rewrites its session_id (S710)."""
+    reg = open_registry(cfg(tmp_path))
+    try:
+        upsert(reg, "mA", "s-origin")
+        upsert(reg, "mA", "s-other")
+        reg.link_memory("m1", "mA", "s-origin", event_range=(0, 1))
+        reg.link_memory("m1", "mA", "s-other", event_range=(5, 9))
+        row = reg.get_memory("m1")
+        assert row["session_id"] == "s-origin"
+        assert [row["event_range_start"], row["event_range_end"]] == [5, 9]
+    finally:
+        reg.close()
+
+
+def test_f7_session_for_memory_new_fields(tmp_path):
+    """session_for_memory carries source_agent/title/repo_root/branch (S708)."""
+    reg = open_registry(cfg(tmp_path))
+    try:
+        upsert(reg, "mA", "s1", source_agent="vscode-copilot", title="the title",
+               repo_root="C:\\repo", branch="main")
+        reg.link_memory("m1", "mA", "s1", event_range=(0, 2))
+        block = reg.session_for_memory("m1")
+        assert block["source_agent"] == "vscode-copilot"
+        assert block["title"] == "the title"
+        assert block["repo_root"] == "C:\\repo"
+        assert block["branch"] == "main"
+    finally:
+        reg.close()

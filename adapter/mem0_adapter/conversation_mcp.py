@@ -173,15 +173,32 @@ def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
     memory_id = _require_str(args, "memory_id")
     row = ctx.registry.session_for_memory(memory_id)
     if row is None:
-        raise ToolInputError(f"No provenance for memory {memory_id!r}.")
+        # Distinguish the reasons so the caller is never left guessing (S709/S713).
+        tomb = ctx.registry.get_tombstone(memory_id)
+        if tomb:
+            replaced = tomb.get("replaced_by")
+            raise ToolInputError(
+                f"Memory {memory_id!r} was tombstoned by dedupe"
+                + (f" (superseded by {replaced!r})." if replaced else "."))
+        if ctx.registry.is_dup_marked(memory_id):
+            raise ToolInputError(f"Memory {memory_id!r} is marked as a duplicate.")
+        raise ToolInputError(
+            f"No provenance for memory {memory_id!r} (written outside companion capture).")
+    if ctx.registry.is_dup_marked(memory_id):
+        # A dup-marked memory still has a row, but it is superseded (S713).
+        raise ToolInputError(f"Memory {memory_id!r} is marked as a duplicate.")
     return {
         "memory_id": memory_id,
         "session_id": row["session_id"],
         "machine": row["machine_id"],
         "origin": row.get("origin"),
+        "source_agent": row.get("source_agent"),
         "host": row.get("host"),
+        "title": row.get("title"),
         "workspace": row.get("workspace_path"),
         "project": row.get("project_id"),
+        "repo_root": row.get("repo_root"),
+        "branch": row.get("branch"),
         "archive_path": row.get("archive_path"),
         "session_start": row.get("session_start"),
         "session_end": row.get("session_end"),
@@ -196,6 +213,7 @@ def _session_row(r: dict[str, Any]) -> dict[str, Any]:
         "machine": r["machine_id"],
         "origin": r.get("origin"),
         "host": r.get("host"),
+        "title": r.get("title"),
         "workspace": r.get("workspace_path"),
         "project": r.get("project_id"),
         "session_start": r.get("session_start"),
@@ -223,7 +241,9 @@ class ConversationContext:
         self._own_registry = registry is None
         self.registry = registry if registry is not None else open_registry(cfg)
         self._own_index = archive_index is None
-        self.archive_index = archive_index if archive_index is not None else ai.ArchiveIndex(ai.index_path(cfg))
+        # registry enables a one-time auto-rebuild if the index predates the title column (F7).
+        self.archive_index = (archive_index if archive_index is not None
+                              else ai.ArchiveIndex(ai.index_path(cfg), registry=self.registry))
 
     def close(self) -> None:
         if self._own_registry:

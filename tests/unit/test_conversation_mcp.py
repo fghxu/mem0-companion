@@ -157,3 +157,40 @@ def test_unknown_method_and_bad_args(tmp_path):
         assert bad["result"]["isError"] is True
     finally:
         ctx.close()
+
+
+# ---------------------------------------------------------------- F7 memory_sources fields
+
+
+def test_f7_memory_sources_returns_full_fields(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        ctx.registry.upsert_session(ctx.machine_id, "s-alpha", {
+            "origin": "live", "source_agent": "vscode-copilot", "parser": "copilot-events",
+            "parser_version": "1", "title": "retry policy chat",
+            "repo_root": "C:/proj/alpha", "branch": "main", "host": "vscode",
+            "workspace_path": "C:/proj/alpha", "project_id": "projA",
+            "session_start": "2026-01-05T00:00:00Z"})
+        ctx.registry.link_memory("mem-f7", ctx.machine_id, "s-alpha", event_range=(0, 3))
+        out = mcp.call_memory_sources(ctx, {"memory_id": "mem-f7"})
+        for key in ("source_agent", "title", "workspace", "repo_root", "branch",
+                    "host", "project", "archive_path", "event_range", "sync_state"):
+            assert key in out, key
+        assert out["source_agent"] == "vscode-copilot"
+        assert out["title"] == "retry policy chat"
+        assert out["repo_root"] == "C:/proj/alpha"
+        assert out["branch"] == "main"
+        assert out["event_range"] == [0, 3]
+    finally:
+        ctx.close()
+
+
+def test_f7_memory_sources_unknown_id_message(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        with pytest.raises(mcp.ToolInputError) as exc:
+            mcp.call_memory_sources(ctx, {"memory_id": "ghost"})
+        assert "No provenance" in str(exc.value)
+        assert "outside companion capture" in str(exc.value)
+    finally:
+        ctx.close()

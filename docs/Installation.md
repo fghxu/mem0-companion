@@ -225,6 +225,14 @@ the file is missing instead of failing. The resolved path is printed by
 (`bridge.py`) instead of the cold path, and the first prompt is faster. The bridge still
 falls back to the cold path if it cannot start (`bridge_fallback`, default true).
 
+### -SourceAgent
+
+String (default `vscode-copilot`). The harness identity stamped on live-captured
+sessions (`provenance.sessions.source_agent`) and surfaced by `memory_sources`, so a
+memory can be traced back to the harness that produced it. Rarely changed; the value is
+written into `config.json` as `source_agent`. Backfill keeps the parser-derived identity
+and ignores this key.
+
 ### -RegisterTask
 
 Switch. When present, registers a logon scheduled task (`mem0-adapter-bridge`,

@@ -11,6 +11,7 @@ module never imports the networked vendored core at import time.
 """
 from __future__ import annotations
 
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -60,6 +61,36 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+TITLE_MAX_CHARS = 80
+
+
+def derive_title(parsed, hook_input: dict | None = None,
+                 fallback: str | None = None) -> str | None:
+    """Session title: first non-empty user message, whitespace-collapsed, 80 chars.
+
+    Falls back to the hook payload's ``initial_prompt``, then the caller's fallback
+    (the session id). Never raises (F7, S701-S703/S715/S716).
+    """
+    for rec in getattr(parsed, "records", None) or []:
+        if getattr(rec, "kind", None) != "user":
+            continue
+        text = str(((rec.data or {}).get("content")) or "").strip()
+        if text:
+            return re.sub(r"\s+", " ", text)[:TITLE_MAX_CHARS]
+    for cand in ((hook_input or {}).get("initial_prompt"),
+                 (hook_input or {}).get("initial_prompt_text"),
+                 fallback):
+        text = str(cand or "").strip()
+        if text:
+            return re.sub(r"\s+", " ", text)[:TITLE_MAX_CHARS]
+    return None
+
+
+def live_source_agent(cfg) -> str:
+    """Configured harness identity for live capture (F7, S714)."""
+    return str(getattr(cfg, "source_agent", "") or "").strip() or "vscode-copilot"
+
+
 # ----------------------------------------------------------------- transcript location
 
 
@@ -88,7 +119,7 @@ def resolve_transcript(cfg, session_id: str, hook_input: dict | None,
 
 def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -> dict[str, Any]:
     md: dict[str, Any] = {
-        "source_agent": row.get("source_agent") or "copilot-harness",
+        "source_agent": row.get("source_agent") or live_source_agent(cfg),
         "host": parsed.host or "unknown",
         "session_id": row["session_id"],
         "workspace_path": parsed.workspace_path,
@@ -183,8 +214,9 @@ def capture_session(
             if row is None:
                 registry.upsert_session(
                     cfg.machine_id, session_id,
-                    {"origin": origin, "source_agent": "copilot-harness",
+                    {"origin": origin, "source_agent": live_source_agent(cfg),
                      "parser": parser_name, "parser_version": "1",
+                     "title": derive_title(None, hook_input, session_id),
                      "status": "missing-transcript"},
                 )
             else:
@@ -216,7 +248,7 @@ def capture_session(
                 session_id,
                 {
                     "origin": origin,
-                    "source_agent": "copilot-harness",
+                    "source_agent": live_source_agent(cfg),
                     "host": parsed.host,
                     "parser": parsed.parser,
                     "parser_version": parsed.parser_version,
@@ -228,6 +260,7 @@ def capture_session(
                     "session_start": parsed.session_start,
                     "transcript_path": str(transcript),
                     "transcript_kind": ref.kind,
+                    "title": derive_title(parsed, hook_input, session_id),
                     "status": "suspect" if parsed.suspect else "ok",
                 },
             )
@@ -334,14 +367,18 @@ def capture_session(
                 _log(f"add() failed for {session_id}: {detail}")
                 return {"status": "error", "reason": f"add-failed: {reason}: {exc}"}
             for item in res.get("results", []):
-                if item.get("event") == "ADD" and item.get("id"):
-                    memory_ids.append(item["id"])
-                    new_memories.append({"id": item["id"], "text": item.get("memory") or ""})
+                event = item.get("event")
+                if event in ("ADD", "UPDATE") and item.get("id"):
+                    # UPDATE links extend the provenance range of a memory born in an
+                    # earlier session; link_memory never rewrites that session_id (S710).
                     registry.link_memory(
                         item["id"], cfg.machine_id, session_id,
                         event_range=list(event_range),
                         text_hash=item.get("hash"),
                     )
+                if event == "ADD" and item.get("id"):
+                    memory_ids.append(item["id"])
+                    new_memories.append({"id": item["id"], "text": item.get("memory") or ""})
 
         # 7. advance cursor (only now that extraction succeeded)
         registry.advance_cursor(

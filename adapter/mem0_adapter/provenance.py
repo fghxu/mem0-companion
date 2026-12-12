@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   workspace_path TEXT, project_id TEXT, repo_root TEXT, git_remote TEXT, branch TEXT,
   session_start TEXT, session_end TEXT,
   transcript_path TEXT, transcript_kind TEXT, archive_path TEXT,
+  title TEXT,
   content_hash TEXT, cursor INTEGER NOT NULL DEFAULT 0, bytes INTEGER DEFAULT 0,
   event_count INTEGER DEFAULT 0, lines_skipped INTEGER DEFAULT 0,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -53,6 +54,7 @@ SESSION_COLUMNS = (
     "origin", "source_agent", "host", "status", "parser", "parser_version",
     "workspace_path", "project_id", "repo_root", "git_remote", "branch",
     "session_start", "session_end", "transcript_path", "transcript_kind", "archive_path",
+    "title",
     "content_hash",
 )
 CURSOR_COLUMNS = ("cursor", "bytes", "event_count", "lines_skipped")
@@ -83,6 +85,7 @@ class Registry:
         every upsert would fail.
         """
         self._ensure_column("sessions", "transcript_kind", "TEXT")
+        self._ensure_column("sessions", "title", "TEXT")
 
     def _ensure_column(self, table: str, column: str, declaration: str) -> None:
         cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
@@ -109,6 +112,12 @@ class Registry:
         now = _now_iso()
         existing = self.get_session(machine, session_id)
         values = {c: meta.get(c, (existing or {}).get(c)) for c in SESSION_COLUMNS}
+        # An absent or empty title preserves the existing one (S705); a non-empty
+        # value replaces it.
+        if meta.get("title"):
+            values["title"] = meta["title"]
+        else:
+            values["title"] = (existing or {}).get("title")
         for key in ("origin", "source_agent", "parser", "parser_version"):
             if values.get(key) is None:
                 raise ValueError(f"registry: session field {key!r} is required")
@@ -186,6 +195,8 @@ class Registry:
         end = event_range[1] if event_range and len(event_range) > 1 else None
         now = _now_iso()
         self.con.execute(
+            # session_id is deliberately NOT in the DO UPDATE set: an UPDATE of a
+            # memory born in an earlier session must not steal its provenance (S710).
             "INSERT INTO memories(memory_id, machine_id, session_id, event_range_start, "
             "event_range_end, text_hash, sync_state, created_at, updated_at) "
             "VALUES(?,?,?,?,?,?,?,?,?) "
@@ -226,7 +237,8 @@ class Registry:
     def session_for_memory(self, memory_id: str) -> dict | None:
         row = self.con.execute(
             "SELECT m.*, s.archive_path, s.session_start, s.session_end, s.origin, "
-            "s.workspace_path, s.project_id, s.host, s.parser, s.parser_version "
+            "s.workspace_path, s.project_id, s.host, s.parser, s.parser_version, "
+            "s.source_agent, s.title, s.repo_root, s.branch "
             "FROM memories m JOIN sessions s "
             "ON s.machine_id=m.machine_id AND s.session_id=m.session_id "
             "LEFT JOIN tombstones t ON t.memory_id=m.memory_id "

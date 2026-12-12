@@ -2335,3 +2335,485 @@ def test_s615b_doctor_bedrock_weird_import_error(isolated_env, cfg, monkeypatch)
     monkeypatch.setattr(builtins, "__import__", weird)
     report = llm_provider.doctor(cfg)
     assert report["result"] == "warn"
+
+
+# --------------------------------------------------------------------- F7: provenance/title
+
+
+def _parsed_with_user_messages(*texts):
+    from types import SimpleNamespace
+
+    records = []
+    for t in texts:
+        records.append(SimpleNamespace(kind="user", data={"content": t}))
+    return SimpleNamespace(records=records)
+
+
+@pytest.mark.p1
+def test_s701_title_derivation_first_user_message(cfg):
+    """S701: first non-empty user message, whitespace-collapsed, capped at 80 chars."""
+    from mem0_adapter.capture import derive_title
+
+    parsed = _parsed_with_user_messages("", "hello\tworld\nagain", "second")
+    assert derive_title(parsed) == "hello world again"
+    # exactly 80 / 81 boundary
+    t80 = "a" * 80
+    t81 = "b" * 81
+    assert derive_title(_parsed_with_user_messages(t80)) == t80
+    assert derive_title(_parsed_with_user_messages(t81)) == "b" * 80
+    # tabs/newlines collapse to single spaces
+    assert derive_title(_parsed_with_user_messages("x \t\n  y")) == "x y"
+
+
+@pytest.mark.p1
+def test_s702_title_fallback_initial_prompt_then_session_id(cfg):
+    """S702: no user message -> initial_prompt, then the session id."""
+    from mem0_adapter.capture import derive_title
+
+    empty = SimpleNamespace(records=[])
+    assert derive_title(empty, {"initial_prompt": "  kick off the  job "}, "sid-1") == "kick off the job"
+    assert derive_title(empty, {"initial_prompt": ""}, "sid-1") == "sid-1"
+    assert derive_title(empty, None, "sid-2") == "sid-2"
+    assert derive_title(None, None, None) is None
+
+
+@pytest.mark.p1
+def test_s703_first_user_message_empty_second_becomes_title(cfg):
+    """S703: leading empty user messages are skipped; all-empty -> fallback."""
+    from mem0_adapter.capture import derive_title
+
+    parsed = _parsed_with_user_messages("", "   ", "real ask")
+    assert derive_title(parsed, None, "sid") == "real ask"
+    all_empty = _parsed_with_user_messages("", "  ")
+    assert derive_title(all_empty, None, "sid") == "sid"
+
+
+@pytest.mark.p1
+def test_s704_registry_migration_adds_title(isolated_env, cfg):
+    """S704: an old DB (no title, no transcript_kind) gains both; rows keep working."""
+    from mem0_adapter.provenance import Registry
+
+    path = Path(cfg.registry_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE sessions("
+        "machine_id TEXT NOT NULL, session_id TEXT NOT NULL,"
+        "origin TEXT NOT NULL, source_agent TEXT NOT NULL, host TEXT,"
+        "status TEXT NOT NULL DEFAULT 'ok', parser TEXT NOT NULL,"
+        "parser_version TEXT NOT NULL, workspace_path TEXT, project_id TEXT,"
+        "repo_root TEXT, git_remote TEXT, branch TEXT,"
+        "session_start TEXT, session_end TEXT, transcript_path TEXT,"
+        "archive_path TEXT, content_hash TEXT,"
+        "cursor INTEGER NOT NULL DEFAULT 0, bytes INTEGER DEFAULT 0,"
+        "event_count INTEGER DEFAULT 0, lines_skipped INTEGER DEFAULT 0,"
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL,"
+        "PRIMARY KEY(machine_id, session_id));"
+    )
+    con.execute(
+        "INSERT INTO sessions(machine_id, session_id, origin, source_agent, parser,"
+        "parser_version, created_at, updated_at) VALUES('m1','old-sess','live','x',"
+        "'copilot-events','1','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')")
+    con.commit()
+    con.close()
+
+    reg = Registry(path)
+    try:
+        row = reg.get_session("m1", "old-sess")
+        assert row is not None and row["title"] is None
+        reg.upsert_session("m1", "old-sess", {"title": "backfilled title"})
+        assert reg.get_session("m1", "old-sess")["title"] == "backfilled title"
+        reg.upsert_session("m1", "new-sess", {"origin": "live", "source_agent": "y",
+                                              "parser": "copilot-events",
+                                              "parser_version": "1", "title": "t"})
+        assert reg.get_session("m1", "new-sess")["title"] == "t"
+    finally:
+        reg.close()
+
+
+@pytest.mark.p1
+def test_s705_upsert_preserves_title(isolated_env, cfg):
+    """S705: upsert without title (or with "") keeps the existing title."""
+    from mem0_adapter.provenance import Registry
+
+    reg = Registry(Path(cfg.registry_path))
+    try:
+        reg.upsert_session("m1", "s1", {"origin": "live", "source_agent": "a",
+                                        "parser": "copilot-events", "parser_version": "1",
+                                        "title": "keep me"})
+        reg.upsert_session("m1", "s1", {"origin": "live", "source_agent": "a",
+                                        "parser": "copilot-events", "parser_version": "1"})
+        assert reg.get_session("m1", "s1")["title"] == "keep me"
+        reg.upsert_session("m1", "s1", {"origin": "live", "source_agent": "a",
+                                        "parser": "copilot-events", "parser_version": "1",
+                                        "title": ""})
+        assert reg.get_session("m1", "s1")["title"] == "keep me"
+        reg.upsert_session("m1", "s1", {"origin": "live", "source_agent": "a",
+                                        "parser": "copilot-events", "parser_version": "1",
+                                        "title": "new title"})
+        assert reg.get_session("m1", "s1")["title"] == "new title"
+    finally:
+        reg.close()
+
+
+@pytest.mark.p1
+def test_s706_archive_index_old_schema_rebuilt(isolated_env, cfg, session_state, db):
+    """S706: a pre-title conv table is dropped, recreated with title, and rebuilt."""
+    from mem0_adapter import archive_index as ai
+    from mem0_adapter.provenance import Registry
+
+    data = Path(cfg.data_dir)
+    # A registry row pointing at a real archive dir with content.
+    session_state(SID, [("user", "alpha deploy notes"), ("assistant", "beta noted")])
+    arc = data / "archive" / SID
+    arc.mkdir(parents=True, exist_ok=True)
+    src = isolated_env / ".copilot" / "session-state" / SID / "events.jsonl"
+    (arc / "events.jsonl").write_text(src.read_text("utf-8"), encoding="utf-8")
+    reg = Registry(Path(cfg.registry_path))
+    try:
+        reg.upsert_session(cfg.machine_id, SID, {"origin": "live", "source_agent": "a",
+                                                 "parser": "copilot-events",
+                                                 "parser_version": "1", "title": "alpha deploy notes"})
+        reg.set_archive_path(cfg.machine_id, SID, str(arc))
+        # Old-schema index: no title column.
+        idx_path = ai.index_path(cfg)
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(idx_path)
+        con.execute("CREATE VIRTUAL TABLE conv USING fts5("
+                    "session_id UNINDEXED, machine UNINDEXED, origin UNINDEXED, "
+                    "host UNINDEXED, workspace UNINDEXED, project UNINDEXED, "
+                    "session_start UNINDEXED, archive_path UNINDEXED, "
+                    "user_text, assistant_text, tokenize='unicode61')")
+        con.execute("INSERT INTO conv(session_id, machine, user_text, assistant_text) "
+                    "VALUES('junk','m','stale row','stale')")
+        con.commit()
+        con.close()
+
+        idx = ai.ArchiveIndex(idx_path, registry=reg)
+        try:
+            assert idx.count() >= 1
+            hits = idx.search("deploy", machine=cfg.machine_id)
+            assert hits and hits[0]["session_id"] == SID
+            assert hits[0]["title"] == "alpha deploy notes"
+            assert all(r["session_id"] != "junk" for r in hits)
+        finally:
+            idx.close()
+    finally:
+        reg.close()
+
+
+@pytest.mark.p1
+def test_s707_search_and_list_include_title(isolated_env, cfg, launched, no_autoflush,
+                                            fake_memory, session_state):
+    """S707: conversation_search/list results carry title; unicode titles survive."""
+    from mem0_adapter import dispatcher
+    from mem0_adapter.conversation_mcp import ConversationContext, call_conversation_list, \
+        call_conversation_search
+
+    title_sid = "t-ttle-0000-0000-000000000000"
+    session_state(title_sid, [("user", "café 部署 — remember the release freeze"),
+                              ("assistant", "noted the freeze")])
+    dispatcher.run("user-prompt", camel_prompt(sid=title_sid,
+                                               prompt="café 部署 — remember the release freeze"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(sid=title_sid), cfg=cfg, reason="pre-compact")
+    handoff = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff) == 0
+
+    ctx = ConversationContext(cfg)
+    try:
+        res = call_conversation_search(ctx, {"query": "freeze"})
+        assert res["count"] >= 1
+        assert res["results"][0]["title"] == "café 部署 — remember the release freeze"
+        lst = call_conversation_list(ctx, {})
+        row = [s for s in lst["sessions"] if s["session_id"] == title_sid]
+        assert row and row[0]["title"] == "café 部署 — remember the release freeze"
+    finally:
+        ctx.close()
+
+
+@pytest.mark.p1
+def test_s708_memory_sources_full_fields(isolated_env, cfg, launched, no_autoflush,
+                                         fake_memory, session_state, db):
+    """S708: memory_sources returns the full provenance field set."""
+    from mem0_adapter import dispatcher
+    from mem0_adapter.conversation_mcp import ConversationContext, call_memory_sources
+
+    session_state(SID, [("user", "the staging key rotates Fridays"),
+                        ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="the staging key rotates Fridays"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff) == 0
+    mems = db(Path(cfg.data_dir) / "provenance.db",
+              "SELECT memory_id FROM memories WHERE session_id = ?", (SID,))
+    assert mems
+
+    ctx = ConversationContext(cfg)
+    try:
+        out = call_memory_sources(ctx, {"memory_id": mems[0]["memory_id"]})
+        for key in ("source_agent", "title", "workspace", "repo_root", "branch",
+                    "host", "project", "archive_path", "event_range", "sync_state"):
+            assert key in out, key
+        assert out["title"] == "the staging key rotates Fridays"
+        assert out["source_agent"] == "vscode-copilot"
+        assert out["archive_path"]  # capture archived the session
+    finally:
+        ctx.close()
+
+
+@pytest.mark.p1
+def test_s709_unknown_memory_clear_error(isolated_env, cfg):
+    """S709: unknown id -> clear "No provenance" error, no fabricated fields."""
+    from mem0_adapter.conversation_mcp import ConversationContext, ToolInputError, \
+        call_memory_sources
+
+    ctx = ConversationContext(cfg)
+    try:
+        with pytest.raises(ToolInputError) as exc:
+            call_memory_sources(ctx, {"memory_id": "nope-1"})
+        assert "No provenance" in str(exc.value)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.p1
+def test_s710_update_links_without_steal(isolated_env, cfg, launched, no_autoflush,
+                                         db, session_state):
+    """S710: an UPDATE result links the id but never steals the original session."""
+    from mem0_adapter import dispatcher
+    from mem0_adapter.conversation_mcp import ConversationContext, call_memory_sources
+    from mem0_adapter.provenance import Registry
+
+    class UpdateFake:
+        """Second flush returns UPDATE for a memory born in the first session."""
+
+        def __init__(self):
+            self.calls = 0
+            self.n = 0
+
+        def add(self, messages, *, user_id=None, run_id=None, metadata=None,
+                prompt=None, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                self.n += 1
+                return {"results": [{"id": "mem-old", "event": "ADD",
+                                     "memory": messages[0]["content"]}]}
+            return {"results": [{"id": "mem-old", "event": "UPDATE",
+                                 "memory": "consolidated"}]}
+
+    fake = UpdateFake()
+    import mem0_adapter.llm_provider as lp
+    import mem0_adapter.local_swap as swp
+
+    lp_memory, swp_memory = lp.memory, swp.memory
+    lp.memory = lambda cfg=None: fake
+    swp.memory = lambda cfg=None: fake
+    try:
+        sid2 = "sess-two-0000-0000-000000000000"
+        session_state(SID, [("user", "first fact"), ("assistant", "ok")])
+        dispatcher.run("user-prompt", camel_prompt(prompt="first fact"),
+                       cfg=cfg, search_fn=SearchSpy())
+        dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+        h1 = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+        assert run_worker(h1) == 0
+
+        session_state(sid2, [("user", "first fact restated"), ("assistant", "ok")])
+        dispatcher.run("user-prompt", camel_prompt(sid=sid2, prompt="first fact restated"),
+                       cfg=cfg, search_fn=SearchSpy())
+        dispatcher.run("flush", camel_prompt(sid=sid2), cfg=cfg, reason="pre-compact")
+        h2 = sorted((Path(cfg.data_dir) / "pending").glob("*.json"))[-1]
+        assert run_worker(h2) == 0
+
+        rows = db(Path(cfg.data_dir) / "provenance.db",
+                  "SELECT session_id, event_range_start, event_range_end FROM memories "
+                  "WHERE memory_id='mem-old'")
+        assert len(rows) == 1
+        assert rows[0]["session_id"] == SID  # no steal (S710)
+        assert rows[0]["event_range_end"] >= 1  # range extended by the UPDATE
+
+        ctx = ConversationContext(cfg)
+        try:
+            out = call_memory_sources(ctx, {"memory_id": "mem-old"})
+            assert out["session_id"] == SID
+        finally:
+            ctx.close()
+    finally:
+        lp.memory, swp.memory = lp_memory, swp_memory
+
+
+@pytest.mark.p1
+def test_s711_add_only_result_unchanged(isolated_env, cfg, launched, no_autoflush, db,
+                                        fake_memory, session_state):
+    """S711: pure ADD behaviour is unchanged; memory_ids counts ADDs only."""
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "plain add fact"), ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="plain add fact"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3", "SELECT status FROM flushes")
+    assert rows[0]["status"] == "semantic-succeeded"
+    mems = db(Path(cfg.data_dir) / "provenance.db",
+              "SELECT memory_id, session_id FROM memories")
+    assert mems and all(m["session_id"] == SID for m in mems)
+
+
+@pytest.mark.p2
+def test_s712_dedupe_merge_survivor_keeps_both_ranges(isolated_env, cfg):
+    """S712: the survivor keeps both event ranges; the loser is tombstoned."""
+    from mem0_adapter import dedupe as dedupe_mod
+    from mem0_adapter.provenance import Registry
+
+    reg = Registry(Path(cfg.registry_path))
+    try:
+        reg.upsert_session(cfg.machine_id, "sA", {"origin": "live", "source_agent": "a",
+                                                  "parser": "copilot-events", "parser_version": "1"})
+        reg.upsert_session(cfg.machine_id, "sB", {"origin": "live", "source_agent": "a",
+                                                  "parser": "copilot-events", "parser_version": "1"})
+        reg.link_memory("old-mem", cfg.machine_id, "sA", event_range=[0, 2])
+        reg.link_memory("new-mem", cfg.machine_id, "sB", event_range=[5, 9])
+        con = sqlite3.connect(Path(cfg.registry_path))
+        con.execute("UPDATE memories SET created_at='2026-01-01T00:00:00+00:00' "
+                    "WHERE memory_id='old-mem'")
+        con.execute("UPDATE memories SET created_at='2026-01-02T00:00:00+00:00' "
+                    "WHERE memory_id='new-mem'")
+        con.commit()
+        con.close()
+
+        class Searcher:
+            def search_similar(self, text, *, filters=None, limit=10, threshold=0.0):
+                return [{"id": "old-mem", "score": 0.95, "memory": "old text",
+                         "created_at": "2026-01-01T00:00:00+00:00"}]
+
+        class Mem:
+            def update(self, mid, *, text):
+                pass
+
+            def delete(self, mid):
+                pass
+
+        monkey_dedupe_cfg = SimpleNamespace(dedupe=90,
+                                            dedupe_similarity_threshold=None)
+        stats = dedupe_mod.run_post_pass(monkey_dedupe_cfg, reg,
+                                         new_memories=[{"id": "new-mem", "text": "new text"}],
+                                         searcher=Searcher(), mem=Mem(),
+                                         user_id="smoke", project_id=None)
+        assert stats["merged"] == 1
+        surv = reg.get_memory("old-mem")
+        assert [surv["event_range_start"], surv["event_range_end"]] == [0, 9]
+        assert reg.session_for_memory("new-mem") is None
+        assert reg.get_tombstone("new-mem") is not None
+    finally:
+        reg.close()
+
+
+@pytest.mark.p1
+def test_s713_tombstoned_memory_sources_refuses(isolated_env, cfg):
+    """S713: tombstoned/dup memories refuse memory_sources with a clear reason."""
+    from mem0_adapter.conversation_mcp import ConversationContext, ToolInputError, \
+        call_memory_sources
+    from mem0_adapter.provenance import Registry
+
+    reg = Registry(Path(cfg.registry_path))
+    try:
+        reg.upsert_session(cfg.machine_id, "sT", {"origin": "live", "source_agent": "a",
+                                                  "parser": "copilot-events", "parser_version": "1"})
+        reg.link_memory("gone-mem", cfg.machine_id, "sT", event_range=[0, 1])
+        reg.link_memory("dup-mem", cfg.machine_id, "sT", event_range=[2, 3])
+        reg.tombstone("gone-mem", reason="dedupe-merge", replaced_by="surv")
+        reg.mark_dup("dup-mem", dup_of="surv", similarity=0.9)
+        assert reg.session_for_memory("gone-mem") is None
+
+        ctx = ConversationContext(cfg)
+        try:
+            with pytest.raises(ToolInputError) as exc:
+                call_memory_sources(ctx, {"memory_id": "gone-mem"})
+            assert "tombstoned" in str(exc.value) and "surv" in str(exc.value)
+            with pytest.raises(ToolInputError) as exc2:
+                call_memory_sources(ctx, {"memory_id": "dup-mem"})
+            assert "duplicate" in str(exc2.value)
+        finally:
+            ctx.close()
+    finally:
+        reg.close()
+
+
+@pytest.mark.p1
+def test_s714_source_agent_config_wins(isolated_env, monkeypatch, launched, no_autoflush,
+                                       fake_memory, session_state, db):
+    """S714: configured source_agent wins; empty falls back to vscode-copilot."""
+    from mem0_adapter import dispatcher
+    from mem0_adapter.config import load_config
+
+    data = isolated_env / "data714"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "config.json").write_text(json.dumps({"source_agent": "custom-harness"}),
+                                      encoding="utf-8")
+    c = load_config(data_dir=data, env={"MEM0_USER_ID": "smoke"})
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(c.data_dir))
+    session_state(SID, [("user", "source agent fact"), ("assistant", "ok")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="source agent fact"),
+                   cfg=c, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=c, reason="pre-compact")
+    handoff = list((Path(c.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff) == 0
+    rows = db(Path(c.data_dir) / "provenance.db",
+              "SELECT source_agent FROM sessions WHERE session_id=?", (SID,))
+    assert rows[0]["source_agent"] == "custom-harness"
+
+    # Empty config value -> default identity, never an empty string.
+    data2 = isolated_env / "data714b"
+    data2.mkdir(parents=True, exist_ok=True)
+    (data2 / "config.json").write_text(json.dumps({"source_agent": ""}), encoding="utf-8")
+    c2 = load_config(data_dir=data2, env={"MEM0_USER_ID": "smoke"})
+    assert c2.source_agent == "vscode-copilot"
+    from mem0_adapter.capture import live_source_agent
+
+    assert live_source_agent(c2) == "vscode-copilot"
+    assert live_source_agent(SimpleNamespace(source_agent=None)) == "vscode-copilot"
+
+
+@pytest.mark.p1
+def test_s715_missing_transcript_row_gets_title(isolated_env, cfg, db):
+    """S715: missing-transcript rows still carry a title (from initial_prompt/sid)."""
+    from mem0_adapter import capture
+
+    res = capture.capture_session("ghost715", reason="smoke", cfg=cfg,
+                                  hook_input={"initial_prompt": "kickoff  prompt"})
+    assert res == {"status": "error", "reason": "missing-transcript"}
+    rows = db(Path(cfg.data_dir) / "provenance.db",
+              "SELECT title, status FROM sessions WHERE session_id='ghost715'")
+    assert rows[0]["status"] == "missing-transcript"
+    assert rows[0]["title"] == "kickoff prompt"
+
+    res2 = capture.capture_session("ghost715b", reason="smoke", cfg=cfg, hook_input={})
+    assert res2 == {"status": "error", "reason": "missing-transcript"}
+    rows2 = db(Path(cfg.data_dir) / "provenance.db",
+               "SELECT title FROM sessions WHERE session_id='ghost715b'")
+    assert rows2[0]["title"] == "ghost715b"
+
+
+@pytest.mark.p2
+def test_s716_title_json_round_trip(isolated_env, cfg):
+    """S716: newline/emoji/CJK titles survive the registry round-trip."""
+    from mem0_adapter.provenance import Registry
+
+    reg = Registry(Path(cfg.registry_path))
+    try:
+        title = "ship 🚀 部署 done"  # emoji + CJK; newlines collapse before storage
+        reg.upsert_session("m1", "sJ", {"origin": "live", "source_agent": "a",
+                                        "parser": "copilot-events", "parser_version": "1",
+                                        "title": title})
+        assert reg.get_session("m1", "sJ")["title"] == title
+        long = "x" * 200
+        reg.upsert_session("m1", "sK", {"origin": "live", "source_agent": "a",
+                                        "parser": "copilot-events", "parser_version": "1",
+                                        "title": long})
+        assert reg.get_session("m1", "sK")["title"] == long
+    finally:
+        reg.close()
+

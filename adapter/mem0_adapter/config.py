@@ -111,6 +111,9 @@ DEFAULTS: dict[str, Any] = {
     "backfill": {"batch_size": 1, "llm_concurrency": 1},
     "eval": {"question_files": ["mini.jsonl", "full-50.jsonl"]},
     "machine_id": "",  # resolved from the registry `machines` row on first use
+    # Harness identity stamped on live-captured sessions (F7, S714). Backfill keeps
+    # the parser-derived value; this key only governs the live capture path.
+    "source_agent": "vscode-copilot",
 }
 
 # Domains that must fail loud when a loaded value violates them (DESIGN §16).
@@ -366,6 +369,7 @@ class Config:
         self.config_path: Path = data_dir / "config.json"
         self.registry_path: Path = Path(raw["registry_path"])
         self.machine_id: str = raw["machine_id"]
+        self.source_agent: str = str(raw.get("source_agent") or "vscode-copilot")
         self.mem0_install: str = raw["mem0_install"]
         self.python_exe: str = raw["python_exe"]
         self.mem0_factory: str = raw["mem0_factory"]

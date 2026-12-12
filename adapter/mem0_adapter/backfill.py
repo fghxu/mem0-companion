@@ -28,7 +28,7 @@ from mem0_adapter import CAPTURE_VERSION
 from mem0_adapter import archive as archive_mod
 from mem0_adapter import normalizer
 from mem0_adapter import platforms
-from mem0_adapter.capture import INSTRUCTIONS, build_metadata
+from mem0_adapter.capture import INSTRUCTIONS, build_metadata, derive_title
 from mem0_adapter.parsers import get_parser
 
 DEFAULT_PARSER = "copilot-events"
@@ -225,6 +225,7 @@ def backfill_session(cfg, item: dict, *, mem, searcher, registry, infer: bool = 
         "session_start": parsed.session_start,
         "session_end": None,
         "transcript_path": item["transcript_path"],
+        "title": derive_title(parsed, None, sid),
         "status": "suspect" if parsed.suspect else "ok",
     })
 
@@ -262,11 +263,14 @@ def backfill_session(cfg, item: dict, *, mem, searcher, registry, infer: bool = 
         res = mem.add(batch, user_id=cfg.user_id, run_id=sid, metadata=md,
                       prompt=INSTRUCTIONS, infer=infer)
         for it in res.get("results", []):
-            if it.get("event") == "ADD" and it.get("id"):
-                memory_ids.append(it["id"])
-                new_memories.append({"id": it["id"], "text": it.get("memory") or ""})
+            event = it.get("event")
+            if event in ("ADD", "UPDATE") and it.get("id"):
+                # link_memory never rewrites an existing row's session_id (S710).
                 registry.link_memory(it["id"], machine, sid,
                                      event_range=list(event_range), text_hash=it.get("hash"))
+            if event == "ADD" and it.get("id"):
+                memory_ids.append(it["id"])
+                new_memories.append({"id": it["id"], "text": it.get("memory") or ""})
 
     if new_memories:
         try:
