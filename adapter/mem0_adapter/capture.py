@@ -204,6 +204,10 @@ def capture_session(
         )
         if parsed.new_offset == cursor and not new_checkpoint:
             return {"status": "nothing-to-flush"}
+        if parsed.new_offset < cursor:
+            # The transcript was truncated/rotated under the cursor: the parser
+            # restarted from byte 0, so the archive range must start there too.
+            cursor = 0
 
         # 2. ensure registry row exists (create from parsed session.start if absent)
         if row is None:

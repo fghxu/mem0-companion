@@ -406,6 +406,8 @@ def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any =
         result["status"].startswith("semantic") or result["status"] == "nothing-to-flush",
         item_count=result.get("memory_count", 0),
     )
+    # Surface the packet id so the flush worker can echo it in its result JSON.
+    result = {**result, "packet_id": packet_id}
     return result
 
 

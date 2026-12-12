@@ -76,6 +76,59 @@ def no_autoflush(monkeypatch):
     monkeypatch.setenv("MEM0_CODE_AUTO_FLUSH", "false")
 
 
+def run_worker(path):
+    """Drive the flush worker in-process on one handoff (SMOKE §0.4)."""
+    import sys
+
+    import flush_worker
+
+    argv = list(sys.argv)
+    sys.argv = ["flush_worker.py", str(path)]
+    try:
+        return flush_worker.main()
+    finally:
+        sys.argv = argv
+
+
+def pending(cfg):
+    """Names of everything in the pending dir (sorted; [] when absent)."""
+    d = Path(cfg.data_dir) / "pending"
+    return sorted(p.name for p in d.glob("*")) if d.is_dir() else []
+
+
+def write_handoff(cfg, name, text):
+    d = Path(cfg.data_dir) / "pending"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / name
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def make_prepared(cfg, sid, *, age_seconds=None, cwd=None):
+    """Create one prepared packet directly (simulates a crashed worker)."""
+    from datetime import datetime, timedelta, timezone
+
+    import memory_core
+
+    store = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
+    try:
+        repo = store.repo_for_session(sid, str(cwd or Path.cwd()))
+        store.record_event(repo, sid, "user_prompt", {"prompt": "orphan note"})
+        packet_id, _ = store.prepare_flush(repo, sid, "pre-compact")
+    finally:
+        store.close()
+    if age_seconds is not None:
+        old = (datetime.now(timezone.utc) - timedelta(seconds=age_seconds)).isoformat()
+        con = sqlite3.connect(Path(cfg.data_dir) / "evidence.sqlite3")
+        try:
+            con.execute("UPDATE flushes SET updated_at = ? WHERE packet_id = ?",
+                        (old, packet_id))
+            con.commit()
+        finally:
+            con.close()
+    return packet_id, repo.identity
+
+
 # --------------------------------------------------------------------- S101-S104
 
 
@@ -135,21 +188,22 @@ def test_s103_camel_stop(isolated_env, cfg, launched, no_autoflush, db):
 
 @pytest.mark.p0
 def test_s104_camel_flush(isolated_env, cfg, launched, no_autoflush, db):
-    """S104: camelCase flush --reason pre-compact prepares under sid; pending has both spellings."""
+    """S104 (F3-updated): camelCase flush enqueues only; pending has both spellings."""
     from mem0_adapter import dispatcher
 
     dispatcher.run("user-prompt", camel_prompt(prompt="context about to compact"),
                    cfg=cfg, search_fn=SearchSpy())
     dispatcher.run("flush", camel_prompt(prompt="context about to compact"),
                    cfg=cfg, reason="pre-compact")
+    # F3 single writer: the dispatcher never prepares a packet (S304).
     rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
               "SELECT session_id, reason, status FROM flushes")
-    assert [(r["session_id"], r["reason"], r["status"]) for r in rows] == [
-        (SID, "pre-compact", "prepared")]
+    assert rows == []
     pending = list((Path(cfg.data_dir) / "pending").glob("*.json"))
     assert len(pending) == 1
     handoff = json.loads(pending[0].read_text("utf-8"))
     assert handoff["reason"] == "pre-compact"
+    assert handoff["session_id"] == SID
     # the pending payload carries BOTH the snake alias and the original camel key
     assert handoff["hook_input"]["session_id"] == SID
     assert handoff["hook_input"]["sessionId"] == SID
@@ -631,19 +685,33 @@ def test_s208_worker_child_sees_the_same_data_dir(isolated_env, run_hook, sessio
 
 @pytest.mark.p1
 def test_s209_two_sessions_one_data_dir_no_cross_flush(isolated_env, cfg, launched,
-                                                       no_autoflush, db):
-    """S209: interleaved sessions share one data dir; a flush never spans sessions."""
+                                                       no_autoflush, db, fake_memory,
+                                                       session_state):
+    """S209: interleaved sessions share one data dir; a flush never spans sessions.
+
+    F3 lifecycle: the dispatcher only enqueues (no packet until the worker runs);
+    the worker's packet covers session A only.
+    """
     from mem0_adapter import dispatcher
 
     for sid in ("A", "B", "A", "B"):
+        session_state(sid, [("user", f"note {sid}"), ("assistant", "noted")])
         dispatcher.run("user-prompt", camel_prompt(sid=sid, prompt=f"note {sid}"),
                        cfg=cfg, search_fn=SearchSpy())
     dispatcher.run("flush", camel_prompt(sid="A"), cfg=cfg, reason="pre-compact")
     rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
               "SELECT session_id, flush_id FROM events ORDER BY id")
     assert [r["session_id"] for r in rows] == ["A", "B", "A", "B"]
-    flushed = [r["session_id"] for r in rows if r["flush_id"]]
-    assert flushed and set(flushed) == {"A"}
+    # enqueue-only: no packet and no tagged events before the worker runs
+    assert db(Path(cfg.data_dir) / "evidence.sqlite3", "SELECT * FROM flushes") == []
+    assert not [r for r in rows if r["flush_id"]]
+    handoffs = list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert len(handoffs) == 1 and launched == handoffs
+
+    assert run_worker(handoffs[0]) == 0
+    flushed = db(Path(cfg.data_dir) / "evidence.sqlite3",
+                 "SELECT session_id FROM events WHERE flush_id IS NOT NULL")
+    assert flushed and {r["session_id"] for r in flushed} == {"A"}
     packets = db(Path(cfg.data_dir) / "evidence.sqlite3",
                  "SELECT session_id, event_start, event_end FROM flushes")
     assert len(packets) == 1 and packets[0]["session_id"] == "A"
@@ -775,3 +843,635 @@ def test_s216b_missing_env_var_is_contained(isolated_env, run_hook):
                     env_extra={"MEM0_CODE_DATA_DIR": r"%MEM0_DEFINITELY_UNSET%\sub"})
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == b""
+
+
+# --------------------------------------------------------------------- S301-S328 (F3)
+
+
+@pytest.mark.p0
+def test_s301_flush_empty_store(isolated_env, cfg, launched, no_autoflush, db):
+    """S301: flush with no evidence at all -> no pending, no packet, exit 0."""
+    from mem0_adapter import dispatcher
+
+    assert dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact") is None
+    assert pending(cfg) == []
+    assert launched == []
+    assert db(Path(cfg.data_dir) / "evidence.sqlite3", "SELECT * FROM flushes") == []
+
+
+@pytest.mark.p0
+def test_s302_two_pre_compact_flushes_one_handoff(isolated_env, cfg, launched,
+                                                  no_autoflush, db):
+    """S302: two pre-compact flushes for one session -> exactly one handoff."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("user-prompt", camel_prompt(prompt="context before compaction"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    assert len(pending(cfg)) == 1
+    assert len(launched) == 1
+
+
+@pytest.mark.p1
+def test_s303_pre_compact_then_session_end(isolated_env, cfg, launched, no_autoflush, db):
+    """S303: different reasons -> two handoffs; session-end waits for inflight."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("user-prompt", camel_prompt(prompt="context before compaction"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    dispatcher.run("flush", camel_stop(), cfg=cfg, reason="session-end")
+    names = pending(cfg)
+    assert len(names) == 2
+    waits = []
+    for name in names:
+        payload = json.loads((Path(cfg.data_dir) / "pending" / name).read_text("utf-8"))
+        waits.append((payload["reason"], payload["wait_for_inflight"]))
+    assert ("pre-compact", False) in waits
+    assert ("session-end", True) in waits
+
+
+@pytest.mark.p0
+def test_s304_dispatcher_never_writes_flushes(isolated_env, cfg, launched,
+                                             no_autoflush, db):
+    """S304: the dispatcher is enqueue-only; flushes stays empty until the worker."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("user-prompt", camel_prompt(prompt="context before compaction"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    assert len(launched) == 1
+    assert db(Path(cfg.data_dir) / "evidence.sqlite3", "SELECT * FROM flushes") == []
+
+
+@pytest.mark.p0
+def test_s305_worker_success_terminal(isolated_env, cfg, launched, no_autoflush, db,
+                                      fake_memory, session_state):
+    """S305: worker success -> terminal status, pending deleted, archive + memory."""
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                        ("assistant", "noted the deploy window")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoffs = list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert len(handoffs) == 1
+
+    assert run_worker(handoffs[0]) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status FROM flushes")
+    assert [r["status"] for r in rows] == ["semantic-succeeded"]
+    assert pending(cfg) == []
+    assert len(fake_memory.calls) >= 1
+    assert (Path(cfg.data_dir) / "archive").is_dir()
+    mems = db(Path(cfg.data_dir) / "provenance.db",
+              "SELECT memory_id FROM memories WHERE session_id = ?", (SID,))
+    assert mems and all(m["memory_id"] for m in mems)
+
+
+@pytest.mark.p0
+def test_s306_worker_llm_error_retains_handoff(isolated_env, cfg, launched,
+                                               no_autoflush, db, fake_memory,
+                                               session_state):
+    """S306: LLM error -> status=error, attempts=1, handoff retained for retry."""
+    from mem0_adapter import dispatcher
+
+    fake_memory.fail = True
+    session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                        ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoffs = list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert run_worker(handoffs[0]) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status, attempts FROM flushes")
+    assert [r["status"] for r in rows] == ["error"]
+    assert rows[0]["attempts"] == 1
+    # non-terminal and not a .running file: the handoff is kept for a retry
+    assert handoffs[0].is_file()
+
+
+@pytest.mark.p0
+def test_s307_five_errors_then_gave_up(isolated_env, cfg, launched, no_autoflush, db,
+                                       fake_memory, session_state):
+    """S307: five failed attempts -> gave-up, events released, sixth run extracts."""
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                        ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+
+    fake_memory.fail = True
+    for expected in range(1, 6):
+        assert run_worker(handoff) == 0
+        rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+                  "SELECT status, attempts FROM flushes")
+        assert len(rows) == 1, rows
+        assert rows[0]["status"] == "error"
+        assert rows[0]["attempts"] == expected
+
+    fake_memory.fail = False
+    assert run_worker(handoff) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status, attempts FROM flushes")
+    assert len(rows) == 1
+    assert rows[0]["status"] == "semantic-succeeded"
+    assert len(fake_memory.calls) >= 1
+    tagged = db(Path(cfg.data_dir) / "evidence.sqlite3",
+                "SELECT COUNT(*) AS c FROM events WHERE flush_id IS NOT NULL")
+    assert tagged[0]["c"] >= 1
+
+
+@pytest.mark.p0
+@pytest.mark.parametrize("age,reaped", [(700, True), (590, False)])
+def test_s308_stale_prepared_reaped_at_session_start(isolated_env, cfg, launched,
+                                                     no_autoflush, db, age, reaped):
+    """S308: prepared older than the threshold (boundary ±1 s) is reaped or kept."""
+    from mem0_adapter import dispatcher
+
+    packet_id, _repo = make_prepared(cfg, "orphan", age_seconds=age)
+    dispatcher.run("session-start", camel_start(sid="orphan"), cfg=cfg)
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status, error, attempts FROM flushes WHERE packet_id = ?",
+              (packet_id,))
+    assert len(rows) == 1
+    if reaped:
+        assert rows[0]["status"] == "error"
+        assert rows[0]["error"] == "orphaned-handoff"
+        assert rows[0]["attempts"] == 1
+        # events released -> the next flush sees work and enqueues
+        dispatcher.run("flush", camel_prompt(sid="orphan"), cfg=cfg,
+                       reason="pre-compact")
+        assert len(launched) == 1
+    else:
+        assert rows[0]["status"] == "prepared"
+        # session-start recorded a new event, so the flush enqueues; the worker
+        # must reuse the still-prepared packet instead of creating a second one.
+        dispatcher.run("flush", camel_prompt(sid="orphan"), cfg=cfg,
+                       reason="pre-compact")
+        assert len(launched) == 1
+        assert run_worker(launched[0]) == 0
+        rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+                  "SELECT packet_id FROM flushes")
+        assert [r["packet_id"] for r in rows] == [packet_id]
+
+
+@pytest.mark.p1
+def test_s309_stale_prepared_with_fresh_running_not_reaped(isolated_env, cfg, launched,
+                                                           no_autoflush, db):
+    """S309: a fresh .running heartbeat means a live worker: never reap its packet."""
+    from mem0_adapter import dispatcher
+
+    packet_id, repo_id = make_prepared(cfg, "live", age_seconds=700)
+    write_handoff(cfg, "live.running", json.dumps({
+        "hook_input": camel_prompt(sid="live"), "reason": "pre-compact",
+        "session_id": "live", "repo_id": repo_id,
+    }))
+    dispatcher.run("session-start", camel_start(sid="live"), cfg=cfg)
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status FROM flushes WHERE packet_id = ?", (packet_id,))
+    assert rows[0]["status"] == "prepared"
+    assert (Path(cfg.data_dir) / "pending" / "live.running").is_file()
+
+
+@pytest.mark.p1
+def test_s310_stale_running_recovered(isolated_env, cfg, launched, no_autoflush, db):
+    """S310: .running older than STALE_RUNNING_SECONDS reverts to .json and retries."""
+    import time as _time
+
+    from mem0_adapter import dispatcher
+
+    write_handoff(cfg, "dead.running", json.dumps({
+        "hook_input": camel_prompt(sid="dead"), "reason": "pre-compact",
+        "session_id": "dead",
+    }))
+    old = _time.time() - 600
+    os.utime(Path(cfg.data_dir) / "pending" / "dead.running", (old, old))
+    dispatcher.run("session-start", camel_start(sid="dead"), cfg=cfg)
+    pend = Path(cfg.data_dir) / "pending"
+    assert (pend / "dead.json").is_file()
+    assert not (pend / "dead.running").exists()
+    assert [p.name for p in launched] == ["dead.json"]
+
+
+@pytest.mark.p0
+def test_s311_handoff_without_session_id_discarded(isolated_env, cfg, db, capsys):
+    """S311: no session id anywhere -> one terminal line, file deleted, exit 0."""
+    p = write_handoff(cfg, "legacy.json",
+                      json.dumps({"hook_input": {"sessionId": SID},
+                                  "reason": "pre-compact"}))
+    assert run_worker(p) == 0
+    out = capsys.readouterr().out
+    assert '"discarded"' in out and "no-session-id" in out
+    assert '"payload_keys"' in out and "sessionId" in out
+    assert not p.exists()
+    assert db(Path(cfg.data_dir) / "evidence.sqlite3", "SELECT * FROM flushes") == []
+
+
+@pytest.mark.p1
+@pytest.mark.parametrize("raw", ["", '{"hook_input": '])
+def test_s312_corrupt_handoff_discarded(isolated_env, cfg, db, capsys, raw):
+    """S312: corrupt handoff JSON -> one terminal line, deleted, no retry loop."""
+    p = write_handoff(cfg, "corrupt.json", raw)
+    assert run_worker(p) == 0
+    out = capsys.readouterr().out
+    assert '"discarded"' in out and "unreadable-handoff" in out
+    assert not p.exists()
+
+
+@pytest.mark.p2
+def test_s313_stray_tmp_ignored_by_recovery(isolated_env, cfg, launched, no_autoflush):
+    """S313: a leftover .tmp is never treated as work."""
+    from mem0_adapter import dispatcher
+
+    write_handoff(cfg, "stray.tmp", "{}")
+    tmp = Path(cfg.data_dir) / "pending" / "stray.tmp"
+    old = __import__("time").time() - 60
+    os.utime(tmp, (old, old))
+    dispatcher.run("session-start", camel_start(), cfg=cfg)
+    assert tmp.is_file()
+    assert [p.name for p in launched] == []
+
+
+@pytest.mark.p2
+def test_s314_handoff_older_than_seven_days_deleted(isolated_env, cfg, launched,
+                                                    no_autoflush):
+    """S314: recovery deletes a handoff past the 7-day expiry without launching."""
+    import time as _time
+
+    from mem0_adapter import dispatcher
+
+    p = write_handoff(cfg, "ancient.json", json.dumps(
+        {"hook_input": camel_prompt(sid="old"), "reason": "pre-compact"}))
+    old = _time.time() - 8 * 24 * 60 * 60
+    os.utime(p, (old, old))
+    dispatcher.run("session-start", camel_start(sid="old"), cfg=cfg)
+    assert not p.exists()
+    assert launched == []
+
+
+@pytest.mark.p0
+def test_s315_two_dispatchers_race_one_file(isolated_env, cfg, launched, no_autoflush):
+    """S315: two concurrent enqueues for one triple leave exactly one handoff."""
+    import threading
+
+    import memory_core
+    from mem0_adapter import handoff
+
+    store = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
+    try:
+        repo = store.repo_for_session("race", str(Path.cwd()))
+    finally:
+        store.close()
+    payload = camel_prompt(sid="race", prompt="racing flush")
+    barrier = threading.Barrier(2)
+    results: list = []
+
+    def worker():
+        barrier.wait()
+        results.append(handoff.enqueue(payload, "pre-compact", repo, "race"))
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(pending(cfg)) == 1
+    assert len(launched) == 1
+    assert [r for r in results if r is not None] == [launched[0]]
+
+
+@pytest.mark.p1
+def test_s316_session_end_waits_for_inflight(isolated_env, cfg, launched, no_autoflush,
+                                             db, fake_memory, session_state,
+                                             monkeypatch):
+    """S316: session-end with an inflight packet waits (0 s here) and reuses it."""
+    monkeypatch.setenv("MEM0_CODE_EXTRACTION_WAIT_SECONDS", "0")
+    session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                        ("assistant", "noted")])
+    packet_id, _repo = make_prepared(cfg, SID)
+    # handoff payloads on disk are already canonicalized by the dispatcher
+    hook = {"session_id": SID, "hook_event_name": "stop", "stop_hook_active": False,
+            "last_assistant_message": "done", "cwd": str(Path.cwd())}
+    p = write_handoff(cfg, "wait.json", json.dumps({
+        "hook_input": hook, "reason": "session-end",
+        "wait_for_inflight": True, "session_id": SID,
+    }))
+    assert run_worker(p) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT packet_id, status FROM flushes")
+    assert [r["packet_id"] for r in rows] == [packet_id]  # reused, not duplicated
+    assert rows[0]["status"] == "semantic-succeeded"
+    assert len(fake_memory.calls) == 1
+    assert not p.exists()
+
+
+@pytest.mark.p1
+def test_s317_missing_transcript_not_stuck_prepared(isolated_env, cfg, launched,
+                                                    no_autoflush, db):
+    """S317: no transcript anywhere -> error recorded, never a stuck prepared."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("user-prompt",
+                   camel_prompt(sid="noT", prompt="nothing behind this event"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(sid="noT"), cfg=cfg, reason="pre-compact")
+    handoff_p = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff_p) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status, error FROM flushes")
+    assert [r["status"] for r in rows] == ["error"]
+    assert rows[0]["error"] == "missing-transcript"
+    assert not [r for r in rows if r["status"] == "prepared"]
+
+
+@pytest.mark.p1
+def test_s318_transcript_grows_after_handoff(isolated_env, cfg, launched, no_autoflush,
+                                             db, fake_memory, session_state,
+                                             monkeypatch):
+    """S318: first pass nothing-to-flush; the delayed retry extracts the new bytes."""
+    import flush_worker
+
+    from mem0_adapter import dispatcher
+
+    events_path = session_state(SID, [("user", "first note"),
+                                      ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="first note"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    first = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(first) == 0  # cursor now at EOF
+
+    # new evidence event + a handoff; the transcript grows during the retry delay
+    dispatcher.run("user-prompt", camel_prompt(prompt="second note"),
+                   cfg=cfg, search_fn=SearchSpy())
+    late = write_handoff(cfg, "late.json", json.dumps({
+        "hook_input": {"session_id": SID, "hook_event_name": "sessionStart",
+                       "prompt": "second note", "cwd": str(Path.cwd())},
+        "reason": "pre-compact"}))
+
+    def fake_sleep(_secs):
+        with events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "assistant.message",
+                                 "timestamp": "2026-12-11T00:10:00Z",
+                                 "data": {"content": "late arriving note"}}) + "\n")
+
+    monkeypatch.setattr(flush_worker.time, "sleep", fake_sleep)
+    assert run_worker(late) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status FROM flushes ORDER BY created_at")
+    assert rows[-1]["status"] == "semantic-succeeded"
+    assert any("late arriving" in text for text in fake_memory.seen)
+    assert not late.exists()
+
+
+@pytest.mark.p0
+def test_s319_replay_same_handoff_twice(isolated_env, cfg, launched, no_autoflush, db,
+                                        fake_memory, session_state):
+    """S319: replaying a completed handoff is a no-op; no duplicate memories."""
+    import shutil
+
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                        ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff_p = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    copy = handoff_p.with_name("replay.json")
+    shutil.copyfile(handoff_p, copy)
+
+    assert run_worker(handoff_p) == 0
+    calls_after_first = fake_memory.n
+    assert calls_after_first >= 1
+
+    assert run_worker(copy) == 0
+    assert fake_memory.n == calls_after_first  # nothing re-extracted
+    assert len(fake_memory.calls) >= 1
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status FROM flushes")
+    assert [r["status"] for r in rows] == ["semantic-succeeded"]
+    assert not copy.exists()
+
+
+@pytest.mark.p1
+def test_s320_crash_before_cursor_advance_no_duplicates(isolated_env, cfg, launched,
+                                                        no_autoflush, db, fake_memory,
+                                                        session_state):
+    """S320: re-extraction after a lost cursor advance dedupes by text hash."""
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                        ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff_p = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff_p) == 0
+    first = fake_memory.n
+    assert first >= 1
+
+    # simulate the crash: the cursor never persisted, so the bytes re-extract
+    con = sqlite3.connect(Path(cfg.data_dir) / "provenance.db")
+    try:
+        con.execute("UPDATE sessions SET cursor = 0")
+        con.commit()
+    finally:
+        con.close()
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    replay = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(replay) == 0
+    assert fake_memory.n == first  # FakeMemory dedupe by exact text: no duplicates
+
+
+@pytest.mark.p2
+def test_s321_cwd_change_keeps_pinned_repo(isolated_env, cfg, launched, no_autoflush,
+                                           db, fake_memory, session_state):
+    """S321: a cwd change between events never moves the session to another repo."""
+    from mem0_adapter import dispatcher
+
+    repo_a = isolated_env / "repo-a"
+    repo_b = isolated_env / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    session_state("sw", [("user", "note in repo a"), ("assistant", "noted")],
+                  cwd=repo_a)
+    dispatcher.run("user-prompt",
+                   camel_prompt(sid="sw", prompt="note in repo a", cwd=str(repo_a)),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(sid="sw", cwd=str(repo_b)),
+                   cfg=cfg, reason="pre-compact")
+    handoff_p = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff_p) == 0
+    ev = db(Path(cfg.data_dir) / "evidence.sqlite3",
+            "SELECT DISTINCT repo_id FROM events WHERE session_id = 'sw'")
+    fl = db(Path(cfg.data_dir) / "evidence.sqlite3",
+            "SELECT DISTINCT repo_id FROM flushes WHERE session_id = 'sw'")
+    assert [r["repo_id"] for r in ev] == [fl[0]["repo_id"]]
+
+
+@pytest.mark.p1
+def test_s322_flush_unknown_session_terminal_log_only(isolated_env, cfg, launched,
+                                                      no_autoflush):
+    """S322: flush without a session id -> no handoff, one terminal log line."""
+    from mem0_adapter import dispatcher
+
+    payload = {"hookEventName": "sessionStart", "prompt": "legacy flush"}
+    assert dispatcher.run("flush", payload, cfg=cfg, reason="pre-compact") is None
+    assert pending(cfg) == []
+    assert launched == []
+    log = (Path(cfg.data_dir) / "plugin-errors.log").read_text("utf-8")
+    assert "flush without session id" in log
+
+
+@pytest.mark.p3
+def test_s323_invalid_stale_seconds_falls_back(isolated_env, cfg, launched,
+                                               no_autoflush, db, monkeypatch):
+    """S323: an invalid MEM0_CODE_STALE_FLUSH_SECONDS falls back to 600."""
+    from mem0_adapter import dispatcher
+
+    monkeypatch.setenv("MEM0_CODE_STALE_FLUSH_SECONDS", "abc")
+    packet_id, _repo = make_prepared(cfg, "fb", age_seconds=700)
+    dispatcher.run("session-start", camel_start(sid="fb"), cfg=cfg)
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status FROM flushes WHERE packet_id = ?", (packet_id,))
+    assert rows[0]["status"] == "error"  # 700 > 600 -> reaped with the fallback
+
+
+@pytest.mark.p2
+def test_s324_handoff_write_denied_contained(isolated_env, cfg, launched, no_autoflush):
+    """S324: pending replaced by a file -> hook exits 0, error logged, no partial."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("user-prompt", camel_prompt(prompt="context before compaction"),
+                   cfg=cfg, search_fn=SearchSpy())
+    pend = Path(cfg.data_dir) / "pending"
+    pend.parent.mkdir(parents=True, exist_ok=True)
+    pend.write_text("blocked", encoding="utf-8")
+
+    assert dispatcher.run("flush", camel_prompt(), cfg=cfg,
+                          reason="pre-compact") is None
+    assert pend.read_text("utf-8") == "blocked"
+    assert launched == []
+    assert (Path(cfg.data_dir) / "plugin-errors.log").is_file()
+
+
+@pytest.mark.p1
+def test_s325_payload_without_cwd_uses_pinned_repo(isolated_env, cfg, launched,
+                                                   no_autoflush, db, fake_memory,
+                                                   session_state):
+    """S325: no cwd in the payload -> dispatcher and worker agree on the pinned repo."""
+    from mem0_adapter import dispatcher
+
+    repo_a = isolated_env / "repo-a"
+    repo_a.mkdir()
+    session_state("nc", [("user", "note in repo a"), ("assistant", "noted")],
+                  cwd=repo_a)
+    first = camel_prompt(sid="nc", prompt="note in repo a")
+    first["cwd"] = str(repo_a)
+    dispatcher.run("user-prompt", first, cfg=cfg, search_fn=SearchSpy())
+    second = camel_prompt(sid="nc")
+    second.pop("cwd")
+    dispatcher.run("flush", second, cfg=cfg, reason="pre-compact")
+    handoff_p = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff_p) == 0
+    ev = db(Path(cfg.data_dir) / "evidence.sqlite3",
+            "SELECT DISTINCT repo_id FROM events WHERE session_id = 'nc'")
+    fl = db(Path(cfg.data_dir) / "evidence.sqlite3",
+            "SELECT DISTINCT repo_id FROM flushes WHERE session_id = 'nc'")
+    assert [r["repo_id"] for r in ev] == [fl[0]["repo_id"]]
+
+
+@pytest.mark.p1
+def test_s326_concurrent_writers_no_lock_errors(isolated_env, cfg):
+    """S326: ten concurrent hook writers on the WAL store lose nothing."""
+    import threading
+
+    import memory_core
+
+    errors: list = []
+
+    def writer(i: int) -> None:
+        try:
+            store = memory_core.EvidenceStore(
+                Path(cfg.data_dir) / "evidence.sqlite3")
+            try:
+                repo = store.repo_for_session(f"t{i}", str(Path.cwd()))
+                store.record_event(repo, f"t{i}", "user_prompt", {"prompt": f"p{i}"})
+            finally:
+                store.close()
+        except Exception as exc:  # noqa: BLE001 - the assertion below reports them
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    con = sqlite3.connect(Path(cfg.data_dir) / "evidence.sqlite3")
+    try:
+        (count,) = con.execute("SELECT COUNT(*) FROM events").fetchone()
+    finally:
+        con.close()
+    assert count == 10
+
+
+@pytest.mark.p1
+def test_s327_transcript_rotated_under_cursor(isolated_env, cfg, launched, no_autoflush,
+                                              db, fake_memory, session_state):
+    """S327: transcript truncated to 0 then regrown -> restart from 0, no crash."""
+    from mem0_adapter import dispatcher
+
+    events_path = session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                                      ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    assert run_worker(list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]) == 0
+
+    events_path.write_text("", encoding="utf-8")  # rotated away
+    session_state(SID, [("user", "note after rotation"), ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="note after rotation"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    replay = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(replay) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status FROM flushes ORDER BY created_at")
+    assert rows[-1]["status"] in {"semantic-succeeded", "nothing-to-flush"}
+
+
+@pytest.mark.p2
+def test_s328_mostly_malformed_transcript_suspect(isolated_env, cfg, launched,
+                                                  no_autoflush, db, fake_memory,
+                                                  session_state):
+    """S328: >50% malformed lines -> session marked suspect, valid subset extracted."""
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "the deploy window is 02:00 UTC"),
+                        ("assistant", "noted")])
+    events_path = isolated_env / ".copilot" / "session-state" / SID / "events.jsonl"
+    with events_path.open("a", encoding="utf-8") as fh:
+        for _ in range(12):
+            fh.write("this is not json at all\n")
+    dispatcher.run("user-prompt", camel_prompt(prompt="the deploy window is 02:00 UTC"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff_p = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff_p) == 0
+    rows = db(Path(cfg.data_dir) / "evidence.sqlite3",
+              "SELECT status FROM flushes")
+    assert rows[-1]["status"] == "semantic-succeeded"
+    sess = db(Path(cfg.data_dir) / "provenance.db",
+              "SELECT status FROM sessions WHERE session_id = ?", (SID,))
+    assert sess[0]["status"] == "suspect"

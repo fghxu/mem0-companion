@@ -811,6 +811,13 @@ class EvidenceStore:
                     "UPDATE flushes SET status = 'gave-up', updated_at = ? WHERE packet_id = ?",
                     (utc_now(), existing["packet_id"]),
                 )
+                # A gave-up packet must not keep its events: they would never be
+                # selected again (silent loss). Re-selecting is safe because
+                # extraction is transcript-cursor-gated.
+                self.conn.execute(
+                    "UPDATE events SET flush_id = NULL WHERE flush_id = ?",
+                    (existing["packet_id"],),
+                )
                 telemetry.record(
                     "flush",
                     repo=repo,

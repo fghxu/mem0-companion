@@ -35,6 +35,7 @@ import hook_runner
 import memory_core
 from memory_core import bounded
 
+from mem0_adapter import handoff
 from mem0_adapter import recall as _recall
 from mem0_adapter import trigger
 from mem0_adapter.config import load_config_safe
@@ -209,6 +210,7 @@ def run(action: str, payload: dict, *, cfg, store=None,
         dialect = sniff_dialect(payload)
 
         if action == "session-start":
+            handoff.reconcile(store)  # F3 stale reaper (S308)
             hook_runner.recover_pending_handoffs()
             memory_core.record_session_start(store, payload)
             return None
@@ -223,12 +225,21 @@ def run(action: str, payload: dict, *, cfg, store=None,
             return None
 
         if action == "flush":
-            repo = store.repo_for_session(session_id, payload.get("cwd"))
+            # F3: enqueue-only. The dispatcher never prepares a packet — the
+            # detached worker is the single writer of the flushes table (S304),
+            # which removes the "prepared forever" wedge (RC-3).
+            if session_id == "unknown-session":
+                # S322: a flush without a session id can never succeed; log a
+                # terminal line instead of handing off a doomed worker.
+                _log_failure(cfg, RuntimeError(f"flush without session id ({reason})"))
+                return None
             if reason == "session-end":
                 hook_runner.default_record_stop(store, payload)
-            if (not store.has_inflight_flush(repo.identity, session_id)
-                    and store.prepare_flush(repo, session_id, reason) is not None):
-                hook_runner.hand_off_flush(payload, reason)
+            repo = store.repo_for_session(session_id, payload.get("cwd"))
+            handoff.reconcile(store)
+            if not store.has_unflushed_events(repo.identity, session_id):
+                return None
+            handoff.enqueue(payload, reason, repo, session_id)
             return None
 
         return None
