@@ -35,6 +35,7 @@ import hook_runner
 import memory_core
 from memory_core import bounded
 
+from mem0_adapter import autoschedule
 from mem0_adapter import handoff
 from mem0_adapter import recall as _recall
 from mem0_adapter import trigger
@@ -237,8 +238,9 @@ def run(action: str, payload: dict, *, cfg, store=None,
 
         if action == "stop":
             repo, sid = hook_runner.default_record_stop(store, payload)
-            if not hook_runner.schedule_periodic_checkpoint(store, payload, repo, sid):
-                hook_runner.schedule_idle_flush(store, payload, repo, sid)
+            # F5: adapter scheduling — provider validity, not the legacy cloud
+            # api_key(); same ordering and kill switch as the vendored core.
+            autoschedule.schedule_after_stop(cfg, store, payload, repo, sid)
             return None
 
         if action in ("flush", "session-end"):

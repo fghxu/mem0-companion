@@ -89,13 +89,15 @@ def _running_is_fresh(session_id: str, repo_id: str) -> bool:
     return False
 
 
-def enqueue(payload: dict, reason: str, repo: Any, session_id: str) -> Path | None:
+def enqueue(payload: dict, reason: str, repo: Any, session_id: str,
+            *, delay_seconds: float = 0) -> Path | None:
     """Write (at most) one handoff for this (cwd, session, reason) and launch it.
 
     Returns the handoff path when a worker was launched, else None (already
     queued or a worker is already running it). A write failure is swallowed —
     hooks must exit 0 (DESIGN §19) — and never leaves a partial ``.json``
-    because the write goes to a unique ``.tmp`` first (S324).
+    because the write goes to a unique ``.tmp`` first (S324). ``delay_seconds``
+    (F5 idle path) makes the worker sleep before flushing.
     """
     directory = pending_dir()
     directory.mkdir(parents=True, exist_ok=True)
@@ -124,6 +126,9 @@ def enqueue(payload: dict, reason: str, repo: Any, session_id: str) -> Path | No
         "session_id": session_id,
         "repo_id": getattr(repo, "identity", "") or "",
     }
+    if delay_seconds and delay_seconds > 0:
+        # F5 idle path: the worker sleeps delay_seconds before flushing.
+        handoff_payload["delay_seconds"] = float(delay_seconds)
     # Exclusive create: two dispatchers racing the same triple leave exactly
     # one file (S315). A write failure (S324) never leaves a partial .json.
     try:

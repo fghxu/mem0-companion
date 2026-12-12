@@ -221,6 +221,14 @@ event** (the old code rendered both spellings — R-HST-01 forbids it), (b) `pla
   — the guard's real job is catching a test that leaked its temp path into a config.
   Snapshots are `(path, mtime_ns, size)` (not content hashes): `~/.copilot` is ~153 MB.
 
+- **D43 (2026-12-11)** — F5 autoschedule: FIX-DESIGN says the idle-path stack TCP
+  probe is "optional", so it ships **off** behind `MEM0_CODE_STACK_PROBE`
+  (`1/true/yes/on`). A down stack then degrades exactly as before F5 — the worker
+  reports the real connection error and requeues/attempts handle it — instead of
+  silently dropping idle flushes. Enabling the probe is the opt-in that trades that
+  visibility for "no flush" when the endpoint is cold. The probe never runs on the
+  periodic path and is cached 60 s (3 s budget) per design.
+
 ## Build steps (DESIGN §20)
 
 | # | Step | Status |

@@ -384,3 +384,87 @@ def test_f4_session_end_without_work_queues_nothing(cfg, store, monkeypatch):
     monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: launched.append(p) or True)
     assert dispatcher.run("session-end", _camel(), cfg=cfg, store=store) is None
     assert launched == []
+
+
+# ---------------------------------------------------------------- F5 autoschedule
+
+
+def _f5_env(monkeypatch):
+    """Neutral F5 env: no cloud key, kill switch open, probe off, default delay."""
+    from mem0_adapter import autoschedule
+
+    monkeypatch.delenv("MEM0_API_KEY", raising=False)
+    monkeypatch.delenv("MEM0_CODE_AUTO_FLUSH", raising=False)
+    monkeypatch.delenv("MEM0_CODE_STACK_PROBE", raising=False)
+    monkeypatch.delenv("MEM0_CODE_IDLE_FLUSH_SECONDS", raising=False)
+    autoschedule._logged.clear()
+    autoschedule._probe_cache.clear()
+
+
+def test_f5_stop_schedules_without_api_key(cfg, store, monkeypatch):
+    """RC-5: with no MEM0_API_KEY and local_swap NOT applied, stop still queues idle."""
+    _f5_env(monkeypatch)
+    launched = []
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: launched.append(p) or True)
+    dispatcher.run("stop", _camel(lastAssistantMessage="wrap up"), cfg=cfg, store=store)
+    assert len(launched) == 1
+    body = json.loads(Path(launched[0]).read_text(encoding="utf-8"))
+    assert body["reason"] == "idle"
+    assert body["delay_seconds"] == 300
+
+
+def test_f5_kill_switch_suppresses_scheduling(cfg, store, monkeypatch):
+    _f5_env(monkeypatch)
+    monkeypatch.setenv("MEM0_CODE_AUTO_FLUSH", "false")
+    launched = []
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: launched.append(p) or True)
+    dispatcher.run("stop", _camel(lastAssistantMessage="wrap up"), cfg=cfg, store=store)
+    assert launched == []
+
+
+def test_f5_provider_error_logs_one_line(cfg, store, monkeypatch):
+    _f5_env(monkeypatch)
+    # Reassign, don't mutate: cfg.llm aliases the shared DEFAULTS["llm"] dict.
+    cfg.llm = {**cfg.llm, "base_url": "not-a-url"}
+    launched = []
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: launched.append(p) or True)
+    dispatcher.run("stop", _camel(lastAssistantMessage="one"), cfg=cfg, store=store)
+    dispatcher.run("stop", _camel(lastAssistantMessage="two"), cfg=cfg, store=store)
+    assert launched == []
+    log = Path(cfg.data_dir) / "plugin-errors.log"
+    lines = [ln for ln in log.read_text(encoding="utf-8").splitlines()
+             if "auto-flush disabled" in ln]
+    assert len(lines) == 1
+
+
+def test_f5_idle_seconds_falls_back_on_bad_values(monkeypatch):
+    from mem0_adapter import autoschedule
+
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "abc")
+    assert autoschedule.idle_flush_seconds() == 300
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "-5")
+    assert autoschedule.idle_flush_seconds() == 300
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "0")
+    assert autoschedule.idle_flush_seconds() == 0
+
+
+def test_f5_stack_probe_cached(monkeypatch):
+    from mem0_adapter import autoschedule
+
+    autoschedule._probe_cache.clear()
+    calls = []
+
+    def fake_probe(host, port, timeout=3.0):
+        calls.append((host, port))
+        return False
+
+    class Cfg:
+        data_dir = "."
+        llm = {}
+
+    monkeypatch.setattr(autoschedule, "_tcp_probe", fake_probe)
+    monkeypatch.setattr(autoschedule, "_stack_endpoint",
+                        lambda cfg: ("http://127.0.0.1:3030/v1", "m"))
+    assert autoschedule.stack_up(Cfg()) is False
+    assert autoschedule.stack_up(Cfg()) is False
+    assert len(calls) == 1

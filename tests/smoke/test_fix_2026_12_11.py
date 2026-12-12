@@ -10,10 +10,13 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+import memory_core
 
 pytestmark = [pytest.mark.smoke]
 
@@ -1697,3 +1700,201 @@ def isol_env_mcp(root):
     p = root / "mcp.json"
     p.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
     return p
+
+
+# --------------------------------------------------------------- F5 scheduling
+
+
+@pytest.mark.p1
+def test_s501_stop_schedules_without_api_key(isolated_env, cfg, launched,
+                                             db, session_state, monkeypatch):
+    """S501: no cloud api_key, local_swap not applied -> stop still schedules."""
+    import hook_runner
+
+    from mem0_adapter import dispatcher
+
+    monkeypatch.setattr(hook_runner, "api_key", lambda: "")
+    monkeypatch.setattr("memory_core.api_key", lambda: "")
+    dispatcher.run("stop", camel_stop(), cfg=cfg)
+    names = pending(cfg)
+    assert len(names) == 1
+    handoff_body = json.loads(
+        (Path(cfg.data_dir) / "pending" / names[0]).read_text(encoding="utf-8"))
+    assert handoff_body["reason"] == "idle"
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("false", False), ("0", False), ("no", False), ("off", False), ("", False),
+    ("true", True), ("1", True), ("yes", True), ("on", True), ("TRUE ", True),
+])
+def test_s502_kill_switch_values(isolated_env, cfg, launched, monkeypatch,
+                                 value, expected):
+    """S502: MEM0_CODE_AUTO_FLUSH semantics, trimmed and case-insensitive."""
+    from mem0_adapter import autoschedule, dispatcher
+
+    monkeypatch.setenv("MEM0_CODE_AUTO_FLUSH", value)
+    dispatcher.run("stop", camel_stop(sid=f"s502-{value.strip() or 'empty'}"), cfg=cfg)
+    assert len(pending(cfg)) == (1 if expected else 0)
+    assert autoschedule.auto_flush_enabled() is expected
+
+
+def test_s502_unset_enables(isolated_env, cfg, launched, monkeypatch):
+    from mem0_adapter import autoschedule
+
+    monkeypatch.delenv("MEM0_CODE_AUTO_FLUSH", raising=False)
+    assert autoschedule.auto_flush_enabled() is True
+
+
+@pytest.mark.p1
+def test_s503_bad_provider_one_log_line(isolated_env, cfg, launched, monkeypatch):
+    """S503: malformed base_url -> one log line, no handoff, exit 0."""
+    from mem0_adapter import dispatcher
+
+    monkeypatch.setitem(cfg.llm, "base_url", "not-a-url")
+    assert dispatcher.run("stop", camel_stop(), cfg=cfg) is None
+    assert launched == []
+    err = (Path(cfg.data_dir) / "plugin-errors.log").read_text(encoding="utf-8")
+    assert err.count("auto-flush disabled") == 1
+    assert "not-a-url" in err
+
+
+@pytest.mark.p1
+def test_s504_no_unflushed_events_no_handoff(isolated_env, cfg, launched):
+    """S504: a stop with zero recorded events queues nothing.
+
+    Variant note: session-start DOES leave a `session_start` event (F3/S308),
+    so a stop after session-start counts as work and schedules an idle flush.
+    """
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("stop", camel_stop(sid="s504-empty", msg=None), cfg=cfg)
+    assert launched == []
+    assert pending(cfg) == []
+
+
+@pytest.mark.p1
+def test_s505_idle_off_and_inflight_suppress(isolated_env, cfg, launched, monkeypatch):
+    """S505: idle seconds 0 -> no handoff; an in-flight packet also suppresses."""
+    from mem0_adapter import dispatcher
+
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "0")
+    dispatcher.run("stop", camel_stop(sid="s505-a"), cfg=cfg)
+    assert launched == []
+
+    monkeypatch.delenv("MEM0_CODE_IDLE_FLUSH_SECONDS")
+    sid = "s505-b"
+    dispatcher.run("stop", camel_stop(sid=sid), cfg=cfg)
+    assert len(launched) == 1
+    # Mark the session in-flight, then a second stop must not double-queue.
+    store = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
+    repo = store.repo_for_session(sid, str(Path.cwd()))
+    assert store.prepare_flush(repo, sid, "manual") is not None
+    store.close()
+    dispatcher.run("stop", camel_stop(sid=sid), cfg=cfg)
+    assert len(launched) == 1  # no second launch
+
+
+@pytest.mark.p2
+def test_s506_stack_probe_down_cached(isolated_env, cfg, launched, monkeypatch):
+    """S506: idle path probes the stack; down -> no handoff; result cached 60 s."""
+    from mem0_adapter import autoschedule, dispatcher
+
+    monkeypatch.setenv("MEM0_CODE_STACK_PROBE", "true")
+    monkeypatch.setattr(autoschedule, "_stack_endpoint",
+                        lambda cfg: ("http://127.0.0.1:3030", "m"))
+    calls = []
+
+    def fake_probe(host, port, timeout=3.0):
+        calls.append((host, port, timeout))
+        return False
+
+    monkeypatch.setattr(autoschedule, "_tcp_probe", fake_probe)
+    dispatcher.run("stop", camel_stop(sid="s506"), cfg=cfg)
+    assert launched == []
+    assert len(calls) == 1 and calls[0][1] == 3030
+    dispatcher.run("stop", camel_stop(sid="s506"), cfg=cfg)
+    assert len(calls) == 1  # cached for 60 s
+
+
+@pytest.mark.p2
+def test_s507_probe_budget_never_blocks_stop(monkeypatch):
+    """S507: the probe uses a bounded socket timeout (<= 3 s), never 10 s."""
+    import socket
+
+    from mem0_adapter import autoschedule
+
+    seen = {}
+
+    def fake_connect(addr, timeout=None):
+        seen["timeout"] = timeout
+        raise OSError("refused")
+
+    monkeypatch.setattr(socket, "create_connection", fake_connect)
+    assert autoschedule._tcp_probe("127.0.0.1", 3030, timeout=10.0) is False
+    assert seen["timeout"] == 10.0
+    assert autoschedule.PROBE_TIMEOUT_SECONDS <= 3.0
+    # Default budget:
+    autoschedule._tcp_probe("127.0.0.1", 3030)
+    assert seen["timeout"] <= 3.0
+
+
+@pytest.mark.p1
+def test_s508_default_enabled_first_stop(isolated_env, cfg, launched, monkeypatch):
+    """S508: kill switch unset -> the first stop of a session schedules."""
+    from mem0_adapter import dispatcher
+
+    monkeypatch.delenv("MEM0_CODE_AUTO_FLUSH", raising=False)
+    dispatcher.run("stop", camel_stop(sid="s508"), cfg=cfg)
+    assert len(launched) == 1
+
+
+@pytest.mark.p3
+def test_s509_invalid_idle_seconds_default(isolated_env, monkeypatch):
+    """S509: -5 and abc fall back to 300; 0 stays 0 (idle disabled)."""
+    from mem0_adapter import autoschedule
+
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "-5")
+    assert autoschedule.idle_flush_seconds() == 300
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "abc")
+    assert autoschedule.idle_flush_seconds() == 300
+    monkeypatch.setenv("MEM0_CODE_IDLE_FLUSH_SECONDS", "0")
+    assert autoschedule.idle_flush_seconds() == 0
+
+
+@pytest.mark.p1
+def test_s510_session_start_reaps_and_recovers(isolated_env, cfg, launched, db,
+                                               no_autoflush):
+    """S510: session-start reaps stale prepared rows and recovers mixed pending."""
+    from mem0_adapter import dispatcher
+
+    data = Path(cfg.data_dir)
+    pending_dir = data / "pending"
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    # Record one event so prepare_flush has a packet to build (kill switch on:
+    # the stop itself must not enqueue).
+    dispatcher.run("stop", camel_stop(), cfg=cfg)
+    stale_running = pending_dir / "stale.running"
+    stale_running.write_text(json.dumps({"hook_input": {"session_id": SID},
+                                         "reason": "idle"}), encoding="utf-8")
+    os.utime(stale_running, (time.time() - 3600, time.time() - 3600))
+    fresh = pending_dir / "fresh.json"
+    fresh.write_text(json.dumps({"hook_input": {"session_id": SID},
+                                 "reason": "idle"}), encoding="utf-8")
+
+    # A prepared row older than the reap threshold with no live .running:
+    store = memory_core.EvidenceStore(data / "evidence.sqlite3")
+    repo = store.repo_for_session(SID, str(Path.cwd()))
+    packet, _events = store.prepare_flush(repo, SID, "manual")
+    store.conn.execute(
+        "UPDATE flushes SET updated_at = datetime('now','-1 hour')"
+        " WHERE packet_id = ?", (packet,))
+    store.conn.commit()
+    store.close()
+
+    dispatcher.run("session-start", camel_start(), cfg=cfg)
+    assert not stale_running.exists()
+    assert (pending_dir / "stale.json").exists() or str(pending_dir / "stale.json") in [
+        str(p) for p in launched]
+    rows = db(data / "evidence.sqlite3",
+              "SELECT status, error FROM flushes WHERE packet_id = ?", (packet,))
+    assert rows[0]["status"] == "error" and rows[0]["error"] == "orphaned-handoff"
