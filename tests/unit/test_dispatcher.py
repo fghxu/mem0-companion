@@ -316,3 +316,71 @@ def test_f1_non_dict_payload_exits_clean(cfg, store):
     assert _event_session_ids(store) == []
     err = Path(cfg.data_dir) / "plugin-errors.log"
     assert err.is_file() and "non-dict" in err.read_text(encoding="utf-8")
+
+
+# ----------------------------------------------------------------- F4 actions
+
+
+def test_f4_every_rendered_action_is_routable():
+    """S401 invariant: every action install renders exists in dispatcher.ACTIONS."""
+    from mem0_adapter import install
+
+    for coverage, events in install.COVERAGE_EVENTS.items():
+        for _key, action, _timeout in events:
+            assert action.split(" ", 1)[0] in dispatcher.ACTIONS, (
+                f"{coverage}: {action!r} not routable")
+
+
+def test_f4_post_tool_use_records_event(cfg, store):
+    dispatcher.run("post-tool-use",
+                   _camel(toolName="Read", toolInput={"file_path": "a.py"}),
+                   cfg=cfg, store=store)
+    kinds = [r[0] for r in store.conn.execute(
+        "SELECT kind FROM events WHERE session_id = ?", (SID,))]
+    assert kinds == ["tool_result"]
+
+
+def test_f4_post_tool_use_error_is_failure(cfg, store):
+    dispatcher.run("post-tool-use",
+                   _camel(toolName="Bash", toolInput={"command": "make"},
+                          error="exit 2"),
+                   cfg=cfg, store=store)
+    kind, payload = store.conn.execute(
+        "SELECT kind, payload_json FROM events WHERE session_id = ?", (SID,)).fetchone()
+    assert kind == "tool_failure"
+    assert json.loads(payload)["failed"] is True
+
+
+def test_f4_subagent_start_and_stop(cfg, store):
+    dispatcher.run("subagent-start", _camel(agentId="a1", agentType="explore"),
+                   cfg=cfg, store=store)
+    dispatcher.run("subagent-stop",
+                   _camel(agentId="a1", agentType="explore",
+                          lastAssistantMessage="done", agentTranscriptPath="t.jsonl"),
+                   cfg=cfg, store=store)
+    kinds = [r[0] for r in store.conn.execute(
+        "SELECT kind FROM events WHERE session_id = ? ORDER BY id", (SID,))]
+    assert kinds == ["subagent_start", "subagent_stop"]
+
+
+def test_f4_session_end_routes_like_flush_with_stop(cfg, store, monkeypatch):
+    """S403 logic: session-end records the stop then enqueues a session-end handoff."""
+    launched = []
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: launched.append(p) or True)
+    out = dispatcher.run("session-end",
+                         _camel(lastAssistantMessage="wrap up"),
+                         cfg=cfg, store=store, reason="manual")
+    assert out is None
+    kinds = [r[0] for r in store.conn.execute(
+        "SELECT kind FROM events WHERE session_id = ?", (SID,))]
+    assert "assistant_stop" in kinds
+    handoffs = list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert len(handoffs) == 1
+    assert json.loads(handoffs[0].read_text(encoding="utf-8"))["reason"] == "session-end"
+
+
+def test_f4_session_end_without_work_queues_nothing(cfg, store, monkeypatch):
+    launched = []
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: launched.append(p) or True)
+    assert dispatcher.run("session-end", _camel(), cfg=cfg, store=store) is None
+    assert launched == []

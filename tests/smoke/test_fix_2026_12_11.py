@@ -36,7 +36,7 @@ def camel_prompt(sid=SID, prompt="please remember this detail", **extra):
 def camel_stop(sid=SID, msg="done with the task", **extra):
     p = {"sessionId": sid, "hookEventName": "stop", "stop_hook_active": False,
          "lastAssistantMessage": msg, **extra}
-    if "msg" in p and p["msg"] is None:
+    if p.get("lastAssistantMessage") is None:
         p.pop("lastAssistantMessage")
     return p
 
@@ -1475,3 +1475,225 @@ def test_s328_mostly_malformed_transcript_suspect(isolated_env, cfg, launched,
     sess = db(Path(cfg.data_dir) / "provenance.db",
               "SELECT status FROM sessions WHERE session_id = ?", (SID,))
     assert sess[0]["status"] == "suspect"
+
+
+# --------------------------------------------------------------------- S401-S410 (F4)
+
+
+@pytest.mark.p1
+def test_s401_render_full_actions_and_keys(isolated_env):
+    """S401: render `full` -> one camelCase key per event, every action routable."""
+    from mem0_adapter import dispatcher, install
+
+    obj = install.render_hooks("pythonw.exe", "C:/x/dispatcher.py", "full")
+    hooks = obj["hooks"]
+    expected_keys = {key for key, _a, _t in install.COVERAGE_EVENTS["full"]}
+    assert set(hooks) == expected_keys
+    assert not (set(hooks) & set(install.LEGACY_SPELLINGS.values()))  # no PascalCase
+    for key, (entry,) in hooks.items():
+        action = next(a for k, a, _t in install.COVERAGE_EVENTS["full"] if k == key)
+        assert action.split(" ", 1)[0] in dispatcher.ACTIONS
+        assert "--harness vscode-copilot" in entry["hooks"][0]["command"]
+    # exactly one entry per key, one hook per entry
+    assert all(len(e) == 1 and len(e[0]["hooks"]) == 1 for e in hooks.values())
+
+
+@pytest.mark.p1
+def test_s402_render_medium_minimum_key_sets(isolated_env):
+    """S402: medium/minimum render the exact key sets; medium has no tool/subagent."""
+    from mem0_adapter import install
+
+    medium = install.render_hooks("python", "d.py", "medium")["hooks"]
+    assert set(medium) == {"sessionStart", "userPromptSubmitted", "agentStop",
+                           "preCompact"}
+    assert "postToolUse" not in medium
+    assert not ({"subagentStart", "subagentStop"} & set(medium))
+    minimum = install.render_hooks("python", "d.py", "minimum")["hooks"]
+    assert set(minimum) == {"sessionStart", "agentStop"}
+
+
+@pytest.mark.p1
+def test_s403_session_end_records_stop_then_flushes(isolated_env, cfg, launched,
+                                                    no_autoflush, db, session_state):
+    """S403: session-end records the stop, enqueues one session-end handoff."""
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "wrapping up"), ("assistant", "all done")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="wrapping up"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("session-end", camel_stop(msg="final summary"), cfg=cfg)
+    kinds = [r["kind"] for r in events_of(db, cfg, SID)]
+    assert "assistant_stop" in kinds  # stop recorded first (S403)
+    handoffs = list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert len(handoffs) == 1
+    body = json.loads(handoffs[0].read_text(encoding="utf-8"))
+    assert body["reason"] == "session-end"
+    assert body["wait_for_inflight"] is True
+    assert launched == handoffs
+
+
+@pytest.mark.p1
+def test_s403b_session_end_without_events_no_handoff(isolated_env, cfg, launched,
+                                                     no_autoflush, db):
+    """S403 boundary: session-end with no unflushed events queues nothing."""
+    from mem0_adapter import dispatcher
+
+    # msg=None -> no last_assistant_message -> no stop event -> no work to flush
+    dispatcher.run("session-end", camel_stop(sid="quiet", msg=None), cfg=cfg)
+    assert launched == []
+    assert pending(cfg) == []
+
+
+@pytest.mark.p1
+def test_s404_post_tool_use_records_tool_events(isolated_env, cfg, launched,
+                                                no_autoflush, db):
+    """S404: post-tool-use -> tool_result with name/path/command; error -> tool_failure."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("post-tool-use", {
+        "sessionId": SID, "hookEventName": "postToolUse", "cwd": str(Path.cwd()),
+        "toolName": "Edit", "toolInput": {"file_path": "src/app.py",
+                                          "new_string": "x = 1"},
+    }, cfg=cfg)
+    dispatcher.run("post-tool-use", {
+        "sessionId": SID, "hookEventName": "postToolUse", "cwd": str(Path.cwd()),
+        "toolName": "Bash", "toolInput": {"command": "pytest tests"},
+        "toolResponse": {"stdout": "ok"},
+    }, cfg=cfg)
+    dispatcher.run("post-tool-use", {
+        "sessionId": SID, "hookEventName": "postToolUse", "cwd": str(Path.cwd()),
+        "toolName": "Read", "toolInput": {"file_path": "src/app.py"},
+        "error": "file not found",
+    }, cfg=cfg)
+    rows = events_of(db, cfg, SID)
+    kinds = [r["kind"] for r in rows]
+    assert kinds == ["tool_result", "tool_result", "tool_failure"]
+    first = json.loads(rows[0]["payload_json"])
+    assert first["tool"] == "Edit" and first["path"] == "src/app.py"
+    second = json.loads(rows[1]["payload_json"])
+    assert second["command_kind"] == "test"
+    third = json.loads(rows[2]["payload_json"])
+    assert third["failed"] is True
+    # missing toolInput must not crash (already covered by first/second) and
+    # must never launch a worker
+    assert launched == []
+
+
+@pytest.mark.p1
+def test_s405_subagent_start_records_context_once(isolated_env, cfg, launched,
+                                                  no_autoflush, db, capsys):
+    """S405: subagent-start records the event; context only on first start; silent."""
+    from mem0_adapter import dispatcher
+
+    payload = {"sessionId": SID, "hookEventName": "subagentStart",
+               "cwd": str(Path.cwd()), "agentId": "agent-1", "agentType": "explore"}
+    dispatcher.run("subagent-start", payload, cfg=cfg)
+    dispatcher.run("subagent-start", payload, cfg=cfg)
+    rows = events_of(db, cfg, SID)
+    assert [r["kind"] for r in rows] == ["subagent_start", "subagent_start"]
+    ctx = [json.loads(r["payload_json"])["context_chars"] for r in rows]
+    assert ctx[1] == 0  # context is only injected on the first start
+    assert capsys.readouterr().out == ""  # never stdout
+    # missing ids fall back to unknown-agent, still recorded
+    dispatcher.run("subagent-start", {"sessionId": SID, "cwd": str(Path.cwd())},
+                   cfg=cfg)
+    last = json.loads(events_of(db, cfg, SID)[-1]["payload_json"])
+    assert last["agent_id"] == "unknown-agent"
+
+
+@pytest.mark.p1
+def test_s406_subagent_stop_records_final_message(isolated_env, cfg, launched,
+                                                  no_autoflush, db):
+    """S406: subagent-stop records final message + transcript when present."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("subagent-stop", {
+        "sessionId": SID, "hookEventName": "subagentStop", "cwd": str(Path.cwd()),
+        "agentId": "agent-1", "agentType": "explore",
+        "lastAssistantMessage": "found three call sites",
+        "agentTranscriptPath": "C:/tmp/agent-1.jsonl",
+    }, cfg=cfg)
+    dispatcher.run("subagent-stop", {
+        "sessionId": SID, "hookEventName": "subagentStop", "cwd": str(Path.cwd()),
+        "agentId": "agent-2", "agentType": "explore",
+    }, cfg=cfg)
+    rows = [r for r in events_of(db, cfg, SID) if r["kind"] == "subagent_stop"]
+    assert len(rows) == 2
+    first = json.loads(rows[0]["payload_json"])
+    assert first["final_message"] == "found three call sites"
+    assert first["transcript_path"] == "C:/tmp/agent-1.jsonl"
+    second = json.loads(rows[1]["payload_json"])
+    assert second["final_message"] == "" and second["transcript_path"] == ""
+
+
+@pytest.mark.p1
+def test_s407_unknown_action_subprocess_clean(isolated_env, cfg, run_hook):
+    """S407: a typo'd action exits 0, is named in plugin-errors.log, stdout clean."""
+    proc = run_hook(["user-promt"], camel_prompt(), data_dir=cfg.data_dir)
+    assert proc.returncode == 0
+    assert proc.stdout == b""
+    err = (Path(cfg.data_dir) / "plugin-errors.log").read_text(encoding="utf-8")
+    assert "unknown dispatcher action 'user-promt'" in err
+
+
+@pytest.mark.p1
+def test_s408_flush_arg_order(isolated_env, cfg, launched, no_autoflush, db,
+                              session_state, monkeypatch):
+    """S408: `flush --reason pre-compact --harness ...` parses in either order."""
+    import io
+    import sys
+
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "order matters"), ("assistant", "noted")])
+    dispatcher.run("user-prompt", camel_prompt(prompt="order matters"),
+                   cfg=cfg, search_fn=SearchSpy())
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(camel_prompt())))
+    for argv in (["flush", "--reason", "pre-compact", "--harness", "vscode-copilot"],
+                 ["--harness", "vscode-copilot", "flush", "--reason", "pre-compact"]):
+        assert dispatcher.main(argv) == 0
+    handoffs = list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert len(handoffs) == 1  # second run coalesced onto the same stable name
+    body = json.loads(handoffs[0].read_text(encoding="utf-8"))
+    assert body["reason"] == "pre-compact"
+
+
+@pytest.mark.p2
+def test_s409_full_coverage_single_dispatch(isolated_env, cfg, launched, no_autoflush,
+                                            db):
+    """S409: each event delivered once records exactly one event (no double keys)."""
+    from mem0_adapter import dispatcher
+
+    dispatcher.run("post-tool-use", {
+        "sessionId": SID, "hookEventName": "postToolUse", "cwd": str(Path.cwd()),
+        "toolName": "Read", "toolInput": {"file_path": "a.py"},
+    }, cfg=cfg)
+    assert len(events_of(db, cfg, SID)) == 1
+
+
+@pytest.mark.p2
+def test_s410_uninstall_only_touches_managed(isolated_env):
+    """S410: uninstall removes only the marker file; a foreign hooks file survives."""
+    from mem0_adapter import install
+
+    managed = isolated_env / "managed" / "hooks.json"
+    foreign = isolated_env / "foreign" / "hooks.json"
+    managed.parent.mkdir(parents=True)
+    foreign.parent.mkdir(parents=True)
+    obj = install.render_hooks("python", "d.py", "medium")
+    install.write_hooks_file(managed, obj)
+    foreign.write_text(json.dumps({"hooks": {"sessionStart": []}}), encoding="utf-8")
+
+    res = install.uninstall(hooks_file=foreign, mcp_json=isol_env_mcp(isolated_env))
+    assert res["skipped"] and res["skipped"][0]["reason"] == "not-managed"
+    assert foreign.is_file()
+
+    res = install.uninstall(hooks_file=managed, mcp_json=isol_env_mcp(isolated_env))
+    assert str(managed) in res["removed"]
+    assert not managed.exists()
+
+
+def isol_env_mcp(root):
+    p = root / "mcp.json"
+    p.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    return p

@@ -108,6 +108,13 @@ def render_hooks(
     # Invariants asserted in code, not only in tests (DESIGN §6.1).
     assert len(hooks) == len(events)
     assert not (set(hooks) & set(LEGACY_SPELLINGS.values()))
+    # F4: every action string we render must be one the dispatcher routes.
+    from mem0_adapter import dispatcher as _dispatcher
+
+    for _key, action, _timeout in events:
+        assert action.split(" ", 1)[0] in _dispatcher.ACTIONS, (
+            f"render_hooks: action {action!r} is not in dispatcher.ACTIONS"
+        )
     return {
         MARKER_KEY: MARKER,
         "version": 1,

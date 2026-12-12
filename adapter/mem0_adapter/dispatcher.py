@@ -45,7 +45,8 @@ from mem0_adapter.payload import canonicalize
 RECALL_HEADING = _recall.RECALL_HEADING
 RESUME_FOOTER = _recall.RESUME_FOOTER
 
-ACTIONS = ("session-start", "user-prompt", "stop", "flush")
+ACTIONS = ("session-start", "user-prompt", "post-tool-use", "subagent-start",
+           "subagent-stop", "stop", "flush", "session-end")
 
 
 # ----------------------------------------------------------------- dialect sniffing
@@ -218,16 +219,36 @@ def run(action: str, payload: dict, *, cfg, store=None,
         if action == "user-prompt":
             return _handle_user_prompt(store, payload, cfg, search_fn, dialect=dialect)
 
+        if action == "post-tool-use":
+            # F4 (RC-4): full-coverage evidence. record_tool stores a bounded
+            # tool_result (or tool_failure when the payload carries an error).
+            memory_core.record_tool(store, payload, failed=bool(payload.get("error")))
+            return None
+
+        if action == "subagent-start":
+            # No stdout: the Copilot subagent-context hook contract is unproven
+            # (FIX-DESIGN F4), so the injected context is recorded, never emitted.
+            memory_core.record_subagent_start(store, payload)
+            return None
+
+        if action == "subagent-stop":
+            memory_core.record_subagent_stop(store, payload)
+            return None
+
         if action == "stop":
             repo, sid = hook_runner.default_record_stop(store, payload)
             if not hook_runner.schedule_periodic_checkpoint(store, payload, repo, sid):
                 hook_runner.schedule_idle_flush(store, payload, repo, sid)
             return None
 
-        if action == "flush":
+        if action in ("flush", "session-end"):
             # F3: enqueue-only. The dispatcher never prepares a packet — the
             # detached worker is the single writer of the flushes table (S304),
             # which removes the "prepared forever" wedge (RC-3).
+            # F4: session-end is the same path with a fixed reason; the flush
+            # branch below records the stop first (S403).
+            if action == "session-end":
+                reason = "session-end"
             if session_id == "unknown-session":
                 # S322: a flush without a session id can never succeed; log a
                 # terminal line instead of handing off a doomed worker.

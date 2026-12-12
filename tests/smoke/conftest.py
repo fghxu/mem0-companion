@@ -259,6 +259,23 @@ def _live_hook_lines(home: Path) -> int:
     return total
 
 
+def _live_worker_lines(home: Path) -> int:
+    """Total lines across the live flush-worker logs (proof the live worker ran).
+
+    The worker writes evidence/provenance/worker-log directly when it retries a
+    handoff; no hook fires, so the hook audit log stays flat. Growth here is a
+    second legitimate live-host explanation for ~/.mem0 churn.
+    """
+    total = 0
+    for log in (home / ".mem0").glob("*/flush-worker.log"):
+        try:
+            with log.open("rb") as fh:
+                total += sum(1 for _ in fh)
+        except OSError:
+            continue
+    return total
+
+
 @pytest.fixture(scope="session", autouse=True)
 def live_write_guard(tmp_path_factory):
     """S1113: nothing in the suite may modify the real ``~/.mem0`` / ``~/.copilot``.
@@ -287,6 +304,7 @@ def live_write_guard(tmp_path_factory):
         "copilot_top": _tree_snapshot(live_copilot, deep=False),
     }
     lines_before = _live_hook_lines(home)
+    worker_before = _live_worker_lines(home)
     started = time.time()
     yield
     after_mem0 = _tree_snapshot(live_mem0, deep=True)
@@ -322,15 +340,21 @@ def live_write_guard(tmp_path_factory):
     if ours:
         pytest.fail("S1113: the smoke suite wrote into the live trees: "
                     + "; ".join(ours[:12]))
-    # 2. Explain the rest: did the live host fire hooks during the window?
+    # 2. Explain the rest: did the live host fire hooks or run its worker mid-run?
+    #    A hook firing grows hooks.jsonl; a worker retry grows flush-worker.log
+    #    (and rewrites evidence/provenance) without any hook. Either is the live
+    #    install acting on its own schedule, not the suite writing into live trees.
     lines_after = _live_hook_lines(home)
+    worker_after = _live_worker_lines(home)
     msg = (f"live trees changed during the smoke suite (window opened {window}): "
            + "; ".join(changed[:12]))
-    if lines_after <= lines_before:
+    if lines_after <= lines_before and worker_after <= worker_before:
         pytest.fail("S1113: " + msg
-                    + " -- the live hook audit log did not grow, so no live hook can "
-                      "explain these writes. Investigate before trusting the run.")
-    print(f"S1113: tolerated ({lines_after - lines_before} live hook records written "
+                    + " -- neither the live hook audit log nor the live flush-worker "
+                      "log grew, so no live hook or worker can explain these writes. "
+                      "Investigate before trusting the run.")
+    grew = (lines_after - lines_before) + (worker_after - worker_before)
+    print(f"S1113: tolerated ({grew} live hook/worker records written "
           "by the host during the run): " + msg)
 
 
