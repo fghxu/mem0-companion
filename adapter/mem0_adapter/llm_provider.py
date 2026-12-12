@@ -18,9 +18,12 @@ libraries (TC-NET-04).
 from __future__ import annotations
 
 import copy
+import json
 import os
+import re
 import sys
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from mem0_adapter import local_swap
@@ -591,6 +594,106 @@ def _timeout_sec(cfg: Config) -> float:
         return 60.0
 
 
+def _hook_actions(hooks_file: Path) -> list[str]:
+    """Action tokens the live hooks file would invoke ("" for malformed entries)."""
+    try:
+        obj = json.loads(hooks_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    hooks = obj.get("hooks") if isinstance(obj, dict) else None
+    if not isinstance(hooks, dict):
+        return []
+    actions: list[str] = []
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            actions.append("")
+            continue
+        for entry in entries:
+            inner = entry.get("hooks") if isinstance(entry, dict) else None
+            if not isinstance(inner, list):
+                actions.append("")
+                continue
+            for handler in inner:
+                cmd = handler.get("command") if isinstance(handler, dict) else None
+                token = ""
+                if isinstance(cmd, str):
+                    # Rendered form: <exe> "<dispatcher>" <action> --harness ...
+                    # Keep quoted parts (the split group) so the dispatcher path
+                    # remains a token; strip its quotes.
+                    parts = re.split(r'("[^"]*")|\s+', cmd.strip())
+                    tokens = [p.strip('"') for p in parts if p]
+                    for i, tok in enumerate(tokens):
+                        if tok.endswith("dispatcher.py") and i + 1 < len(tokens):
+                            token = tokens[i + 1].split(" ", 1)[0]
+                            break
+                actions.append(token)
+    return actions
+
+
+def _worker_log_tail(data_dir: Path, lines: int = 5) -> list[str]:
+    """Last ``lines`` lines of flush-worker.log, secret-scrubbed."""
+    try:
+        raw = (data_dir / "flush-worker.log").read_text("utf-8", "replace")
+    except OSError:
+        return []
+    tail = [line for line in raw.splitlines() if line.strip()][-lines:]
+    out: list[str] = []
+    for line in tail:
+        try:
+            out.append(_redact_secrets(line))
+        except Exception:  # noqa: BLE001 - scrubber unavailable: mask the whole line
+            out.append("***")
+    return out
+
+
+def _ops_checks(cfg: Config) -> dict[str, Any]:
+    """F8/S805 operational checks attached to the doctor report.
+
+    Never raises and never includes a key value: hooks actions ⊆ dispatcher
+    actions, data-dir coherence, the last worker-log lines, config warnings.
+    """
+    checks: dict[str, Any] = {}
+    try:
+        from mem0_adapter import dispatcher as _dispatcher
+        from mem0_adapter import platforms as _platforms
+
+        hooks_file = Path(_platforms.hooks_file())
+        if hooks_file.is_file():
+            actions = _hook_actions(hooks_file)
+            unknown = sorted({a for a in actions if a not in _dispatcher.ACTIONS})
+            checks["hooks_actions_ok"] = not unknown
+            if unknown:
+                checks["hooks_actions_unknown"] = unknown
+        else:
+            checks["hooks_actions_ok"] = None
+            checks["hooks_file"] = "missing"
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break doctor
+        checks["hooks_actions_ok"] = None
+        checks["hooks_actions_error"] = str(exc)[:200]
+    try:
+        from mem0_adapter import status as _status
+
+        core_dir, env_driven = _status._core_data_dir(cfg)
+        if core_dir:
+            coherent = Path(core_dir).resolve() == Path(cfg.data_dir).resolve()
+            checks["data_dir_coherent"] = coherent or not env_driven
+            if not coherent:
+                checks["core_data_dir"] = core_dir
+    except Exception as exc:  # noqa: BLE001
+        checks["data_dir_error"] = str(exc)[:200]
+    try:
+        checks["worker_log_tail"] = _worker_log_tail(Path(cfg.data_dir))
+    except Exception as exc:  # noqa: BLE001
+        checks["worker_log_error"] = str(exc)[:200]
+    try:
+        checks["config_warnings"] = [
+            _redact_secrets(str(w))[:300] for w in (getattr(cfg, "warnings", []) or [])
+        ]
+    except Exception:  # noqa: BLE001
+        checks["config_warnings"] = ["***"]
+    return checks
+
+
 def doctor(cfg: Config | None = None) -> dict[str, Any]:
     """Probe the configured LLM without touching the vector store (§22.11).
 
@@ -611,6 +714,9 @@ def doctor(cfg: Config | None = None) -> dict[str, Any]:
         "error_class": "",
         "remediation": "",
     }
+    # F8/S805: every return path below hands back this same dict, so the
+    # operational checks are attached once, up front.
+    report["checks"] = _ops_checks(cfg)
     try:
         provider = select_provider(cfg)
     except LLMProviderError as exc:

@@ -377,13 +377,25 @@ def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any =
     import memory_core
     from mem0_adapter import capture
 
+    started = time.perf_counter()
     session_id = memory_core._session_id(hook_input)
     if session_id == "unknown-session":
+        # Must stay byte-exact: flush_worker intercepts this pair to discard the
+        # handoff terminally (and the repro harness greps for "no-session-id").
         return {"status": "error", "reason": "no-session-id"}
     repo = store.repo_for_session(session_id, hook_input.get("cwd"))
     prepared = store.prepare_flush(repo, session_id, reason)
     if prepared is None:
-        return {"status": "nothing-to-flush"}
+        return {
+            "status": "nothing-to-flush",
+            "session_id": session_id,
+            "packet_id": "",
+            "reason": reason,
+            "reason_code": "",
+            "attempt": 0,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            "data_dir": str(memory_core.data_dir()),
+        }
     packet_id, _events = prepared
 
     if cfg is None:
@@ -394,6 +406,8 @@ def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any =
         session_id, reason="flush:" + reason, cfg=cfg, repo=repo, store=store,
         hook_input=hook_input,
     )
+    if "duration_ms" not in result:
+        result["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
 
     store.update_flush(
         packet_id,
@@ -406,8 +420,23 @@ def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any =
         result["status"].startswith("semantic") or result["status"] == "nothing-to-flush",
         item_count=result.get("memory_count", 0),
     )
-    # Surface the packet id so the flush worker can echo it in its result JSON.
-    result = {**result, "packet_id": packet_id}
+    # F8/S806: the flush worker prints this dict verbatim as one JSON line per
+    # flush, so it carries the fields needed to answer "where did it go?".
+    # ``reason`` is the flush trigger; ``reason_code`` is the error text (if any).
+    try:
+        attempt = int(store.flush_record(packet_id)["attempts"])
+    except (TypeError, KeyError, ValueError):
+        attempt = 0
+    error_text = str(result.get("reason", "") or "")
+    result = {
+        **result,
+        "packet_id": packet_id,
+        "session_id": session_id,
+        "reason": reason,
+        "reason_code": error_text,
+        "attempt": attempt,
+        "data_dir": str(memory_core.data_dir()),
+    }
     return result
 
 

@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -259,22 +260,35 @@ def self_test_hook(hook_python_exe: str, dispatcher: Path | str, timeout: int = 
         "prompt": "",
     }
     verdict: dict[str, Any] = {"ok": False, "exit": None, "stdout": "", "stderr": "", "error": ""}
+    # F8 (RC-9): the self-test must never touch the real evidence DB. Run the
+    # child against a throwaway data dir with its own user id, and delete the
+    # dir even when the child fails or cannot be launched (S802).
+    temp_dir = tempfile.mkdtemp(prefix="mem0-selftest-")
+    env = os.environ.copy()
+    env["MEM0_CODE_DATA_DIR"] = temp_dir
+    env["MEM0_USER_ID"] = "install-self-test"
+    verdict["temp_dir"] = temp_dir
     try:
-        proc = subprocess.run(
-            [str(hook_python_exe), str(dispatcher), "session-start"],
-            input=json.dumps(payload).encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-        )
-    except FileNotFoundError as exc:
-        verdict["error"] = f"interpreter not found: {exc}"
-        return verdict
-    except subprocess.TimeoutExpired:
-        verdict["error"] = f"self-test timed out after {timeout}s"
-        return verdict
-    except OSError as exc:
-        verdict["error"] = f"cannot launch {hook_python_exe}: {exc}"
-        return verdict
+        try:
+            proc = subprocess.run(
+                [str(hook_python_exe), str(dispatcher), "session-start"],
+                input=json.dumps(payload).encode("utf-8"),
+                capture_output=True,
+                timeout=timeout,
+                env=env,
+            )
+        except FileNotFoundError as exc:
+            verdict["error"] = f"interpreter not found: {exc}"
+            return verdict
+        except subprocess.TimeoutExpired:
+            verdict["error"] = f"self-test timed out after {timeout}s"
+            return verdict
+        except OSError as exc:
+            verdict["error"] = f"cannot launch {hook_python_exe}: {exc}"
+            return verdict
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        verdict["temp_cleaned"] = not Path(temp_dir).exists()
 
     out = proc.stdout.decode("utf-8", "replace").strip()
     err = proc.stderr.decode("utf-8", "replace")

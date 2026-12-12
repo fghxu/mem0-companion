@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -2816,4 +2817,194 @@ def test_s716_title_json_round_trip(isolated_env, cfg):
         assert reg.get_session("m1", "sK")["title"] == long
     finally:
         reg.close()
+
+
+# --------------------------------------------------------------------- F8: ops evidence
+
+
+from mem0_adapter import dispatcher as _dispatcher_mod  # noqa: E402
+
+DISPATCHER_PATH = Path(_dispatcher_mod.__file__)
+
+
+def _snapshot_dir(d: Path) -> dict:
+    return {} if not d.is_dir() else {
+        p.name: p.stat().st_size for p in d.rglob("*") if p.is_file()}
+
+
+@pytest.mark.p1
+def test_s801_self_test_uses_temp_dir_real_data_untouched(isolated_env, cfg):
+    """S801: installer self-test runs in a temp dir; real evidence counts unchanged."""
+    from mem0_adapter import install
+
+    # Give the real data dir some content so "unchanged" is meaningful.
+    write_handoff(cfg, "keepme.json", "{}")
+    make_prepared(cfg, "s801-prepared")
+    before = _snapshot_dir(Path(cfg.data_dir))
+    assert before
+
+    res = install.self_test_hook(sys.executable, DISPATCHER_PATH, timeout=60)
+    assert res["ok"] is True, res
+    assert res["temp_cleaned"] is True
+    assert not Path(res["temp_dir"]).exists()
+    assert _snapshot_dir(Path(cfg.data_dir)) == before
+
+
+@pytest.mark.p1
+def test_s802_self_test_bad_interpreter_cleans_temp(isolated_env, cfg):
+    """S802: a bad interpreter fails the verdict but still removes the temp dir."""
+    from mem0_adapter import install
+
+    before = _snapshot_dir(Path(cfg.data_dir))
+    res = install.self_test_hook(str(isolated_env / "nope.exe"), DISPATCHER_PATH,
+                                 timeout=10)
+    assert res["ok"] is False
+    assert res["error"]
+    assert res["temp_cleaned"] is True
+    assert not Path(res["temp_dir"]).exists()
+    assert _snapshot_dir(Path(cfg.data_dir)) == before
+
+
+@pytest.mark.p1
+def test_s803_status_evidence_block(isolated_env, cfg, db):
+    """S803: status reports flush counts, oldest prepared age, pending, coherence."""
+    from mem0_adapter import status as status_mod
+
+    make_prepared(cfg, "s803-old", age_seconds=7200)
+    make_prepared(cfg, "s803-new")
+    write_handoff(cfg, "q1.json", "{}")
+    write_handoff(cfg, "r1.running", "{}")
+    legacy = isolated_env / ".mem0" / "mem0-plugin" / "pending"
+    legacy.mkdir(parents=True)
+    (legacy / "old.json").write_text("{}", encoding="utf-8")
+
+    report = status_mod.status_report()
+    ev = report["evidence"]
+    assert ev["present"] is True
+    assert ev["flushes_by_status"].get("prepared") == 2
+    assert ev["oldest_prepared_age_seconds"] >= 7100
+    assert ev["data_dir_coherent"] is True
+    assert report["pending_handoffs"] == {"queued": 1, "running": 1}
+    assert any("mem0-plugin" in w for w in report["warnings"])
+
+    # Edge: no DBs at all -> present False, still no raise.
+    fresh = isolated_env / "fresh"
+    fresh.mkdir()
+    ev2 = status_mod._evidence_summary(fresh, cfg)
+    assert ev2["present"] is False
+    assert ev2["flushes_by_status"] == {}
+    assert ev2["oldest_prepared_age_seconds"] is None
+
+
+@pytest.mark.p2
+def test_s804_status_survives_corrupt_db(isolated_env, cfg, capsys):
+    """S804: --paths and full status never traceback on a corrupt evidence DB."""
+    from mem0_adapter import status as status_mod
+
+    (Path(cfg.data_dir) / "evidence.sqlite3").write_bytes(b"\x00not-a-db" * 100)
+    assert status_mod.main(["--paths"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "evidence" not in out  # --paths stays the cheap mode
+
+    report = status_mod.status_report()
+    assert report["evidence"]["present"] is True
+    assert report["evidence"].get("error") == "unreadable"
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.p1
+def test_s805_doctor_ops_checks(isolated_env, cfg, monkeypatch):
+    """S805: doctor checks hook actions vs dispatcher ACTIONS, masks secrets."""
+    from mem0_adapter import dispatcher, install, llm_provider, platforms
+
+    hooks_file = Path(platforms.hooks_file())
+    hooks_file.parent.mkdir(parents=True, exist_ok=True)
+
+    # Rendered hooks: every action must be one the dispatcher routes.
+    obj = install.render_hooks(sys.executable, str(DISPATCHER_PATH), "medium",
+                               hook_python_mode="python")
+    hooks_file.write_text(json.dumps(obj), encoding="utf-8")
+    report = llm_provider.doctor(cfg)
+    assert report["checks"]["hooks_actions_ok"] is True
+    assert "hooks_actions_unknown" not in report["checks"]
+
+    # Unknown action -> flagged, never a crash.
+    bad = {"hooks": {"sessionStart": [{"hooks": [{
+        "type": "command",
+        "command": f'{sys.executable} "{DISPATCHER_PATH}" bogus-action --harness x'}]}]}}
+    hooks_file.write_text(json.dumps(bad), encoding="utf-8")
+    report = llm_provider.doctor(cfg)
+    assert report["checks"]["hooks_actions_ok"] is False
+    assert report["checks"]["hooks_actions_unknown"] == ["bogus-action"]
+    assert all(a in dispatcher.ACTIONS or a == "" for a in
+               llm_provider._hook_actions(hooks_file) if a != "bogus-action")
+
+    # Malformed JSON -> degrades, doctor still returns.
+    hooks_file.write_text("{not json", encoding="utf-8")
+    assert llm_provider.doctor(cfg)["result"] in ("ok", "warn", "error")
+
+    # Config warnings are masked, never echoed raw.
+    monkeypatch.setattr(cfg, "warnings",
+                        ["llm.api_key sk-abcdefghijklmnop leaked in config"],
+                        raising=False)
+    checks = llm_provider.doctor(cfg)["checks"]
+    assert checks["config_warnings"]
+    assert all("abcdefghijklmnop" not in w for w in checks["config_warnings"])
+
+
+@pytest.mark.p1
+def test_s806_worker_log_line_fields(isolated_env, cfg, launched, no_autoflush,
+                                     fake_memory, session_state, capsys):
+    """S806: one JSON line per flush with the required fields; unicode safe."""
+    from mem0_adapter import dispatcher
+
+    session_state(SID, [("user", "café 部署 — remember the rollout freeze"),
+                        ("assistant", "noted")])
+    dispatcher.run("user-prompt",
+                   camel_prompt(prompt="café 部署 — remember the rollout freeze"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff) == 0
+
+    line = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1]
+    rec = json.loads(line)
+    for key in ("status", "session_id", "packet_id", "reason", "reason_code",
+                "attempt", "duration_ms", "data_dir"):
+        assert key in rec, key
+    assert rec["status"] == "semantic-succeeded"
+    assert rec["session_id"] == SID
+    assert rec["packet_id"]
+    assert rec["reason"] == "pre-compact"
+    assert rec["reason_code"] == ""
+    assert rec["attempt"] >= 0
+    assert rec["duration_ms"] >= 0
+    assert rec["data_dir"] == str(Path(cfg.data_dir))
+    # unicode survives the round-trip (json escapes are decodable back)
+    assert json.dumps(rec, ensure_ascii=False).encode("utf-8")
+
+
+@pytest.mark.p1
+def test_s806b_worker_error_line_and_requeue(isolated_env, cfg, launched, no_autoflush,
+                                             fake_memory, session_state, capsys):
+    """S806 edge: LLM failure -> error line with reason_code, handoff requeued."""
+    from mem0_adapter import dispatcher
+
+    fake_memory.fail = True
+    session_state(SID, [("user", "fact that cannot be extracted"),
+                        ("assistant", "ok")])
+    dispatcher.run("user-prompt",
+                   camel_prompt(prompt="fact that cannot be extracted"),
+                   cfg=cfg, search_fn=SearchSpy())
+    dispatcher.run("flush", camel_prompt(), cfg=cfg, reason="pre-compact")
+    handoff = list((Path(cfg.data_dir) / "pending").glob("*.json"))[0]
+    assert run_worker(handoff) == 0
+
+    line = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()][-1]
+    rec = json.loads(line)
+    assert rec["status"] == "error"
+    assert rec["reason_code"].startswith("add-failed")
+    assert rec["packet_id"] and rec["session_id"] == SID
+    # non-terminal: the handoff stays pending for a retry
+    assert any(name.endswith(".json") for name in pending(cfg)), pending(cfg)
 

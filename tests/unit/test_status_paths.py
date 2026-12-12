@@ -179,3 +179,106 @@ def test_f2_quarantine_dry_run_moves_nothing(tmp_path, monkeypatch):
     assert len(result["moved"]) == 1
     assert list(legacy.glob("*.json"))  # still there
     assert not (data / "pending-quarantine").exists()
+
+
+# ------------------------------------------ F8 (2026-12-11): status evidence summary
+
+
+def _seed_flushes(data: Path, *, prepared_age_seconds: int | None = None) -> None:
+    """One prepared packet (optionally aged) + one semantic-succeeded packet."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    import memory_core
+
+    store = memory_core.EvidenceStore(data / "evidence.sqlite3")
+    try:
+        repo = store.repo_for_session("sid-a", str(Path.cwd()))
+        store.record_event(repo, "sid-a", "user_prompt", {"prompt": "note"})
+        prepared, _ = store.prepare_flush(repo, "sid-a", "pre-compact")
+        store.record_event(repo, "sid-b", "user_prompt", {"prompt": "done note"})
+        ok, _ = store.prepare_flush(repo, "sid-b", "pre-compact")
+        store.update_flush(ok, status="semantic-succeeded")
+    finally:
+        store.close()
+    if prepared_age_seconds is not None:
+        old = (datetime.now(timezone.utc)
+               - timedelta(seconds=prepared_age_seconds)).isoformat()
+        con = sqlite3.connect(data / "evidence.sqlite3")
+        try:
+            con.execute("UPDATE flushes SET updated_at = ? WHERE packet_id = ?",
+                        (old, prepared))
+            con.commit()
+        finally:
+            con.close()
+
+
+def test_f8_evidence_summary_counts_and_oldest_prepared(tmp_path, monkeypatch):
+    """S803: flush counts by status + the age of the oldest prepared packet."""
+    data = tmp_path / "data"
+    data.mkdir()
+    _seed_flushes(data, prepared_age_seconds=7200)
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+
+    report = status_mod.status_report()
+    ev = report["evidence"]
+    assert ev["present"] is True
+    assert ev["flushes_by_status"] == {"prepared": 1, "semantic-succeeded": 1}
+    assert 7100 <= ev["oldest_prepared_age_seconds"] <= 7400
+    # env-driven dir equals the config dir, so coherence must hold
+    assert ev["data_dir_coherent"] is True
+
+
+def test_f8_evidence_summary_no_db_degrades(tmp_path, monkeypatch):
+    """S803 edge: no evidence DB at all — present False, never raises."""
+    data = tmp_path / "empty"
+    data.mkdir()
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+
+    report = status_mod.status_report()
+    ev = report["evidence"]
+    assert ev["present"] is False
+    assert ev["flushes_by_status"] == {}
+    assert ev["oldest_prepared_age_seconds"] is None
+
+
+def test_f8_evidence_summary_corrupt_db_degrades(tmp_path, monkeypatch):
+    """S804: a corrupt evidence.sqlite3 must degrade, not traceback."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "evidence.sqlite3").write_bytes(b"this is not a sqlite file" * 40)
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+
+    report = status_mod.status_report()
+    assert report["evidence"]["present"] is True
+    assert report["evidence"].get("error") == "unreadable"
+
+
+def test_f8_paths_mode_skips_evidence_and_warnings(tmp_path, monkeypatch):
+    """--paths stays the cheap mode: no DB open, no evidence/warnings keys."""
+    data = tmp_path / "data"
+    data.mkdir()
+    _seed_flushes(data)
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+
+    report = status_mod.status_report(paths_only=True)
+    assert "evidence" not in report
+    assert "warnings" not in report
+
+
+def test_f8_warnings_name_legacy_dirs(tmp_path, monkeypatch):
+    """Each legacy split dir surfaces as an actionable warning."""
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_legacy(tmp_path, "mem0-plugin")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    report = status_mod.status_report()
+    assert any("mem0-plugin" in w and "quarantine-legacy" in w
+               for w in report["warnings"]), report["warnings"]

@@ -328,7 +328,9 @@ def test_flt_07_missing_transcript_bounded_attempts_then_gives_up(tmp_path, monk
         for _ in range(memory_core.MAX_FLUSH_ATTEMPTS):
             results.append(swp.local_flush_session(store, hook_input, "session-end",
                                                    cfg=cfg))
-        assert all(r == {"status": "error", "reason": "missing-transcript"}
+        # F8: the flush result is a structured worker line, so assert the
+        # status/error fields instead of exact dict equality.
+        assert all(r["status"] == "error" and r["reason_code"] == "missing-transcript"
                    for r in results), results
 
         row = store.conn.execute(
@@ -337,15 +339,24 @@ def test_flt_07_missing_transcript_bounded_attempts_then_gives_up(tmp_path, monk
         assert row["attempts"] == memory_core.MAX_FLUSH_ATTEMPTS
         assert row["status"] == "error"
 
-        # The budget is spent: the vendored machinery marks the packet terminal and
-        # no further extraction is attempted (no retry storm).
+        # The budget is spent: prepare_flush marks the packet gave-up and releases
+        # its events (F3). The same call then re-prepares the identical event range
+        # (deterministic packet_id, so the row is reused) and makes exactly one more
+        # attempt — one attempt per call, never a retry storm, and the events are
+        # re-tagged rather than silently dropped (S307 semantics).
         again = swp.local_flush_session(store, hook_input, "session-end", cfg=cfg)
-        assert again["status"] == "nothing-to-flush"
-        row2 = store.conn.execute(
+        assert again["status"] == "error", again
+        assert again["reason_code"] == "missing-transcript", again
+        assert again["attempt"] == memory_core.MAX_FLUSH_ATTEMPTS + 1, again
+        rows2 = store.conn.execute(
             "SELECT status, attempts FROM flushes WHERE session_id=?", (sid,)
+        ).fetchall()
+        assert len(rows2) == 1, rows2
+        assert tuple(rows2[0]) == ("error", memory_core.MAX_FLUSH_ATTEMPTS + 1), rows2
+        retagged = store.conn.execute(
+            "SELECT COUNT(*) AS c FROM events WHERE flush_id IS NOT NULL"
         ).fetchone()
-        assert row2["status"] == "gave-up", row2
-        assert row2["attempts"] == memory_core.MAX_FLUSH_ATTEMPTS
+        assert retagged["c"] >= 1, "released events must be re-tagged, not lost"
     finally:
         store.close()
 

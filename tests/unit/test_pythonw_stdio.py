@@ -81,6 +81,45 @@ def test_pyw_08d_self_test_accepts_empty_or_json_stdout():
     assert install._parses_as_json_object('[1, 2]') is False
 
 
+# ------------------------------------------- F8 (2026-12-11): self-test temp isolation
+
+
+def test_f8_self_test_runs_in_temp_dir_and_cleans_up(tmp_path):
+    """S801/S802 core: the child writes only into a throwaway dir, removed after."""
+    res = install.self_test_hook(sys.executable, DISPATCHER, timeout=60)
+    assert res["ok"] is True, res
+    temp = Path(res["temp_dir"])
+    assert temp.name.startswith("mem0-selftest-")
+    assert res["temp_cleaned"] is True
+    assert not temp.exists()
+
+
+def test_f8_self_test_bogus_interpreter_still_cleans_temp(tmp_path):
+    """S802: a launch failure must not leak the temp dir and must report the error."""
+    bogus = tmp_path / "definitely-not-python.exe"
+    res = install.self_test_hook(str(bogus), DISPATCHER, timeout=10)
+    assert res["ok"] is False
+    assert res["error"]
+    assert res["temp_cleaned"] is True
+    assert not Path(res["temp_dir"]).exists()
+
+
+def test_f8_self_test_leaves_real_data_dir_untouched(tmp_path, monkeypatch):
+    """S801: the self-test must not create or modify anything in the real data dir."""
+    data = tmp_path / "real-data"
+    data.mkdir()
+    (data / "evidence.sqlite3").write_bytes(b"sentinel")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    before = {p.name: p.stat().st_size for p in data.iterdir()}
+
+    res = install.self_test_hook(sys.executable, DISPATCHER, timeout=60)
+    assert res["ok"] is True, res
+
+    after = {p.name: p.stat().st_size for p in data.iterdir()}
+    assert after == before
+    assert (data / "evidence.sqlite3").read_bytes() == b"sentinel"
+
+
 # ------------------------------------------------------------------ TC-PYW-09
 
 

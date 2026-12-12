@@ -212,6 +212,106 @@ def _legacy_data_dirs(current: Path) -> list[dict[str, Any]]:
     return out
 
 
+#: Env knobs the vendored core honours for the data dir (memory_core.data_dir()).
+CORE_DATA_DIR_ENV = ("MEM0_CODE_DATA_DIR", "MEM0_PLUGIN_DATA_DIR",
+                     "PLUGIN_DATA", "CLAUDE_PLUGIN_DATA")
+
+
+def _core_data_dir(cfg) -> tuple[str, bool]:
+    """(core data dir, env_driven) for this config; ("", False) when unaskable.
+
+    Mirrors ``dispatcher._align_core_data_dir``: configure the harness with the
+    config's dir name, then ask ``memory_core.data_dir()`` (harness state is
+    restored afterwards — status must not mutate in-process globals).
+    ``env_driven`` is True when a host-injected override is present; only then
+    can the core dir diverge from the config in real use (RC-2's failure mode).
+    """
+    import os
+
+    env_driven = any(os.environ.get(k) for k in CORE_DATA_DIR_ENV)
+    try:
+        import sys
+
+        core_dir = Path(__file__).resolve().parent.parent / "core"
+        if core_dir.is_dir() and str(core_dir) not in sys.path:
+            sys.path.insert(0, str(core_dir))
+        import memory_core
+
+        prev = memory_core.harness_config()
+        try:
+            memory_core.configure_harness(
+                prev["name"], env_prefix=prev["env_prefix"],
+                data_dir_name=Path(cfg.data_dir).name, source_tag=prev["source_tag"],
+            )
+            resolved = str(memory_core.data_dir())
+        finally:
+            memory_core.configure_harness(
+                prev["name"], env_prefix=prev["env_prefix"],
+                data_dir_name=prev["data_dir_name"], source_tag=prev["source_tag"],
+            )
+        return resolved, env_driven
+    except Exception:
+        return "", env_driven
+
+
+def _oldest_prepared_age_seconds(con) -> float | None:
+    """Age of the oldest ``prepared`` flush packet, or None when there is none."""
+    try:
+        row = con.execute(
+            "SELECT MIN(updated_at) FROM flushes WHERE status='prepared'"
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(row[0]))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return max(0.0, round((datetime.now(timezone.utc) - stamp).total_seconds(), 1))
+    except ValueError:
+        return None
+
+
+def _evidence_summary(data_dir: Path, cfg) -> dict[str, Any]:
+    """F8/S803: flush counts + oldest prepared age + data-dir coherence.
+
+    Opens evidence.sqlite3 read-only; a missing or corrupt DB degrades to
+    ``{"present": false}`` — status must never raise (S804).
+    """
+    out: dict[str, Any] = {"present": False, "flushes_by_status": {},
+                           "oldest_prepared_age_seconds": None}
+    db = data_dir / "evidence.sqlite3"
+    if db.is_file():
+        out["present"] = True
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                by_status = con.execute(
+                    "SELECT status, COUNT(*) FROM flushes GROUP BY status"
+                ).fetchall()
+                out["flushes_by_status"] = {status: n for status, n in by_status}
+                out["oldest_prepared_age_seconds"] = _oldest_prepared_age_seconds(con)
+            except sqlite3.Error:
+                out["error"] = "unreadable"
+            finally:
+                con.close()
+        except sqlite3.Error:
+            out["error"] = "unreadable"
+    core_dir, env_driven = _core_data_dir(cfg)
+    if core_dir:
+        try:
+            coherent = Path(core_dir).resolve() == Path(data_dir).resolve()
+        except OSError:
+            coherent = False
+        # Without a core env knob the core derives its dir from the config, so
+        # coherence is by construction; report it but never flag it.
+        out["data_dir_coherent"] = coherent
+        if not coherent and env_driven:
+            out["core_data_dir"] = core_dir
+    return out
+
+
 def quarantine_legacy(*, dry_run: bool = False) -> dict[str, Any]:
     """One-shot cleanup of legacy split-dir handoff jobs (FIX-DESIGN F2, S212).
 
@@ -299,6 +399,15 @@ def status_report(*, paths_only: bool = False) -> dict[str, Any]:
     report["hooks"] = _hook_summary(hooks_file)
     report["pending_handoffs"] = _pending_handoffs(data_dir)
     report["legacy_data_dirs"] = _legacy_data_dirs(data_dir)
+    # F8/S803: flush evidence summary + one warning per legacy split dir.
+    report["evidence"] = _evidence_summary(data_dir, cfg)
+    report["warnings"] = [
+        f"legacy data dir {entry['path']} still exists "
+        f"({entry['pending']} pending handoffs); run quarantine-legacy"
+        if entry["pending"]
+        else f"legacy data dir {entry['path']} still exists; run quarantine-legacy"
+        for entry in report["legacy_data_dirs"]
+    ]
     report["registry"] = _registry_summary(Path(cfg.registry_path))
     report["llm"] = {
         "provider": (getattr(cfg, "llm", {}) or {}).get("provider"),
