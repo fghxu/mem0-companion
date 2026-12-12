@@ -3008,3 +3008,623 @@ def test_s806b_worker_error_line_and_requeue(isolated_env, cfg, launched, no_aut
     # non-terminal: the handoff stays pending for a retry
     assert any(name.endswith(".json") for name in pending(cfg)), pending(cfg)
 
+
+# ================================================================ F10: MCP audit
+
+
+@pytest.fixture
+def audit_log_dir(isolated_env, monkeypatch):
+    """mcp_audit configured at a temp dir; state reset afterwards."""
+    from mem0_adapter import mcp_audit
+
+    log_dir = isolated_env / "mcpl"
+    mcp_audit.configure(env={"MEM0_CODE_MCP_LOG_DIR": str(log_dir),
+                             "MEM0_CODE_DATA_DIR": str(isolated_env / "data")})
+    yield log_dir
+    mcp_audit._state = None
+
+
+def _audit_ctx(cfg, **kw):
+    from mem0_adapter.conversation_mcp import ConversationContext
+
+    return ConversationContext(cfg, **kw)
+
+
+def _audit_subprocess(log_dir, code, extra_env=None):
+    """Run python -c with the adapter importable and the audit dir set."""
+    import subprocess
+
+    adapter = Path(__file__).resolve().parents[2] / "adapter"
+    env = os.environ.copy()
+    for key in [k for k in env
+                if k.startswith(("MEM0_", "PLUGIN_OPTION_", "CLAUDE_PLUGIN_"))]:
+        env.pop(key, None)
+    env.update({"PYTHONPATH": os.pathsep.join([str(adapter), str(adapter / "core")]),
+                "MEM0_USER_ID": "smoke",
+                "PYTHONIOENCODING": "utf-8",
+                "MEM0_CODE_MCP_LOG_DIR": str(log_dir),
+                "MEM0_CODE_DATA_DIR": str(Path(log_dir).parent / "data")})
+    env.update(extra_env or {})
+    return subprocess.run([sys.executable, "-c", code], env=env,
+                          capture_output=True, timeout=120)
+
+
+@pytest.mark.p2
+def test_s1001_one_line_per_call(isolated_env, cfg, audit_log_dir):
+    """S1001: one JSON line per tools/call with required fields; twice -> two."""
+    from mem0_adapter import conversation_mcp as mcp
+
+    ctx = _audit_ctx(cfg)
+    try:
+        mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "conversation_search",
+                                       "arguments": {"query": "alpha"}}}, ctx)
+        files = list(audit_log_dir.glob("mcp-*.jsonl"))
+        assert len(files) == 1
+        lines = [json.loads(x) for x in
+                 files[0].read_text("utf-8").splitlines() if x.strip()]
+        assert len(lines) == 1
+        rec = lines[0]
+        for key in ("ts", "epoch_ms", "kind", "server", "tool", "conn", "pid",
+                    "cwd", "status", "rpc_id", "duration_ms", "args"):
+            assert key in rec, key
+        assert rec["duration_ms"] >= 0
+        mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                            "params": {"name": "conversation_list",
+                                       "arguments": {}}}, ctx)
+        assert len([x for x in files[0].read_text("utf-8").splitlines() if x.strip()]) == 2
+    finally:
+        ctx.close()
+
+
+@pytest.mark.p2
+def test_s1002_timestamps_and_rollover(isolated_env, cfg, audit_log_dir,
+                                       freeze_clock, audit_lines):
+    """S1002: ts local+offset, epoch_ms matches, file date == ts date; midnight roll."""
+    from mem0_adapter import conversation_mcp as mcp
+    import datetime as dt
+
+    freeze_clock(dt.datetime(2026, 12, 11, 23, 59, 59, 999000))
+    ctx = _audit_ctx(cfg)
+    try:
+        mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "conversation_list",
+                                       "arguments": {}}}, ctx)
+        freeze_clock(dt.datetime(2026, 12, 12, 0, 0, 0, 1000))
+        mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                            "params": {"name": "conversation_list",
+                                       "arguments": {}}}, ctx)
+    finally:
+        ctx.close()
+    files = sorted(p.name for p in audit_log_dir.glob("mcp-*.jsonl"))
+    assert files == ["mcp-2026-12-11.jsonl", "mcp-2026-12-12.jsonl"]
+    rec = audit_lines(audit_log_dir / "mcp-2026-12-11.jsonl")[0]
+    assert "+00:00" in rec["ts"] or rec["ts"][-6] in "+-"  # local offset present
+    assert int(rec["epoch_ms"]) == int(dt.datetime.fromisoformat(rec["ts"]).timestamp() * 1000)
+    assert rec["ts"][:10] == "2026-12-11"
+
+
+@pytest.mark.p2
+def test_s1003_initialize_once(isolated_env, cfg, audit_log_dir, audit_lines):
+    """S1003: initialize logged once with clientInfo; ping/tools/list not logged."""
+    from mem0_adapter import conversation_mcp as mcp
+
+    ctx = _audit_ctx(cfg)
+    try:
+        for i in range(2):
+            mcp.handle_request({"jsonrpc": "2.0", "id": i, "method": "initialize",
+                                "params": {"clientInfo": {"name": "copilot-cli",
+                                                          "version": "9"}}}, ctx)
+        mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "ping"}, ctx)
+        mcp.handle_request({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}, ctx)
+        mcp.handle_request({"jsonrpc": "2.0", "id": 5, "method": "initialize"}, ctx)
+    finally:
+        ctx.close()
+    lines = audit_lines(audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert len(lines) == 1
+    assert lines[0]["kind"] == "initialize"
+    assert lines[0]["client"] == {"name": "copilot-cli", "version": "9"}
+
+
+@pytest.mark.p2
+def test_s1004_all_four_tools(isolated_env, cfg, audit_log_dir, audit_lines):
+    """S1004: one line per companion tool with per-tool args summary; empty args ok."""
+    from mem0_adapter import conversation_mcp as mcp
+
+    ctx = _audit_ctx(cfg)
+    try:
+        calls = [("conversation_search", {"query": "q", "limit": 5}),
+                 ("conversation_list", {}),
+                 ("conversation_open", {"session_id": "ghost"}),
+                 ("memory_sources", {"memory_id": "m-1"})]
+        for i, (name, args) in enumerate(calls):
+            mcp.handle_request({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                                "params": {"name": name, "arguments": args}}, ctx)
+    finally:
+        ctx.close()
+    lines = audit_lines(audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert [r["tool"] for r in lines] == [c[0] for c in calls]
+    by = {r["tool"]: r for r in lines}
+    assert by["conversation_search"]["args"] == {"query": "q", "limit": 5}
+    assert by["conversation_list"]["args"] == {}
+    assert by["conversation_open"]["args"] == {"session_id": "ghost"}
+    assert by["memory_sources"]["args"] == {"memory_id": "m-1"}
+    assert by["conversation_search"]["result"]["count"] == 0
+    assert by["conversation_open"]["status"] == "error"
+
+
+@pytest.mark.p2
+def test_s1005_input_error_logged(isolated_env, cfg, audit_log_dir, audit_lines):
+    """S1005: input error -> status error line, bounded message; response isError."""
+    from mem0_adapter import conversation_mcp as mcp
+
+    ctx = _audit_ctx(cfg)
+    try:
+        resp = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "conversation_open",
+                        "arguments": {"session_id": "nope"}}}, ctx)
+        assert resp["result"]["isError"] is True
+        resp2 = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "not_a_tool", "arguments": {}}}, ctx)
+        assert resp2["result"]["isError"] is True
+    finally:
+        ctx.close()
+    lines = audit_lines(audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert len(lines) == 2
+    for rec in lines:
+        assert rec["status"] == "error"
+        assert rec["error"]["type"]
+        assert len(rec["error"]["message"]) <= 300
+
+
+@pytest.mark.p2
+def test_s1006_unexpected_exception(isolated_env, cfg, audit_log_dir, audit_lines,
+                                    capfd, monkeypatch):
+    """S1006: internal exception logged; stdout stays clean."""
+    from mem0_adapter import conversation_mcp as mcp
+
+    def boom(ctx, name, args):
+        raise RuntimeError("kaboom\nsecond line")
+
+    monkeypatch.setattr(mcp, "_dispatch", boom)
+    ctx = _audit_ctx(cfg)
+    try:
+        resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": "conversation_list",
+                                              "arguments": {}}}, ctx)
+        assert resp["result"]["isError"] is True
+    finally:
+        ctx.close()
+    captured = capfd.readouterr()
+    assert captured.out == ""
+    lines = audit_lines(audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert lines[0]["status"] == "error"
+    assert lines[0]["error"]["type"] == "RuntimeError"
+    # raw file line still parses (newline JSON-escaped)
+    raw = (audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl").read_text("utf-8")
+    assert len(raw.strip().splitlines()) == 1
+
+
+@pytest.mark.p2
+def test_s1007_redaction(isolated_env, cfg, audit_log_dir):
+    """S1007: secrets never logged, including one straddling the bound."""
+    from mem0_adapter import conversation_mcp as mcp
+
+    ctx = _audit_ctx(cfg)
+    try:
+        mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "conversation_search",
+                                       "arguments":
+                                           {"query": "use api_key=sk-abcdefghijklmnopqrstuvwxyz012345"}}},
+                           ctx)
+        mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                            "params": {"name": "conversation_search",
+                                       "arguments":
+                                           {"query": "a" * 290 + "sk-abcdefghijklmnopqrst"}}}, ctx)
+    finally:
+        ctx.close()
+    text = (audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl").read_text("utf-8")
+    assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in text
+    assert "sk-abcdefghijklmnopqrst" not in text
+    assert "[REDACTED]" in text
+
+
+@pytest.mark.p2
+def test_s1008_include_args_and_disabled(isolated_env, cfg, audit_lines):
+    """S1008 edge variants: include_args=false; enabled=false -> no file."""
+    from mem0_adapter import mcp_audit
+    from mem0_adapter import conversation_mcp as mcp
+
+    log_dir = isolated_env / "mcpl-off"
+    mcp_audit.configure(env={"MEM0_CODE_MCP_LOG_DIR": str(log_dir),
+                             "MEM0_CODE_MCP_LOG_INCLUDE_ARGS": "0",
+                             "MEM0_CODE_DATA_DIR": str(isolated_env / "data")})
+    ctx = _audit_ctx(cfg)
+    try:
+        mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "conversation_search",
+                                       "arguments": {"query": "keepmeout"}}}, ctx)
+    finally:
+        ctx.close()
+    lines = audit_lines(log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert "args" not in lines[0]
+    assert lines[0]["server"] and lines[0]["status"]
+
+    off_dir = isolated_env / "mcpl-disabled"
+    mcp_audit.configure(env={"MEM0_CODE_MCP_LOG_DIR": str(off_dir),
+                             "MEM0_CODE_MCP_LOG_ENABLED": "false",
+                             "MEM0_CODE_DATA_DIR": str(isolated_env / "data")})
+    ctx = _audit_ctx(cfg)
+    try:
+        mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                            "params": {"name": "conversation_search",
+                                       "arguments": {"query": "x"}}}, ctx)
+    finally:
+        ctx.close()
+    assert not off_dir.exists()
+
+
+@pytest.mark.p2
+def test_s1009_truncation(isolated_env, cfg, audit_log_dir, audit_lines):
+    """S1009: strings bounded by mcp_log_max_chars; 300 vs 301 chars."""
+    from mem0_adapter import conversation_mcp as mcp
+
+    ctx = _audit_ctx(cfg)
+    try:
+        mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "conversation_search",
+                                       "arguments": {"query": "b" * 300}}}, ctx)
+        mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                            "params": {"name": "conversation_search",
+                                       "arguments": {"query": "c" * 301}}}, ctx)
+    finally:
+        ctx.close()
+    lines = audit_lines(audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert lines[0]["args"]["query"] == "b" * 300
+    q1 = lines[1]["args"]["query"]
+    assert len(q1) <= 300 and q1.endswith("]")  # ...[+N] marker
+
+
+@pytest.mark.p2
+def test_s1010_retention(isolated_env, audit_log_dir):
+    """S1010: retention 0/1/365 removes only our old dated files."""
+    from mem0_adapter import mcp_audit
+    import datetime as dt
+
+    today = dt.date.today()
+    audit_log_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("mcp-2020-01-01.jsonl", "mcp-notes.jsonl", "server-2020-01-01.jsonl",
+                 "mcp-old.txt"):
+        (audit_log_dir / name).write_text("x\n", encoding="utf-8")
+    (audit_log_dir / f"mcp-{today.isoformat()}.jsonl").write_text("t\n", encoding="utf-8")
+    for days in ("0", "1", "365"):
+        mcp_audit.configure(env={"MEM0_CODE_MCP_LOG_DIR": str(audit_log_dir),
+                                 "MEM0_CODE_MCP_LOG_RETENTION_DAYS": days,
+                                 "MEM0_CODE_DATA_DIR": str(isolated_env / "data")})
+        names = {p.name for p in audit_log_dir.iterdir()}
+        assert f"mcp-{today.isoformat()}.jsonl" in names
+        assert "mcp-notes.jsonl" in names and "server-2020-01-01.jsonl" in names
+        assert "mcp-old.txt" in names
+        assert "mcp-2020-01-01.jsonl" not in names  # 0/1/365 all older than cutoff
+
+
+@pytest.mark.p2
+def test_s1011_directory_handling(isolated_env, monkeypatch):
+    """S1011: missing dir created; trailing slash/relative/~/unicode resolve."""
+    from mem0_adapter import mcp_audit
+
+    base = isolated_env / "dir cases"
+    env = {"MEM0_CODE_DATA_DIR": str(isolated_env / "data")}
+
+    got = mcp_audit.resolve_log_dir(dict(env, MEM0_CODE_MCP_LOG_DIR=str(base / "a\\")))
+    assert got == base / "a"
+    monkeypatch.chdir(isolated_env)
+    got = mcp_audit.resolve_log_dir(dict(env, MEM0_CODE_MCP_LOG_DIR="rel\\logs"))
+    assert not got.is_absolute() and got.parts[-2:] == ("rel", "logs")
+    got = mcp_audit.resolve_log_dir(dict(env, MEM0_CODE_MCP_LOG_DIR="~/mcp-audit-test"))
+    assert got.is_absolute() and got.name == "mcp-audit-test"
+    got = mcp_audit.resolve_log_dir(dict(env, MEM0_CODE_MCP_LOG_DIR=str(base / "café 部署")))
+    assert got == base / "café 部署"
+
+    # missing dir is created by the first write; dir replaced by a file -> fallback
+    target = base / "café 部署"
+    mcp_audit.configure(env=dict(env, MEM0_CODE_MCP_LOG_DIR=str(target)))
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=1)
+    assert (target / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl").is_file()
+    blocker = base / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    mcp_audit.configure(env=dict(env, MEM0_CODE_MCP_LOG_DIR=str(blocker / "logs")))
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=2)
+    assert (isolated_env / "data" / "logs" / "mcp").is_dir()
+
+
+@pytest.mark.p2
+def test_s1012_fallback_and_double_failure(isolated_env):
+    """S1012: unwritable dir -> fallback with log_fallback; both bad -> silent."""
+    from mem0_adapter import mcp_audit
+
+    blocker = isolated_env / "blk.txt"
+    blocker.write_text("x", encoding="utf-8")
+    data_dir = isolated_env / "data12"
+    mcp_audit.configure(env={"MEM0_CODE_MCP_LOG_DIR": str(blocker / "logs"),
+                             "MEM0_CODE_DATA_DIR": str(data_dir)})
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=1)
+    lines = [json.loads(x) for x in
+             (data_dir / "logs" / "mcp" / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+             .read_text("utf-8").splitlines() if x.strip()]
+    assert lines[0]["log_fallback"] is True
+
+    mcp_audit.configure(env={"MEM0_CODE_MCP_LOG_DIR": str(blocker / "logs"),
+                             "MEM0_CODE_DATA_DIR": str(blocker / "data")})
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=2)  # must not raise
+    still = (data_dir / "logs" / "mcp" / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert len(still.read_text("utf-8").strip().splitlines()) == 1  # line dropped
+
+
+@pytest.mark.p2
+def test_s1013_two_writers(isolated_env, audit_log_dir):
+    """S1013: two processes x 100 lines -> 200 valid JSON lines, both servers."""
+    script = (
+        "import os;"
+        "from mem0_adapter import mcp_audit;"
+        "mcp_audit.configure();"
+        "srv = os.environ['AUDIT_SRV'];"
+        "[mcp_audit.record(server=srv, tool='list_memories', arguments={'i': i},"
+        " result={}, status='ok', error=None, duration_ms=1, rpc_id=i)"
+        " for i in range(100)];"
+        "print('done')"
+    )
+    procs = [_audit_subprocess(audit_log_dir, script, {"AUDIT_SRV": srv})
+             for srv in ("mem0-companion", "mem0-local")]
+    for proc in procs:
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    path = audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl"
+    lines = [json.loads(x) for x in path.read_text("utf-8").splitlines() if x.strip()]
+    assert len(lines) == 200
+    assert {r["server"] for r in lines} == {"mem0-companion", "mem0-local"}
+    assert len({r["conn"] for r in lines}) == 2
+
+
+@pytest.mark.p2
+def test_s1014_delete_and_truncate(isolated_env, cfg, audit_log_dir):
+    """S1014: file deleted between calls -> recreated; external truncate -> append."""
+    from mem0_adapter import mcp_audit
+
+    path = audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl"
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=1)
+    path.unlink()
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=2)
+    assert len(path.read_text("utf-8").strip().splitlines()) == 1
+    path.write_text("", encoding="utf-8")  # external truncate
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=3)
+    assert len(path.read_text("utf-8").strip().splitlines()) == 1
+
+
+@pytest.mark.p2
+def test_s1015_write_failure_is_silent(isolated_env, cfg, audit_log_dir, capfd,
+                                       monkeypatch):
+    """S1015: raising writer -> call still succeeds, stdout clean."""
+    from mem0_adapter import mcp_audit
+    from mem0_adapter import conversation_mcp as mcp
+
+    def boom(directory, line):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mcp_audit, "_write_line", boom)
+    ctx = _audit_ctx(cfg)
+    try:
+        resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": "conversation_list",
+                                              "arguments": {}}}, ctx)
+        assert resp["result"]["isError"] is not True
+    finally:
+        ctx.close()
+    assert capfd.readouterr().out == ""
+    assert not any(audit_log_dir.glob("mcp-*.jsonl"))
+
+
+@pytest.mark.p2
+def test_s1016_decorator_contract(audit_log_dir, audit_lines):
+    """S1016: sync+async, signature preserved, dict/list/str/None returns, kwargs."""
+    import inspect
+
+    from mem0_adapter import mcp_audit
+
+    @mcp_audit.audit_tool("mem0-local")
+    def ret_dict(memory_id: str, text: str) -> dict:
+        return {"memory_id": memory_id}
+
+    @mcp_audit.audit_tool("mem0-local")
+    def ret_list(user_id: str | None = None) -> list:
+        return ["a", "b"]
+
+    @mcp_audit.audit_tool("mem0-local")
+    def ret_str(memory_id: str) -> str:
+        return "gone"
+
+    @mcp_audit.audit_tool("mem0-local")
+    def ret_none(memory_id: str) -> None:
+        return None
+
+    @mcp_audit.audit_tool("mem0-local")
+    async def adelete(memory_id: str, **kw) -> dict:
+        return {"deleted": memory_id}
+
+    @mcp_audit.audit_tool("mem0-local")
+    def raiser(memory_id: str) -> dict:
+        raise ValueError("nope")
+
+    assert ret_dict("m1", "t") == {"memory_id": "m1"}
+    assert ret_list() == ["a", "b"]
+    assert ret_str("m2") == "gone"
+    assert ret_none("m3") is None
+    import asyncio
+
+    assert asyncio.run(adelete("m4", force=True)) == {"deleted": "m4"}
+    with pytest.raises(ValueError):
+        raiser("m5")
+    sig = inspect.signature(ret_dict)
+    assert list(sig.parameters) == ["memory_id", "text"]
+    assert list(inspect.signature(ret_list).parameters) == ["user_id"]
+    assert inspect.signature(ret_list).parameters["user_id"].default is None
+    lines = audit_lines(audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    assert [r["tool"] for r in lines] == ["ret_dict", "ret_list", "ret_str",
+                                          "ret_none", "adelete", "raiser"]
+    assert lines[5]["status"] == "error"
+    assert lines[4]["status"] == "ok"
+
+
+@pytest.mark.p2
+def test_s1017_stack_tool_summaries(audit_log_dir, audit_lines):
+    """S1017: add/search/list/update/delete summaries; empty and 100 KB content."""
+    from mem0_adapter import mcp_audit
+
+    mcp_audit.audit_tool("mem0-local", "add_memory")(lambda content: {"results": [1, 2]})(
+        content="x" * 100_000)
+    mcp_audit.audit_tool("mem0-local", "add_memory")(lambda content: {"results": []})(
+        content="")
+    mcp_audit.audit_tool("mem0-local", "search_memory")(
+        lambda query, user_id=None, top_k=10: {"results": [1, 2, 3]})(
+        query="y" * 5000, top_k=7)
+    mcp_audit.audit_tool("mem0-local", "list_memories")(
+        lambda user_id=None: {"results": [1]})(user_id="frank")
+    mcp_audit.audit_tool("mem0-local", "update_memory")(
+        lambda memory_id, text: {"memory_id": memory_id})(memory_id="m9", text="z" * 9000)
+    mcp_audit.audit_tool("mem0-local", "delete_memory")(
+        lambda memory_id: {"deleted": memory_id})(memory_id="m8")
+    lines = audit_lines(audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+    add1, add2, search, lst, upd, dele = lines
+    assert add1["args"]["content_chars"] == 100_000
+    assert len(add1["args"]["content_excerpt"]) <= 120
+    assert add1["result"] == {"added": 2}
+    assert add2["args"]["content_chars"] == 0
+    assert len(search["args"]["query"]) <= 300 and search["args"]["top_k"] == 7
+    assert search["result"] == {"count": 3}
+    assert lst["args"] == {"user_id": "frank"}
+    assert upd["args"] == {"memory_id": "m9", "text_chars": 9000}
+    assert upd["result"] == {"updated": "m9"}
+    assert dele["result"] == {"deleted": "m8"}
+
+
+@pytest.mark.p2
+def test_s1018_both_servers_one_file(audit_log_dir, audit_lines):
+    """S1018: both servers share the daily file; server field distinguishes."""
+    from mem0_adapter import mcp_audit
+
+    mcp_audit.record(server="mem0-companion", tool="conversation_list", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=1)
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=1)
+    files = list(audit_log_dir.glob("mcp-*.jsonl"))
+    assert len(files) == 1
+    lines = audit_lines(files[0])
+    assert [r["server"] for r in lines] == ["mem0-companion", "mem0-local"]
+    assert lines[0]["ts"] <= lines[1]["ts"]
+
+
+@pytest.mark.p2
+def test_s1019_config_precedence(isolated_env, monkeypatch):
+    """S1019: env > plugin cfg > stack cfg > default; unreadable ignored; blank env."""
+    from mem0_adapter import mcp_audit
+
+    install = isolated_env / "install"
+    install.mkdir()
+    (install / "config.json").write_text(json.dumps({"mcp_log_dir": "stack-logs"}),
+                                         encoding="utf-8")
+    # never fall through to the real machine's stack install
+    monkeypatch.setattr(mcp_audit, "DEFAULT_STACK_INSTALL", str(install))
+    plugin = isolated_env / "plugin"
+    plugin.mkdir()
+    (plugin / "config.json").write_text(
+        json.dumps({"mcp_log_dir": "plug-logs", "mem0_install": str(install)}),
+        encoding="utf-8")
+    env = {"MEM0_PLUGIN_DATA_DIR": str(plugin)}
+    assert mcp_audit.resolve_log_dir(dict(env, MEM0_CODE_MCP_LOG_DIR="C:\\x\\env")) \
+        == Path("C:\\x\\env")
+    assert mcp_audit.resolve_log_dir(env) == plugin / "plug-logs"
+    # plugin config unreadable -> stack config still consulted
+    (plugin / "config.json").write_text("{ broken json", encoding="utf-8")
+    assert mcp_audit.resolve_log_dir(env) == install / "stack-logs"
+    # blank env value ignored
+    assert mcp_audit.resolve_log_dir(dict(env, MEM0_CODE_MCP_LOG_DIR="   ")) \
+        == install / "stack-logs"
+
+
+@pytest.mark.p2
+def test_s1020_connection_identity(isolated_env, audit_log_dir):
+    """S1020: conn differs per process; pid/cwd present; initialize matches conn."""
+    from mem0_adapter import mcp_audit
+
+    script = (
+        "import os;"
+        "from mem0_adapter import mcp_audit;"
+        "mcp_audit.configure();"
+        "mcp_audit.record(server='mem0-local', tool='initialize', kind='initialize',"
+        " client={'name': 'sub'}, rpc_id=0);"
+        "mcp_audit.record(server='mem0-local', tool='list_memories', result={},"
+        " status='ok', error=None, duration_ms=1, rpc_id=1);"
+        "print(os.getpid())"
+    )
+    proc = _audit_subprocess(audit_log_dir, script)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    child_pid = int(proc.stdout.decode().strip())
+    lines = [json.loads(x) for x in
+             (audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl")
+             .read_text("utf-8").splitlines() if x.strip()]
+    assert len(lines) == 2
+    assert {r["pid"] for r in lines} == {child_pid}
+    assert all(r["cwd"] for r in lines)
+    assert lines[0]["conn"] == lines[1]["conn"]
+    assert lines[0]["conn"] != mcp_audit.conn_id()
+
+
+@pytest.mark.p2
+def test_s1021_jsonl_safety(audit_log_dir, audit_lines):
+    """S1021: newlines/tabs/emoji escaped; each line parses; 10 KB excerpt bounded."""
+    from mem0_adapter import mcp_audit
+
+    mcp_audit.record(server="mem0-local", tool="add_memory",
+                     arguments={"content": "line1\nline2\ttab 🚀 café 部署"},
+                     result={"results": [1]}, status="ok", error=None,
+                     duration_ms=1, rpc_id=1)
+    mcp_audit.record(server="mem0-local", tool="add_memory",
+                     arguments={"content": "w" * 10_000},
+                     result=None, status="ok", error=None, duration_ms=1, rpc_id=2)
+    path = audit_log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl"
+    raw_lines = path.read_text("utf-8").strip().splitlines()
+    assert len(raw_lines) == 2
+    recs = [json.loads(x) for x in raw_lines]
+    assert recs[0]["args"]["content_excerpt"].startswith("line1")
+    assert len(recs[1]["args"]["content_excerpt"]) <= 120
+
+
+@pytest.mark.p2
+def test_s1022_retention_rotation(isolated_env, audit_log_dir):
+    """S1022: today's file never deleted; non-mcp-*.jsonl untouched incl. mcp-old.txt."""
+    from mem0_adapter import mcp_audit
+
+    today = time.strftime("%Y-%m-%d")
+    audit_log_dir.mkdir(parents=True, exist_ok=True)
+    (audit_log_dir / f"mcp-{today}.jsonl").write_text("keep\n", encoding="utf-8")
+    (audit_log_dir / "mcp-old.txt").write_text("keep\n", encoding="utf-8")
+    (audit_log_dir / "mcp-2019-01-01.jsonl").write_text("gone\n", encoding="utf-8")
+    mcp_audit.configure(env={"MEM0_CODE_MCP_LOG_DIR": str(audit_log_dir),
+                             "MEM0_CODE_MCP_LOG_RETENTION_DAYS": "1",
+                             "MEM0_CODE_DATA_DIR": str(isolated_env / "data")})
+    mcp_audit.record(server="mem0-local", tool="list_memories", result={},
+                     status="ok", error=None, duration_ms=1, rpc_id=1)
+    names = {p.name for p in audit_log_dir.iterdir()}
+    assert f"mcp-{today}.jsonl" in names
+    assert "mcp-old.txt" in names
+    assert "mcp-2019-01-01.jsonl" not in names
+    assert (audit_log_dir / f"mcp-{today}.jsonl").read_text("utf-8").startswith("keep")
+

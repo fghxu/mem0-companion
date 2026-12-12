@@ -66,6 +66,13 @@ DEFAULTS: dict[str, Any] = {
     # R-OBS-01/TC-SEC-02: cap of the redacted payload written to logs\hooks.jsonl.
     # An unbounded hook log is a secret-retention leak of a different kind.
     "hook_log_max_chars": 2000,
+    # F10 (2026-12-11): daily MCP invocation audit log shared by both servers.
+    # mcp_audit.resolve_log_dir() is the shared resolver for the stack side too.
+    "mcp_log_dir": r"C:\temp\logs\mem0",
+    "mcp_log_enabled": True,
+    "mcp_log_max_chars": 300,
+    "mcp_log_include_args": True,
+    "mcp_log_retention_days": None,
     "on_demand_recall": {
         "enabled": True,
         "phrases": [
@@ -197,8 +204,21 @@ def _coerce(value: Any, template: Any, key: str, warnings: list[str]) -> Any:
             warnings.append(f"config: env knob {key}={value!r} is not JSON; ignored")
             return None
         return parsed
-    if template is None or isinstance(template, str):
+    if isinstance(template, str):
         return str(value)
+    if template is None:
+        # Null-default knobs (e.g. mcp_log_retention_days) still have a domain
+        # type; parse numbers so validation sees an int/float, not "7".
+        text = str(value).strip()
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        return text
     return value
 
 
@@ -268,6 +288,19 @@ def _validate(raw: Mapping[str, Any]) -> None:
             raise ConfigError(f"config: {key}={val!r} is invalid; expected a non-negative integer")
     if raw.get("hook_log_max_chars", 0) < 1:
         raise ConfigError("config: hook_log_max_chars must be >= 1 (0 would disable the hook audit log)")
+    # F10: the MCP audit log switches.
+    mcm = raw.get("mcp_log_max_chars")
+    if isinstance(mcm, bool) or not isinstance(mcm, int) or mcm < 1:
+        raise ConfigError("config: mcp_log_max_chars must be an integer >= 1")
+    retention = raw.get("mcp_log_retention_days")
+    if retention is not None and (isinstance(retention, bool)
+                                  or not isinstance(retention, int) or retention < 0):
+        raise ConfigError("config: mcp_log_retention_days must be null or an integer >= 0")
+    for key in ("mcp_log_enabled", "mcp_log_include_args"):
+        if not isinstance(raw.get(key), bool):
+            raise ConfigError(f"config: {key} must be a boolean")
+    if not str(raw.get("mcp_log_dir") or "").strip():
+        raise ConfigError("config: mcp_log_dir must be a non-empty path")
     for key in ("warm_bridge", "bridge_fallback"):
         if not isinstance(raw.get(key), bool):
             raise ConfigError(f"config: {key}={raw.get(key)!r} is invalid; expected a boolean")
@@ -388,6 +421,12 @@ class Config:
         self.search_scope: str = raw["search_scope"]
         self.min_query_chars: int = raw["min_query_chars"]
         self.hook_log_max_chars: int = raw["hook_log_max_chars"]
+        # F10: MCP audit log (mcp_audit.configure reads these via cfg.get()).
+        self.mcp_log_dir: str = raw["mcp_log_dir"]
+        self.mcp_log_enabled: bool = raw["mcp_log_enabled"]
+        self.mcp_log_max_chars: int = raw["mcp_log_max_chars"]
+        self.mcp_log_include_args: bool = raw["mcp_log_include_args"]
+        self.mcp_log_retention_days = raw["mcp_log_retention_days"]
         self.transcript_search_roots: list = raw["transcript_search_roots"]
         self.on_demand_recall: dict = raw["on_demand_recall"]
         self.archive: dict = raw["archive"]

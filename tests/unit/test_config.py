@@ -326,6 +326,50 @@ def test_cfg_07_load_config_safe_never_raises_on_bad_enum(tmp_path):
     assert seen and "hook_coverage" in seen[0]
 
 
+# ------------------------------------------------------------------ F10 mcp_log keys
+
+
+def test_f10_mcp_log_defaults(tmp_path):
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.mcp_log_dir == DEFAULTS["mcp_log_dir"]
+    assert cfg.mcp_log_enabled is True
+    assert cfg.mcp_log_max_chars == 300
+    assert cfg.mcp_log_include_args is True
+    assert cfg.mcp_log_retention_days is None
+
+
+def test_f10_mcp_log_env_overrides(tmp_path):
+    cfg = load_config(data_dir=tmp_path, env={
+        "MEM0_CODE_MCP_LOG_DIR": str(tmp_path / "logs"),
+        "MEM0_CODE_MCP_LOG_ENABLED": "false",
+        "MEM0_CODE_MCP_LOG_MAX_CHARS": "120",
+        "MEM0_CODE_MCP_LOG_INCLUDE_ARGS": "0",
+        "MEM0_CODE_MCP_LOG_RETENTION_DAYS": "7",
+    })
+    assert cfg.mcp_log_dir == str(tmp_path / "logs")
+    assert cfg.mcp_log_enabled is False
+    assert cfg.mcp_log_max_chars == 120
+    assert cfg.mcp_log_include_args is False
+    # null-default knob must coerce to int, not the string "7"
+    assert cfg.mcp_log_retention_days == 7
+
+
+def test_f10_mcp_log_validation(tmp_path):
+    with pytest.raises(ConfigError):
+        load_config(data_dir=tmp_path, env={"MEM0_CODE_MCP_LOG_MAX_CHARS": "0"})
+    write_json(tmp_path / "config.json", {"mcp_log_retention_days": -3})
+    with pytest.raises(ConfigError):
+        load_config(data_dir=tmp_path, env={})
+    write_json(tmp_path / "config.json", {"mcp_log_enabled": "yes please"})
+    with pytest.raises(ConfigError):
+        load_config(data_dir=tmp_path, env={})
+    (tmp_path / "config.json").unlink()
+    # invalid bool via env: warning + default (same policy as other bool knobs)
+    cfg = load_config(data_dir=tmp_path, env={"MEM0_CODE_MCP_LOG_ENABLED": "maybe"})
+    assert cfg.mcp_log_enabled is True
+    assert any("mcp_log_enabled" in w for w in cfg.warnings)
+
+
 # ---------------------------------------------------------------- TC-CFG-08
 
 

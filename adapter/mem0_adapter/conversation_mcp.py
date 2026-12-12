@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -232,8 +233,9 @@ class ConversationContext:
     from config and every read is scoped to it (TC-MCP-07).
     """
 
-    def __init__(self, cfg, *, registry=None, archive_index=None) -> None:
+    def __init__(self, cfg, *, registry=None, archive_index=None, audit=None) -> None:
         from mem0_adapter import archive_index as ai
+        from mem0_adapter import mcp_audit
         from mem0_adapter.provenance import open_registry
 
         self.cfg = cfg
@@ -244,6 +246,9 @@ class ConversationContext:
         # registry enables a one-time auto-rebuild if the index predates the title column (F7).
         self.archive_index = (archive_index if archive_index is not None
                               else ai.ArchiveIndex(ai.index_path(cfg), registry=self.registry))
+        # F10: audit sink; tests inject a collector instead of the file writer.
+        self.audit = audit if audit is not None else mcp_audit
+        self._initialized_logged = False
 
     def close(self) -> None:
         if self._own_registry:
@@ -324,6 +329,12 @@ def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | N
         return None
     if method == "initialize":
         requested = (message.get("params") or {}).get("protocolVersion")
+        # F10/S1003: one initialize line per process, with the client identity.
+        if not ctx._initialized_logged:
+            ctx._initialized_logged = True
+            ctx.audit.record(server=SERVER_NAME, tool="initialize", kind="initialize",
+                             rpc_id=request_id,
+                             client=(message.get("params") or {}).get("clientInfo"))
         return {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -340,12 +351,29 @@ def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | N
     if method == "tools/call":
         params = message.get("params") or {}
         name = params.get("name")
+        started = time.perf_counter()
+        status = "ok"
+        failure: Exception | None = None
+        payload: Any = None
         try:
-            result = _tool_response(_dispatch(ctx, name, params.get("arguments")))
+            payload = _dispatch(ctx, name, params.get("arguments"))
+            result = _tool_response(payload)
         except ToolInputError as exc:
+            status, failure = "error", exc
             result = _tool_response(str(exc), is_error=True)
         except Exception as exc:  # never leak a traceback to the agent
+            status, failure = "error", exc
             result = _tool_response(f"Conversation tool failed: {exc}", is_error=True)
+        finally:
+            # F10/S1001: exactly one audit line per tools/call, ok or error.
+            try:
+                ctx.audit.record(server=SERVER_NAME, tool=str(name),
+                                 arguments=params.get("arguments"), result=payload,
+                                 status=status, error=failure,
+                                 duration_ms=(time.perf_counter() - started) * 1000,
+                                 rpc_id=request_id)
+            except Exception:  # noqa: BLE001 - auditing must never break the call
+                pass
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
     if request_id is None:
         return None
@@ -354,10 +382,12 @@ def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | N
 
 
 def main(argv: list[str] | None = None) -> int:
+    from mem0_adapter import mcp_audit
     from mem0_adapter.config import load_config
 
     del argv
     cfg = load_config()
+    mcp_audit.configure(cfg)
     ctx = ConversationContext(cfg)
     try:
         for raw_line in sys.stdin:

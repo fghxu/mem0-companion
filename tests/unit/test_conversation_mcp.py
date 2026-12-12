@@ -194,3 +194,111 @@ def test_f7_memory_sources_unknown_id_message(tmp_path):
         assert "outside companion capture" in str(exc.value)
     finally:
         ctx.close()
+
+
+# ---------------------------------------------------------------- F10 audit sink
+
+
+class _AuditSink:
+    """Collects record() kwargs instead of writing files."""
+
+    def __init__(self):
+        self.records: list[dict] = []
+
+    def record(self, **kwargs):
+        self.records.append(kwargs)
+
+
+def _audit_ctx(tmp_path):
+    cfg = _cfg(tmp_path)
+    idx = ai.ArchiveIndex(ai.index_path(cfg))
+    from mem0_adapter.provenance import open_registry
+    reg = open_registry(cfg)
+    sink = _AuditSink()
+    return mcp.ConversationContext(cfg, registry=reg, archive_index=idx, audit=sink), sink
+
+
+def test_f10_tools_call_records_one_line(tmp_path):
+    ctx, sink = _audit_ctx(tmp_path)
+    try:
+        resp = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+             "params": {"name": "conversation_search",
+                        "arguments": {"query": "postgres"}}}, ctx)
+        assert resp["result"]["isError"] is not True
+        assert len(sink.records) == 1
+        rec = sink.records[0]
+        assert rec["server"] == "mem0-companion"
+        assert rec["tool"] == "conversation_search"
+        assert rec["status"] == "ok"
+        assert rec["rpc_id"] == 7
+        assert rec["arguments"] == {"query": "postgres"}
+        assert rec["result"]["count"] == 0  # empty index; shape is what matters
+        assert rec["error"] is None
+        assert rec["duration_ms"] >= 0
+    finally:
+        ctx.close()
+
+
+def test_f10_error_call_records_error(tmp_path):
+    ctx, sink = _audit_ctx(tmp_path)
+    try:
+        resp = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+             "params": {"name": "conversation_open",
+                        "arguments": {"session_id": "nope"}}}, ctx)
+        assert resp["result"]["isError"] is True
+        assert len(sink.records) == 1
+        rec = sink.records[0]
+        assert rec["status"] == "error"
+        assert isinstance(rec["error"], mcp.ToolInputError)
+        assert rec["result"] is None
+    finally:
+        ctx.close()
+
+
+def test_f10_initialize_logged_once(tmp_path):
+    ctx, sink = _audit_ctx(tmp_path)
+    try:
+        for i in range(3):
+            mcp.handle_request({"jsonrpc": "2.0", "id": i, "method": "initialize",
+                                "params": {"clientInfo": {"name": "copilot-cli"}}}, ctx)
+        assert len(sink.records) == 1
+        rec = sink.records[0]
+        assert rec["kind"] == "initialize"
+        assert rec["client"] == {"name": "copilot-cli"}
+    finally:
+        ctx.close()
+
+
+def test_f10_ping_and_tools_list_not_logged(tmp_path):
+    ctx, sink = _audit_ctx(tmp_path)
+    try:
+        mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "ping"}, ctx)
+        mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, ctx)
+        mcp.handle_request({"method": "notifications/initialized"}, ctx)
+        mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "bogus/method"}, ctx)
+        assert sink.records == []
+    finally:
+        ctx.close()
+
+
+def test_f10_audit_failure_does_not_break_call(tmp_path):
+    class _Boom:
+        def record(self, **kwargs):
+            raise RuntimeError("audit down")
+
+    cfg = _cfg(tmp_path)
+    idx = ai.ArchiveIndex(ai.index_path(cfg))
+    from mem0_adapter.provenance import open_registry
+    ctx = mcp.ConversationContext(cfg, registry=open_registry(cfg),
+                                  archive_index=idx, audit=_Boom())
+    try:
+        resp = mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+             "params": {"name": "conversation_search",
+                        "arguments": {"query": "postgres"}}}, ctx)
+        assert resp["result"]["isError"] is not True
+        assert resp["result"]["content"][0]["text"]
+    finally:
+        ctx.close()

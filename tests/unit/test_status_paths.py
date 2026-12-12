@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -268,6 +269,24 @@ def test_f8_paths_mode_skips_evidence_and_warnings(tmp_path, monkeypatch):
     report = status_mod.status_report(paths_only=True)
     assert "evidence" not in report
     assert "warnings" not in report
+
+
+def test_f10_status_includes_mcp_log(tmp_path, monkeypatch):
+    """F10.4: status carries the resolved mcp_log dir/writability/size."""
+    data = tmp_path / "data"
+    data.mkdir()
+    log_dir = tmp_path / "mcpl"
+    log_dir.mkdir()
+    (log_dir / f"mcp-{time.strftime('%Y-%m-%d')}.jsonl").write_bytes(b"{}\n")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(data))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("MEM0_CODE_MCP_LOG_DIR", str(log_dir))
+
+    report = status_mod.status_report()
+    mlog = report["mcp_log"]
+    assert mlog["dir"] == str(log_dir)
+    assert mlog["writable"] is True
+    assert mlog["today_bytes"] == 3
 
 
 def test_f8_warnings_name_legacy_dirs(tmp_path, monkeypatch):

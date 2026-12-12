@@ -401,6 +401,13 @@ def status_report(*, paths_only: bool = False) -> dict[str, Any]:
     report["legacy_data_dirs"] = _legacy_data_dirs(data_dir)
     # F8/S803: flush evidence summary + one warning per legacy split dir.
     report["evidence"] = _evidence_summary(data_dir, cfg)
+    # F10.4: resolved MCP audit log dir, writability, today's size.
+    try:
+        from mem0_adapter import mcp_audit
+
+        report["mcp_log"] = mcp_audit.status_summary()
+    except Exception as exc:  # noqa: BLE001 - status must never raise
+        report["mcp_log"] = {"error": str(exc)[:200]}
     report["warnings"] = [
         f"legacy data dir {entry['path']} still exists "
         f"({entry['pending']} pending handoffs); run quarantine-legacy"
