@@ -115,12 +115,16 @@ def test_rec_08_output_contract(cfg):
     memories = [_mem("m1", session_id=sid, project="pretoolhook",
                      session_start="2026-12-03T10:00:00Z", memory="Use pnpm workspaces.")]
     memories[0]["reopenable"] = True
+    memories[0]["reopen_kind"] = "archive"
+    memories[0]["archive_path"] = "C:/archive/sess-recall"
+    # A legacy producer field must not leak for a VS Code host.
     memories[0]["reopen_command"] = f"copilot --resume {sid}"
     ctx = recall.format_recall(memories, cfg)
     assert "[session 2ad09bbf" in ctx            # short 8-hex session id
     assert "· 2026-12-03 ·" in ctx               # date
     assert "project pretoolhook]" in ctx         # project id
-    assert "copilot --resume " + sid in ctx      # footer full resumable id
+    assert "C:/archive/sess-recall" in ctx       # honest reopen path
+    assert "copilot --resume" not in ctx         # never an IDE reopen claim
 
 
 # ---------------------------------------------------------------- TC-REC-09

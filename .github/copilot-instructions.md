@@ -1,11 +1,21 @@
 # Workspace instructions
 
-## mem0-local memory tools (user scope convention)
+## Memory tools (`mem0-companion` — the only memory surface)
 
-- For personal facts ("my …", preferences, workflow notes): call `add_memory` /
-  `search_memory` **without** `user_id`. The server defaults it to this machine's
-  user (lower-cased Windows username, override: `MEM0_USER_ID`).
-- **Never invent or guess a user_id** from conversation content — names mentioned
-  in chat (human or test names like "Alex") are data, not identity.
-- Only pass an explicit `user_id` when the user names a genuinely different scope.
-- After saving a memory, confirm briefly what was stored and under which scope.
+- Save durable facts with `memory_add`. Pass only `content` (and optionally
+  `category` and `cwd`). The server records the active session, host, and
+  workspace itself.
+- Search with `memory_search`. Default scope is universal; do not narrow to a
+  project or session unless the user asks.
+- Trace a recalled memory with `memory_sources` to get the source session,
+  title, host, workspace, and the reopen contract.
+- Search past conversations with `conversation_search`; render one with
+  `conversation_open`.
+- **Never** invent a `user_id`, session id, archive path, or resume command.
+  Identity and provenance are server-side.
+- When a tool returns `actionable: false` with an `agent_instruction`, stop and
+  tell the user. Do not probe VS Code, `.copilot`, or `workspaceStorage`
+  directories.
+- Do not use any other memory server (`mem0-local` and its `add_memory` /
+  `search_memory` tools). It writes memories without provenance, which makes
+  them impossible to trace or reopen.

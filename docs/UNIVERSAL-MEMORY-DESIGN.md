@@ -4,6 +4,13 @@ Companion to [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md). This docume
 
 **Status:** revision 3, 2026-12-12, after the [two design reviews](./DESIGN-REVIEWS-2026-12-12.md). The scope fix and identity migration are separate; see [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md). Supersedes the scoping parts of [DESIGN.md](./DESIGN.md) §5.4, §6.2, §12.1, §14 and [SPEC.md](./SPEC.md) ADR-009.
 
+> **2026-12-13 — write-surface, reopen, and MCP-registration sections are superseded**
+> by [PROVENANCE-INTEGRITY-DESIGN.md](./PROVENANCE-INTEGRITY-DESIGN.md):
+> §7.4 `memory_add` (env-only session, now evidence-based), §6.4
+> `reopen.status_for` (now `reopen_kind` + host-accurate UI/CLI split), §8.4
+> capture context (now also used by `memory_add`), and §10.2's VS Code MCP
+> target (now resolved from the file the host actually reads).
+
 ---
 
 ## 1. Architecture in one picture

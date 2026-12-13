@@ -23,7 +23,15 @@ Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `
 > gates (TC-INS-06/07/09) now lint the `-Harness`/`-HooksFile`/`-UpgradeScope`
 > parameters and run `install.ps1 -WhatIf` end to end.
 >
-> **2026-12-12 revision 3 (latest review).** The Phase 0 gate is scope-only:
+> **2026-12-13 — Provenance-integrity family.** The current gate is
+> **TC-PI-01…54** in
+> [PROVENANCE-INTEGRITY-SPEC.md](./PROVENANCE-INTEGRITY-SPEC.md) §7 plus the
+> manual checklist [tests/acceptance/PROVENANCE-HOST-CHECKLIST.md](../tests/acceptance/PROVENANCE-HOST-CHECKLIST.md).
+> TC-PI supersedes the reopen expectations in TC-REOPEN-01/10 (a VS Code host no
+> longer yields `reopen_command=copilot --resume`) and the "no provenance raises"
+> behavior in TC-MCP-07/F7.
+>
+> **2026-12-12 revision 3 (review).** The Phase 0 gate is scope-only:
 > **TC-UNI-01…14** plus **TC-ACT-01/02/03/05/06/07**. **TC-ACT-04** (reopen
 > evidence) is a Phase 1 gate. `repo`/`dir` narrow by `project_id` only;
 > `app_id`/`agent_id` are provenance, not narrowing keys. An empty/wildcard

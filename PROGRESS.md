@@ -43,7 +43,36 @@ VS Code host, TC-HAR-09/10 via `install.ps1 -Harness claude-code` / `-Harness co
 
 ---
 
-## 2026-12-12 — Direction change: universal memory (next work)
+## 2026-12-13 — Provenance-integrity release (next work)
+
+**Authority for the next work:** `docs\PROVENANCE-INTEGRITY-SPEC.md` +
+`docs\PROVENANCE-INTEGRITY-DESIGN.md` (revision 1). They supersede
+UNIVERSAL-MEMORY-SPEC FR-SAVE-05 (`memory_add` optional), FR-PRV-03/05 (reopen),
+the §4.5 MCP surface split, and the `vscode` MCP-target/coverage assumptions.
+The analysis and the corrections applied to it are in
+`docs\20261213-145958-analysis.md` and `docs\20261213-145958-response.md`.
+
+**Why:** post-implementation testing found four gaps — two memory surfaces, no
+session binding for MCP writes, archive/index delayed behind the 300 s idle
+flush, and `copilot --resume` presented as a VS Code IDE reopen — plus a fifth
+found during verification: the installer wrote `Code\User\mcp.json` while the
+live tools came from `.copilot\mcp-config.json`.
+
+**TDD state:** the new tests are intentionally red:
+`tests/unit/test_session_context.py`, `test_archive_sync.py`,
+`test_memory_add.py`, `test_reopen_contract.py`, `test_mcp_surface.py`, and
+`test_memory_crud.py` (Phase B). The manual gate is
+`tests/acceptance/PROVENANCE-HOST-CHECKLIST.md`.
+
+**Next action:** implement Phase A exactly as
+`PROVENANCE-INTEGRITY-DESIGN.md` §12 says — `session_context.py`,
+`archive_sync.py`, `memory_add`, the reopen contract, and the MCP surface
+resolver. Do **not** run any identity migration and do **not** change
+`config.json` `user_id`. Then run the host checklist.
+
+---
+
+## 2026-12-12 — Direction change: universal memory (foundation, complete)
 
 **Authority for the next work:** `docs\UNIVERSAL-MEMORY-SPEC.md` +
 `docs\UNIVERSAL-MEMORY-DESIGN.md`. They supersede SPEC ADR-009 scoping and

@@ -8,6 +8,7 @@
 | **Companion design** | [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) |
 | **Supersedes** | [SPEC.md](./SPEC.md) §3.2, §6 (`user_id` / `search_scope`), ADR-009 scoping; [DESIGN.md](./DESIGN.md) §5.4, §6.2, §12.1, §14 scoping |
 | **Migration** | Optional Phase 2 — see §9; Phase 0 does not require it |
+| **Superseded by** | [PROVENANCE-INTEGRITY-SPEC.md](./PROVENANCE-INTEGRITY-SPEC.md) for the write surface (`memory_add`), the reopen contract, and the MCP registration (2026-12-13) |
 
 ---
 
@@ -122,7 +123,7 @@ Rules:
 |---|---|
 | FR-PRV-01 | Every memory record keeps the provenance fields from FR-SAVE-02. |
 | FR-PRV-02 | Recall output includes the short session id, the session date, the **recorded source harness**, the workspace (tail or full), and the project. |
-| FR-PRV-03 | The footer uses the **recorded source harness**, never the harness doing the recall. It includes a resume command only when that command is verified for the recorded host **and the specific session is known**; otherwise it says the source cannot be reopened from this record. |
+| FR-PRV-03 | The footer uses the **recorded source harness**, never the harness doing the recall. It includes a resume command only when that command is verified for the recorded host **and the specific session is known**; otherwise it says the source cannot be reopened from this record. **Superseded in part:** for `host="vscode"` the footer shows the archive path, never `copilot --resume` (see PROVENANCE-INTEGRITY-SPEC PI-5). |
 | FR-PRV-04 | `memory_sources` returns: `memory_id`, `session_id`, `machine`, `origin`, `source_agent`, `source_harness`, `title`, `workspace`, `project`, `repo_root`, `branch`, `archive_path`, `session_start`, `session_end`, `event_range`, `provenance_quality`, `reopenable`, `reopen_command`, `reopen_reason`, `sync_state`. |
 | FR-PRV-05 | An archive path is offered only when the **specific file exists**; a resume command only when the recorded host is verified **and the specific session is in the registry/archive**. Never fabricate a UUID, archive path, or command. |
 | FR-PRV-06 | Migration changes **eligibility only**. It does not create an archive or provenance registry entry; a migrated record may be recallable and not reopenable. |
@@ -146,13 +147,15 @@ Rules:
 | Tool | Requirement |
 |---|---|
 | `memory_search` | **New.** `query` required; `top_k` 1–20 (default 5); `scope` `global`/`repo`/`dir`/`mine` (default `global`); `category?`; `run_id?`; `cwd?`. No `user_id` argument. Returns facts with **recorded-source** provenance and reopen status. |
-| `memory_add` | **SHOULD, optional.** `content` required; `user_id=cfg.user_id`; optional provenance from the harness environment. |
+| `memory_add` | **SUPERSEDED 2026-12-13 — now mandatory.** See [PROVENANCE-INTEGRITY-SPEC.md](./PROVENANCE-INTEGRITY-SPEC.md) PI-1.1/PI-2: `content` required; the server resolves the active session from evidence and writes provenance. The old "optional, provenance from the environment" wording is void because a stdio MCP server has no per-chat environment. |
 | `memory_sources` | Existing; extend with `source_harness`, `provenance_quality`, `reopenable`, `reopen_command`, `reopen_reason`. |
 | `conversation_search` | Existing; add `machine?` (default: all machines in the local registry) and return reopen status. |
 | `conversation_open` | Existing; return a command only for the **recorded** source harness and only when verified; otherwise return the archive path or `null`. |
 | `conversation_list` | Existing; add `machine?` (default: all machines). |
 
 MCP narrowing rules: read `_meta` from the request `params`, never from tool arguments. Use the client-provided workspace for `repo`/`dir`; never fall back to the server's `os.getcwd()`. Redact returned memory text at the MCP boundary, as the current hook does.
+
+> **2026-12-13 — superseded in part.** `mem0-companion` must be the only agent-facing memory surface; the "keep `mem0-local` for CRUD" assumption is replaced by an explicit CRUD tool allowlist and later companion CRUD. See [PROVENANCE-INTEGRITY-SPEC.md](./PROVENANCE-INTEGRITY-SPEC.md) PI-1 and PI-6.
 
 ### 4.6 Migration (optional Phase 2)
 

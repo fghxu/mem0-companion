@@ -48,7 +48,10 @@ def test_reopen_01_uses_recorded_source_harness(reopen, tmp_path):
     status = reopen.status_for(_meta(), registry)
     assert status["source_harness"] == "vscode"
     assert status["reopenable"] is True
-    assert status["reopen_command"] == "copilot --resume sess-1"
+    assert status["reopen_kind"] == "archive"
+    # VS Code has no external chat URI: the CLI command is not an IDE reopen.
+    assert status["reopen_command"] is None
+    assert status["terminal_cli_resume"] == "copilot --resume sess-1"
     assert status["archive_path"] == str(archive)
 
 
@@ -146,7 +149,8 @@ def test_reopen_10_archive_directory_with_events_is_reopenable(reopen, tmp_path)
     status = reopen.status_for(_meta(), registry)
     assert status["reopenable"] is True
     assert status["archive_path"] == str(archive)
-    assert status["reopen_command"] == "copilot --resume sess-1"
+    assert status["reopen_command"] is None
+    assert status["terminal_cli_resume"] == "copilot --resume sess-1"
 
 
 def test_reopen_11_empty_archive_directory_is_not_reopenable(reopen, tmp_path):
@@ -176,6 +180,24 @@ def test_reopen_12_empty_archive_directory_unknown_host_not_reopenable(reopen, t
     status = reopen.status_for(_meta(host="unknown"), registry)
     assert status["reopenable"] is False
     assert status["archive_path"] is None
+
+
+def test_reopen_13_copilot_cli_offers_a_terminal_command(reopen, tmp_path):
+    archive = tmp_path / "cli-sess"
+    archive.mkdir()
+    (archive / "events.jsonl").write_text("{}", encoding="utf-8")
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(archive),
+        }
+    })
+    status = reopen.status_for(_meta(host="copilot-cli"), registry)
+    assert status["reopen_kind"] == "terminal-cli"
+    assert status["reopen_command"] == "copilot --resume sess-1"
+    assert status["terminal_cli_only"] is True
+    # The archive is still reported alongside the command.
+    assert status["archive_path"] == str(archive)
 
 
 def test_reopen_09_message_only_archive_is_labelled_partial(reopen, tmp_path):

@@ -111,8 +111,12 @@ def test_mcp_03_open_guaranteed_markdown(cfg, tmp_path, monkeypatch):
         md = Path(out["markdown_path"])
         assert md.is_file()
         assert "exponential backoff capped at five seconds" in md.read_text(encoding="utf-8")
-        # copilot-harness on THIS machine -> resume command present
-        assert out["resume_command"] == f"copilot --resume {sid}"
+        # VS Code host: the archive is the reopen path; the CLI command is
+        # terminal-only and must not be presented as an IDE reopen.
+        assert out["resume_command"] is None
+        assert out["terminal_cli_resume"] == f"copilot --resume {sid}"
+        assert out["terminal_cli_only"] is True
+        assert out["ui_steps"]
     finally:
         ctx.close()
 

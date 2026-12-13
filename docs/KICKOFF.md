@@ -16,6 +16,17 @@ You are the implementing agent for the **Mem0 VS Code Copilot Adapter**. All pro
 | `docs\DESIGN.md` | architecture + detailed designs, contracts, schemas | **only the sections named for your current step** (map below) |
 | `docs\TEST-PLAN.md` | 197 TC-* cases + TDD workflow rules; new TC-UNI/TC-MIG/TC-HAR/TC-MCP cases live in the universal spec | §0 once (first session); then only the current step's category |
 
+> **2026-12-13 — provenance-integrity release (next work).** The universal-memory
+> code is complete, but testing found that a save can still land without
+> provenance and that VS Code reopen was reported as a terminal command. The
+> authoritative requirements and design for the fix are
+> [PROVENANCE-INTEGRITY-SPEC.md](./PROVENANCE-INTEGRITY-SPEC.md) and
+> [PROVENANCE-INTEGRITY-DESIGN.md](./PROVENANCE-INTEGRITY-DESIGN.md), with the
+> [analysis response](./20261213-145958-response.md). Build order is Phase A
+> (single surface, session-correlated `memory_add`, zero-latency archive/index,
+> honest reopen), then Phase B (companion CRUD). Do not run any identity
+> migration.
+>
 > **2026-12-12 — direction change (revision 3 after review).** Phase 0 is the
 > **Copilot scope fix**: default `scope=global`, configured `user_id`, no payload
 > rewrite, no `config.json` `user_id` rewrite. `repo`/`dir` remain opt-in and

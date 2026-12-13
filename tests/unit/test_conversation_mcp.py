@@ -198,13 +198,15 @@ def test_f7_memory_sources_returns_full_fields(tmp_path):
         ctx.close()
 
 
-def test_f7_memory_sources_unknown_id_message(tmp_path):
+def test_f7_memory_sources_unknown_id_returns_a_stop_contract(tmp_path):
+    """A memory with no provenance must end the probe loop, not invite retries."""
     ctx = _ctx(tmp_path)
     try:
-        with pytest.raises(mcp.ToolInputError) as exc:
-            mcp.call_memory_sources(ctx, {"memory_id": "ghost"})
-        assert "No provenance" in str(exc.value)
-        assert "outside companion capture" in str(exc.value)
+        out = mcp.call_memory_sources(ctx, {"memory_id": "ghost"})
+        assert out["status"] == "no-provenance"
+        assert out["reopen_kind"] == "none"
+        assert out["actionable"] is False
+        assert "do not probe" in out["agent_instruction"].lower()
     finally:
         ctx.close()
 
