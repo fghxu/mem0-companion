@@ -1,0 +1,5 @@
+{
+  "session_id": "codex-sess-1",
+  "user_prompt": "We decided to use exponential backoff.",
+  "last_assistant_message": "I will cap it at five seconds."
+}

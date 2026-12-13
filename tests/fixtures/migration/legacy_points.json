@@ -1,0 +1,65 @@
+[
+  {
+    "id": "p-companion",
+    "payload": {
+      "data": "Companion memory",
+      "user_id": "frank",
+      "project_id": "proj-a",
+      "session_id": "sess-1"
+    }
+  },
+  {
+    "id": "p-agent-only",
+    "payload": {
+      "data": "Official plugin agent-only memory",
+      "agent_id": "agent-project",
+      "app_id": "app-shared"
+    }
+  },
+  {
+    "id": "p-official-personal",
+    "payload": {
+      "data": "Official plugin personal memory",
+      "user_id": "frank",
+      "app_id": "app-shared"
+    }
+  },
+  {
+    "id": "p-migrated",
+    "payload": {
+      "data": "Already migrated",
+      "user_id": "default",
+      "migrated_from": {"user_id": "frank"}
+    }
+  },
+  {
+    "id": "p-test-scope",
+    "payload": {
+      "data": "Scratch memory",
+      "user_id": "smoke-test-abc123"
+    }
+  },
+  {
+    "id": "p-junk",
+    "payload": {
+      "not_data": true
+    }
+  },
+  {
+    "id": "p-existing-migrated-from",
+    "payload": {
+      "data": "A record with prior migration metadata",
+      "user_id": "frank",
+      "app_id": "app-shared",
+      "migrated_from": {"user_id": "older-user", "app_id": "older-app"}
+    }
+  },
+  {
+    "id": "p-point-id",
+    "payload": {
+      "id": "payload-id-must-not-be-used",
+      "data": "Point id comes from the scroll record",
+      "user_id": "frank"
+    }
+  }
+]

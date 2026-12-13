@@ -1,0 +1,3 @@
+{"type":"user","uuid":"u1","parentUuid":null,"sessionId":"claude-sess-1","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"We decided to use exponential backoff."}}
+{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"claude-sess-1","timestamp":"2026-12-01T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"I will cap it at five seconds."}]}}
+{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"claude-sess-1","timestamp":"2026-12-01T10:01:00Z","message":{"role":"user","content":"Also add jitter."}}

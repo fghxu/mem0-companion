@@ -1,0 +1,7 @@
+{
+  "hook_event_name": "Stop",
+  "session_id": "codex-sess-1",
+  "transcript_path": null,
+  "cwd": "C:\\git\\demo",
+  "last_assistant_message": "We chose exponential backoff capped at five seconds."
+}

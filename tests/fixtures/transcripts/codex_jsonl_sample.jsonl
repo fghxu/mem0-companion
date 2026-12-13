@@ -1,0 +1,2 @@
+{"type":"message","role":"user","content":"We decided to use exponential backoff."}
+{"type":"message","role":"assistant","content":"I will cap it at five seconds."}

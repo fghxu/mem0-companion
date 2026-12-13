@@ -1,0 +1,7 @@
+{
+  "hook_event_name": "Stop",
+  "session_id": "claude-sess-1",
+  "transcript_path": "C:\\Users\\Frank\\.claude\\projects\\demo\\transcript.jsonl",
+  "cwd": "C:\\git\\demo",
+  "last_assistant_message": "We chose exponential backoff capped at five seconds."
+}

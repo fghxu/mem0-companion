@@ -1,0 +1,7 @@
+{
+  "hook_event_name": "UserPromptSubmit",
+  "session_id": "claude-sess-1",
+  "transcript_path": "C:\\Users\\Frank\\.claude\\projects\\demo\\transcript.jsonl",
+  "cwd": "C:\\git\\demo",
+  "prompt": "What did we decide about the retry policy?"
+}

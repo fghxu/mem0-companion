@@ -1,0 +1,7 @@
+{
+  "hook_event_name": "UserPromptSubmit",
+  "session_id": "codex-sess-1",
+  "transcript_path": null,
+  "cwd": "C:\\git\\demo",
+  "prompt": "What did we decide about the retry policy?"
+}

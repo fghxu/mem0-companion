@@ -1,0 +1,147 @@
+"""TC-REOPEN-* — recall and reopening are separate promises.
+
+The helper must use the recorded source harness and prove that the specific
+session or archive exists. A supported host alone is not enough.
+"""
+from __future__ import annotations
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def reopen():
+    try:
+        from mem0_adapter import reopen
+    except Exception as exc:  # noqa: BLE001
+        pytest.fail(f"mem0_adapter.reopen is not implemented: {exc}")
+    return reopen
+
+
+class Registry:
+    def __init__(self, rows: dict):
+        self.rows = rows
+
+    def get_session(self, machine, session_id):
+        return self.rows.get((machine, session_id))
+
+
+def _meta(**overrides):
+    meta = {
+        "host": "vscode",
+        "session_id": "sess-1",
+        "machine": "machine-1",
+        "provenance_quality": "full",
+    }
+    meta.update(overrides)
+    return meta
+
+
+def test_reopen_01_uses_recorded_source_harness(reopen, tmp_path):
+    archive = tmp_path / "events.jsonl"
+    archive.write_text("{}", encoding="utf-8")
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(archive),
+        }
+    })
+    status = reopen.status_for(_meta(), registry)
+    assert status["source_harness"] == "vscode"
+    assert status["reopenable"] is True
+    assert status["reopen_command"] == "copilot --resume sess-1"
+    assert status["archive_path"] == str(archive)
+
+
+def test_reopen_02_unknown_host_without_archive_is_not_reopenable(reopen):
+    status = reopen.status_for(_meta(host="unknown"), registry=None)
+    assert status["reopenable"] is False
+    assert status["reopen_command"] is None
+    assert status["reopen_reason"] in {"no-archive", "unverified-command"}
+
+
+def test_reopen_03_session_id_without_registry_or_archive_is_not_reopenable(reopen):
+    status = reopen.status_for(_meta(host="unknown"), registry=None)
+    assert status["reopenable"] is False
+    assert status["reopen_reason"] == "no-archive"
+
+
+def test_reopen_04_existing_archive_is_offered_without_a_command(reopen, tmp_path):
+    archive = tmp_path / "messages.jsonl"
+    archive.write_text("{}", encoding="utf-8")
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(archive),
+        }
+    })
+    status = reopen.status_for(
+        _meta(host="claude-code", provenance_quality="full"), registry
+    )
+    assert status["reopenable"] is True
+    assert status["reopen_command"] is None
+    assert status["archive_path"] == str(archive)
+    assert status["reopen_reason"] is None
+
+
+def test_reopen_05_migrated_legacy_record_has_no_fabricated_reopen(reopen):
+    status = reopen.status_for(
+        {
+            "host": "unknown",
+            "session_id": None,
+            "migrated_from": {"user_id": "frank"},
+        },
+        registry=None,
+    )
+    assert status["reopenable"] is False
+    assert status["reopen_command"] is None
+    assert status["archive_path"] is None
+    assert status["reopen_reason"] == "no-session-id"
+
+
+def test_reopen_06_stored_archive_path_must_exist(reopen, tmp_path):
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(tmp_path / "missing.jsonl"),
+        }
+    })
+    status = reopen.status_for(_meta(host="claude-code"), registry)
+    assert status["reopenable"] is False
+    assert status["archive_path"] is None
+    assert status["reopen_command"] is None
+    assert status["reopen_reason"] in {"no-archive", "unverified-command"}
+
+
+def test_reopen_07_verified_host_needs_a_specific_session(reopen):
+    status = reopen.status_for(_meta(host="vscode"), registry=None)
+    assert status["reopenable"] is False
+    assert status["reopen_command"] is None
+    assert status["reopen_reason"] == "no-archive"
+
+
+def test_reopen_08_provenance_quality_defaults_are_explicit(reopen):
+    with_session = reopen.status_for(
+        _meta(host="unknown", provenance_quality=None), registry=None
+    )
+    assert with_session["provenance_quality"] == "metadata-only"
+    without_session = reopen.status_for(
+        {"host": "unknown", "session_id": None}, registry=None
+    )
+    assert without_session["provenance_quality"] == "none"
+
+
+def test_reopen_09_message_only_archive_is_labelled_partial(reopen, tmp_path):
+    archive = tmp_path / "messages.jsonl"
+    archive.write_text("{}", encoding="utf-8")
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(archive),
+        }
+    })
+    status = reopen.status_for(
+        _meta(host="codex", provenance_quality="message-only"), registry
+    )
+    assert status["reopenable"] is True
+    assert status["archive_path"] == str(archive)
+    assert status["reopen_reason"] == "partial-archive"
