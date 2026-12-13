@@ -25,6 +25,7 @@ _VERBS = {
     "doctor": ("mem0_adapter.llm_provider", "main"),
     "bridge": ("mem0_adapter.bridge", "main"),
     "conversation-mcp": ("mem0_adapter.conversation_mcp", "main"),
+    "migrate": ("mem0_adapter.migrate", "main"),
 }
 
 

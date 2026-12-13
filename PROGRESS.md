@@ -81,6 +81,28 @@ to green `test_migrate.py`; live migration stays optional and never touches the 
 without approval. TC-ACT-04 (reopen in the actual VS Code host) is ready to run.
 
 ---
+
+## 2026-12-13 — Phase 2 (optional identity migration) GREEN — nothing applied
+
+**Done:** `migrate.py` with the pure seams (`build_inventory`, `classify_point` — point ID from
+the scroll record, never `payload.id`; `rollback_operations` — restore a prior `migrated_from`,
+delete originally-absent keys, changed points only; `assert_capture_idle`; `apply_actions` —
+backup→set→verify→config-last) plus a stdlib-urllib `QdrantRest` adapter (loopback-only), an
+approval-file loader, an apply journal for rollback, and the `migrate` CLI verb
+(`--inventory-out/--approve/--apply/--verify/--rollback/--yes`, registered in `__main__`);
+`--rehearse` implements FR-MIG-08 (copy → apply → verify → rollback → verify-original →
+drop copy). **No migration was run; `config.json` `user_id` unchanged; the real collection
+was only scanned read-only.** Apply/rollback and `--rehearse` were verified end-to-end
+against throwaway `mem0_test_*` collections (created and deleted).
+
+**Tests:** all 11 `test_migrate.py` cases green; full unit suite green; smoke green;
+integration green except the 4 Phase 3/4 `test_harness_live` parsers/viewer cases.
+
+**Next action:** Phase 3/4 — Claude Code + Codex parsers, archive/viewer support
+(`viewer.render_claude_code`, `parsers.codex`), green `test_harness_live.py`, then
+TC-HAR-09/10 in the installed hosts. TC-ACT-01…07 + TC-ACT-04 operator results still pending.
+
+---
 **Updated:** 2026-12-08 (session 6 — ALL 14 BUILD STEPS COMPLETE + install.ps1 FIXED and RUN)
 **Current step:** 14 COMPLETE (mechanism) — stage-3 eval gate + package CLI (TC-BKF-10, TC-EVL-04) — full suite 288 passed, 1 skipped (the stage-3 gate — needs only `tests/eval/questions/full50.jsonl`; LLM is UP). ALL 8 conformance groups green (install/smoke/net/dedupe/fault/perf/mini/eval).
 **Next step:** NONE for the build plan. **`install.ps1` is fixed and has been RUN on this PC
