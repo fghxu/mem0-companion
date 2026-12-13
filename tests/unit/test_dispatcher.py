@@ -189,6 +189,34 @@ def test_dis_12_payload_logged_redacted(cfg, store):
     assert "sk-supersecretvalue123" not in line
 
 
+# ---------------------------------------------------------------- TC-DIS-15 (Phase 5)
+
+
+def test_dis_15_codex_notify_enqueues_message_only_handoff(cfg, store, monkeypatch):
+    """Codex `notify` (DESIGN §8.2): enqueue a message-only handoff, never capture inline."""
+    launched = []
+    monkeypatch.setattr(hook_runner, "_launch_handoff", lambda p: launched.append(p) or True)
+    payload = {"session_id": "cx-notify-1", "cwd": str(Path.cwd()),
+               "user_prompt": "We decided to use exponential backoff.",
+               "last_assistant_message": "I will cap it at five seconds."}
+    out = dispatcher.run("notify", payload, cfg=cfg, store=store)
+    assert out is None
+    pending = list((Path(cfg.data_dir) / "pending").glob("*.json"))
+    assert pending, "notify must enqueue a handoff"
+    job = json.loads(pending[0].read_text(encoding="utf-8"))
+    ctx = job.get("capture_context") or {}
+    assert ctx.get("parser") == "codex-jsonl"
+    assert ctx.get("provenance_quality") == "message-only"
+    assert job["hook_input"]["user_prompt"].startswith("We decided")
+
+
+def test_dis_16_notify_without_messages_is_silent(cfg, store):
+    payload = {"session_id": "cx-notify-2", "cwd": str(Path.cwd())}
+    out = dispatcher.run("notify", payload, cfg=cfg, store=store)
+    assert out is None
+    assert not list((Path(cfg.data_dir) / "pending").glob("*.json"))
+
+
 # ---------------------------------------------------------------- F1 canonicalization
 # FIX-DESIGN 2026-12-11 F1: camelCase Copilot payloads must record under the real
 # session id (never `unknown-session`), while the raw camelCase shape stays in the log.

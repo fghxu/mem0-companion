@@ -47,7 +47,7 @@ RECALL_HEADING = _recall.RECALL_HEADING
 RESUME_FOOTER = _recall.RESUME_FOOTER
 
 ACTIONS = ("session-start", "user-prompt", "post-tool-use", "subagent-start",
-           "subagent-stop", "stop", "flush", "session-end")
+           "subagent-stop", "stop", "flush", "session-end", "notify")
 
 
 # ----------------------------------------------------------------- dialect sniffing
@@ -264,6 +264,32 @@ def run(action: str, payload: dict, *, cfg, store=None,
                 return None
             handoff.enqueue(payload, reason, repo, session_id,
                             capture_context=build_capture_context(cfg, payload, repo))
+            return None
+
+        if action == "notify":
+            # Codex `notify` (DESIGN §8.2, V-02): the payload carries only the
+            # turn's two messages, so capture is message-only. Record both as
+            # evidence (the worker's prepare_flush needs unflushed events), then
+            # hand off — the hook process never captures inline.
+            user_prompt = str(payload.get("user_prompt") or "").strip()
+            assistant = str(payload.get("last_assistant_message") or "").strip()
+            if not user_prompt and not assistant:
+                return None
+            if session_id == "unknown-session":
+                _log_failure(cfg, RuntimeError("notify without session id"))
+                return None
+            if user_prompt:
+                memory_core.record_user_prompt(
+                    store, {**payload, "prompt": payload.get("user_prompt", "")})
+            hook_runner.default_record_stop(store, payload)
+            repo = store.repo_for_session(session_id, payload.get("cwd"))
+            handoff.reconcile(store)
+            if not store.has_unflushed_events(repo.identity, session_id):
+                return None
+            ctx = build_capture_context(cfg, payload, repo)
+            ctx["parser"] = "codex-jsonl"
+            ctx["provenance_quality"] = "message-only"
+            handoff.enqueue(payload, "notify", repo, session_id, capture_context=ctx)
             return None
 
         return None

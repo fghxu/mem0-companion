@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -143,6 +144,341 @@ def write_hooks_file(target: Path, obj: dict, *, force: bool = False) -> dict:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
     return {"status": "written", "path": str(target)}
+
+
+# ----------------------------------------------------------------- harness targets (DESIGN §10.2)
+#
+# Actual-host evidence 2026-12-13 (V-01/V-02): Claude Code 2.1.58 reads hooks from
+# ``~/.claude/settings.json`` (top-level ``hooks`` object, PascalCase events, matcher
+# groups) and user-level MCP servers from ``~/.claude.json`` (``mcpServers``). Codex
+# CLI 0.153.4 reads ``notify`` (array of strings) and ``[mcp_servers.<name>]`` tables
+# from ``~/.codex/config.toml``.
+
+HARNESS_TARGETS: dict[str, dict[str, str]] = {
+    "vscode": {"hooks": ".copilot/hooks/mem0-adapter.json", "mcp": "Code/User/mcp.json"},
+    "copilot-cli": {"hooks": ".copilot/hooks/mem0-adapter.json",
+                    "mcp": ".copilot/mcp-config.json"},
+    "claude-code": {"settings": ".claude/settings.json", "mcp": ".claude.json"},
+    "codex": {"config": ".codex/config.toml"},
+}
+
+HARNESS_TARGET_ALIASES = {"vscode-copilot": "vscode"}
+
+
+def harness_targets(harness: str, *, home: Path, appdata: Path) -> dict[str, Path]:
+    """Resolve the per-harness file targets (DESIGN §10.2). Unknown harness -> ValueError."""
+    key = str(harness or "").strip().lower()
+    key = HARNESS_TARGET_ALIASES.get(key, key)
+    if key not in HARNESS_TARGETS:
+        raise ValueError(f"unknown harness {harness!r}; expected one of {sorted(HARNESS_TARGETS)}")
+    home, appdata = Path(home), Path(appdata)
+    out: dict[str, Path] = {}
+    for name, rel in HARNESS_TARGETS[key].items():
+        base = appdata if rel.startswith("Code/") else home
+        out[name] = base.joinpath(*rel.split("/"))
+    return out
+
+
+# ----------------------------------------------------------------- Claude Code hooks (§10.3)
+
+CLAUDE_MARKER_KEY = "_mem0_companion"
+
+# event -> (dispatcher action, timeout). Events verified present in the installed
+# Claude Code binary (UserPromptSubmit/Stop/SessionEnd/PostToolUse/PreCompact).
+CLAUDE_EVENTS: dict[str, tuple[str, int]] = {
+    "UserPromptSubmit": ("user-prompt", 6),
+    "Stop": ("stop", 3),
+    "SessionEnd": ("session-end", 3),
+    "PostToolUse": ("post-tool-use", 3),
+    "PreCompact": ("flush --reason pre-compact", 3),
+}
+
+CLAUDE_COVERAGE: dict[str, list[str]] = {
+    "minimum": ["Stop", "SessionEnd"],
+    "medium": ["UserPromptSubmit", "Stop", "SessionEnd"],
+    "full": ["UserPromptSubmit", "PostToolUse", "PreCompact", "Stop", "SessionEnd"],
+}
+
+
+def render_claude_hooks(
+    python_exe: str,
+    dispatcher_path: str,
+    coverage: str = "medium",
+    *,
+    hook_python_mode: str = "auto",
+    platform: str | None = None,
+    warnings: list[str] | None = None,
+) -> dict:
+    """Render the managed Claude Code hooks block (DESIGN §10.2/§10.3).
+
+    The block is a *fragment* (``hooks`` + marker) to be merged into settings.json by
+    :func:`merge_claude_block` — never a whole-file replacement. The marker records the
+    events we manage so uninstall removes exactly them.
+    """
+    if coverage not in CLAUDE_COVERAGE:
+        raise ValueError(
+            f"unknown hook_coverage {coverage!r}; expected one of {sorted(CLAUDE_COVERAGE)}"
+        )
+    events = CLAUDE_COVERAGE[coverage]
+    hook_py = platforms.hook_python(
+        python_exe, mode=hook_python_mode, platform=platform, warnings=warnings
+    )
+    exe = hook_py if " " not in hook_py else f'"{hook_py}"'
+    hooks: dict[str, Any] = {}
+    for event in events:
+        action, timeout = CLAUDE_EVENTS[event]
+        cmd = f'{exe} "{dispatcher_path}" {action} --harness claude-code'
+        hooks[event] = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
+    return {
+        CLAUDE_MARKER_KEY: {"managed_by": "mem0-companion", "version": 1,
+                            "events": sorted(hooks)},
+        "hooks": hooks,
+    }
+
+
+def merge_claude_block(settings: dict, block: dict) -> dict:
+    """Merge our managed block into a Claude settings object (idempotent).
+
+    Foreign hooks (any event/group we did not create) are preserved untouched; a
+    previous managed block is replaced cleanly, so re-install never duplicates.
+    """
+    data = json.loads(json.dumps(settings))  # deep copy; settings are JSON-shaped
+    data = remove_claude_block(data)
+    hooks = data.setdefault("hooks", {})
+    for event, groups in block["hooks"].items():
+        hooks.setdefault(event, []).extend(groups)
+    data[CLAUDE_MARKER_KEY] = json.loads(json.dumps(block[CLAUDE_MARKER_KEY]))
+    return data
+
+
+def remove_claude_block(settings: dict) -> dict:
+    """Remove exactly the events our marker manages; leave everything else byte-equal."""
+    data = json.loads(json.dumps(settings))
+    marker = data.pop(CLAUDE_MARKER_KEY, None)
+    if not isinstance(marker, dict):
+        return data
+    hooks = data.get("hooks")
+    if isinstance(hooks, dict):
+        for event in marker.get("events") or []:
+            hooks.pop(event, None)
+        if not hooks:
+            data.pop("hooks", None)
+    return data
+
+
+# ----------------------------------------------------------------- Codex config.toml (§10.3)
+
+CODEX_NOTIFY_MARKER = "# mem0-companion:notify"
+
+
+def _codex_mcp_marker(name: str) -> str:
+    return f"# mem0-companion:mcp:{name}"
+
+
+def render_codex_notify(python_exe: str, dispatcher_path: str,
+                        *, hook_python_mode: str = "auto",
+                        platform: str | None = None,
+                        warnings: list[str] | None = None) -> list[str]:
+    """The Codex ``notify`` argv: python dispatcher.py notify --harness codex."""
+    hook_py = platforms.hook_python(
+        python_exe, mode=hook_python_mode, platform=platform, warnings=warnings
+    )
+    return [hook_py, str(dispatcher_path), "notify", "--harness", "codex"]
+
+
+def _toml_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return json.dumps(v)
+    if isinstance(v, str):
+        return json.dumps(v)  # JSON string escaping is valid TOML basic-string syntax
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{k} = {_toml_value(x)}" for k, x in v.items()) + " }"
+    raise ValueError(f"cannot render TOML value for {type(v).__name__}")
+
+
+def _split_toml_lines(text: str) -> list[str]:
+    return text.splitlines()
+
+
+def set_codex_notify(text: str, argv: list[str]) -> str:
+    """Set our managed ``notify`` line, replacing only our own (marker-keyed).
+
+    Codex honours exactly one top-level ``notify`` key, and TOML rejects a
+    duplicate, so a foreign ``notify`` is never touched or duplicated: the edit is
+    refused and the operator adds our argv to their own array (DESIGN §10.3
+    refuse/patch policy). Our line is written before the first table header so it
+    stays top-level.
+    """
+    lines = _split_toml_lines(text)
+    new_line = "notify = [" + ", ".join(json.dumps(a) for a in argv) + "]"
+    in_table = False
+    for i, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("["):
+            in_table = True
+        if not in_table and stripped.startswith("notify") and line.strip() != CODEX_NOTIFY_MARKER:
+            raise ValueError(
+                "config.toml already has a notify hook we do not manage; add this to it "
+                "manually: " + new_line
+            )
+        if line.strip() == CODEX_NOTIFY_MARKER and i + 1 < len(lines) \
+                and lines[i + 1].lstrip().startswith("notify"):
+            lines[i + 1] = new_line
+            return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+    # Insert at the top so the key stays top-level even when the file ends inside
+    # a table (appending there would create e.g. projects.notify).
+    out = [CODEX_NOTIFY_MARKER, new_line]
+    if lines and lines[0].strip():
+        out.append("")
+    out.extend(lines)
+    return "\n".join(out) + ("\n" if text.endswith("\n") or not text else "\n")
+
+
+def remove_codex_notify(text: str) -> str:
+    lines = _split_toml_lines(text)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == CODEX_NOTIFY_MARKER and i + 1 < len(lines) \
+                and lines[i + 1].lstrip().startswith("notify"):
+            i += 2
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out) + ("\n" if text.endswith("\n") and out else "")
+
+
+def set_codex_mcp_server(text: str, name: str, entry: dict) -> str:
+    """Idempotently write ``[mcp_servers.<name>]`` with a managed marker above it."""
+    marker = _codex_mcp_marker(name)
+    cleaned = remove_codex_mcp_server(text, name)
+    lines = _split_toml_lines(cleaned)
+    if lines and lines[-1].strip():
+        lines.append("")
+    lines.append(marker)
+    lines.append(f"[mcp_servers.{name}]")
+    for key, value in entry.items():
+        lines.append(f"{key} = {_toml_value(value)}")
+    return "\n".join(lines) + "\n"
+
+
+def remove_codex_mcp_server(text: str, name: str) -> str:
+    """Remove only our marked ``[mcp_servers.<name>]`` table; foreign tables untouched."""
+    marker = _codex_mcp_marker(name)
+    lines = _split_toml_lines(text)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == marker:
+            i += 1  # skip marker
+            if i < len(lines) and lines[i].lstrip().startswith("["):
+                i += 1  # skip our table header
+            while i < len(lines) and not lines[i].lstrip().startswith("[") \
+                    and lines[i].strip() != marker:
+                i += 1  # skip the table body
+            continue
+        out.append(lines[i])
+        i += 1
+    result = "\n".join(out)
+    return result + "\n" if text.endswith("\n") and result and not result.endswith("\n") else result
+
+
+# ----------------------------------------------------------------- scope upgrade policy (§3, Phase 5)
+
+
+def upgrade_scope(config_path: Path, *, dry_run: bool = False) -> dict:
+    """``-UpgradeScope``: legacy installer-default ``repo`` -> ``global`` (DESIGN §3).
+
+    - ``repo`` with NO ``search_scope_source``: the pre-fix installer default — back
+      up the file, set ``global``/``default``.
+    - ``repo``/``dir``/``mine`` marked ``user`` (or explicit dir/mine): preserved.
+    - ``global``/absent: no-op. ``user_id`` is never touched.
+    """
+    config_path = Path(config_path)
+    if not config_path.is_file():
+        return {"status": "absent", "path": str(config_path)}
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "reason": f"config.json unparseable: {exc}"}
+    if not isinstance(data, dict):
+        return {"status": "error", "reason": "config.json is not an object"}
+    scope = str(data.get("search_scope") or "").strip().lower()
+    source = str(data.get("search_scope_source") or "").strip().lower()
+    if scope in ("", "global"):
+        return {"status": "noop", "search_scope": scope or "global"}
+    if scope == "repo" and source != "user":
+        if dry_run:
+            return {"status": "would-upgrade", "from": "repo", "to": "global"}
+        from datetime import datetime, timezone
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = config_path.with_name(f"{config_path.name}.{stamp}.bak")
+        shutil.copy2(config_path, backup)
+        data["search_scope"] = "global"
+        data["search_scope_source"] = "default"
+        config_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
+                               encoding="utf-8")
+        return {"status": "upgraded", "from": "repo", "to": "global",
+                "backup": str(backup), "path": str(config_path)}
+    return {"status": "preserved", "search_scope": scope, "source": source or "explicit"}
+
+
+# ----------------------------------------------------------------- preflight helpers (§10.4)
+
+HARNESS_BINARIES = {"claude-code": "claude", "codex": "codex"}
+
+
+def detect_harness_binary(harness: str, *, timeout: int = 15) -> bool:
+    """True when the harness CLI answers ``--version`` (DESIGN §10.4). vscode/CLI need no probe."""
+    key = HARNESS_TARGET_ALIASES.get(str(harness or "").strip().lower(),
+                                     str(harness or "").strip().lower())
+    exe = HARNESS_BINARIES.get(key)
+    if exe is None:
+        return True
+    try:
+        proc = subprocess.run([exe, "--version"], capture_output=True, timeout=timeout)
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+_MEM0_HINT = re.compile(r"mem0", re.IGNORECASE)
+
+
+def detect_duplicate_engine(harness: str, *, settings: Path | None = None,
+                            config: Path | None = None) -> bool:
+    """True when a *foreign* mem0 capture engine is registered for this harness (§10.4).
+
+    Our own dispatcher commands (path contains ``mem0_adapter``) never count.
+    """
+    key = HARNESS_TARGET_ALIASES.get(str(harness or "").strip().lower(),
+                                     str(harness or "").strip().lower())
+    commands: list[str] = []
+    if key == "claude-code" and settings is not None and Path(settings).is_file():
+        try:
+            data = json.loads(Path(settings).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return False
+        hooks = data.get("hooks") if isinstance(data, dict) else None
+        if isinstance(hooks, dict):
+            for groups in hooks.values():
+                if isinstance(groups, list):
+                    for group in groups:
+                        for h in (group or {}).get("hooks") or []:
+                            if isinstance(h, dict) and h.get("command"):
+                                commands.append(str(h["command"]))
+    elif key == "codex" and config is not None and Path(config).is_file():
+        try:
+            text = Path(config).read_text(encoding="utf-8-sig")
+        except OSError:
+            return False
+        commands = [ln for ln in text.splitlines() if ln.lstrip().startswith("notify")]
+    return any(_MEM0_HINT.search(c) and "mem0_adapter" not in c for c in commands)
 
 
 # ----------------------------------------------------------------- MCP registration
@@ -481,15 +817,44 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--python", required=True); p.add_argument("--dispatcher", required=True)
     p.add_argument("--coverage", default="medium"); p.add_argument("--target", required=True)
     p.add_argument("--force", default="false")
+    p.add_argument("--harness", default="vscode")
     p.add_argument("--hook-python", default="auto", choices=list(platforms.HOOK_PYTHON_MODES))
+
+    p = sub.add_parser("remove-hooks")
+    p.add_argument("--target", required=True); p.add_argument("--harness", required=True)
+
+    p = sub.add_parser("detect")
+    p.add_argument("--harness", required=True)
+    p.add_argument("--settings"); p.add_argument("--config")
+
+    p = sub.add_parser("upgrade-scope")
+    p.add_argument("--config", required=True); p.add_argument("--dry-run", default="false")
 
     p = sub.add_parser("register-mcp")
     p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
+    p.add_argument("--harness", default="vscode")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--entry"); g.add_argument("--entry-file")
 
     p = sub.add_parser("unregister-mcp")
     p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
+    p.add_argument("--harness", default="vscode")
+
+    p = sub.add_parser("set-notify")
+    p.add_argument("--config", required=True)
+    p.add_argument("--python", required=True); p.add_argument("--dispatcher", required=True)
+    p.add_argument("--hook-python", default="auto", choices=list(platforms.HOOK_PYTHON_MODES))
+
+    p = sub.add_parser("remove-notify")
+    p.add_argument("--config", required=True)
+
+    p = sub.add_parser("set-mcp-toml")
+    p.add_argument("--config", required=True); p.add_argument("--name", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--entry"); g.add_argument("--entry-file")
+
+    p = sub.add_parser("remove-mcp-toml")
+    p.add_argument("--config", required=True); p.add_argument("--name", required=True)
 
     p = sub.add_parser("write-config")
     p.add_argument("--data-dir", required=True)
@@ -519,23 +884,131 @@ def main(argv: list[str] | None = None) -> int:
         res = {"candidates": [c["spec"] for c in scan_stack_factories(args.mem0_install)]}
     elif args.cmd == "render-write":
         warnings: list[str] = []
-        obj = render_hooks(
-            args.python, args.dispatcher, coverage=args.coverage,
-            hook_python_mode=args.hook_python, warnings=warnings,
-        )
-        res = write_hooks_file(Path(args.target), obj, force=_bool(args.force))
-        # Print the resolved interpreter so a support engineer can see it without
-        # guessing (DESIGN §6.3).
-        res["hook_python_resolved"] = platforms.hook_python(
-            args.python, mode=args.hook_python
-        )
-        if warnings:
-            res["warnings"] = warnings
+        harness = HARNESS_TARGET_ALIASES.get(args.harness.lower(), args.harness.lower())
+        if harness == "claude-code":
+            # Managed-block merge into settings.json (DESIGN §10.3): never a
+            # whole-file replacement; a file we cannot parse is never touched.
+            target = Path(args.target)
+            try:
+                settings = (json.loads(target.read_text(encoding="utf-8-sig"))
+                            if target.is_file() else {})
+            except (OSError, ValueError):
+                res = {"status": "refused", "reason": "settings-unparseable",
+                       "path": str(target)}
+            else:
+                if not isinstance(settings, dict):
+                    res = {"status": "refused", "reason": "settings-not-an-object",
+                           "path": str(target)}
+                else:
+                    block = render_claude_hooks(
+                        args.python, args.dispatcher, coverage=args.coverage,
+                        hook_python_mode=args.hook_python, warnings=warnings)
+                    merged = merge_claude_block(settings, block)
+                    if target.is_file():
+                        shutil.copy2(target, target.with_name(
+                            target.name + ".mem0-companion.bak"))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(json.dumps(merged, indent=2) + "\n",
+                                      encoding="utf-8")
+                    res = {"status": "written", "path": str(target)}
+                    res["hook_python_resolved"] = platforms.hook_python(
+                        args.python, mode=args.hook_python)
+                    if warnings:
+                        res["warnings"] = warnings
+        else:
+            obj = render_hooks(
+                args.python, args.dispatcher, coverage=args.coverage,
+                hook_python_mode=args.hook_python, warnings=warnings,
+            )
+            res = write_hooks_file(Path(args.target), obj, force=_bool(args.force))
+            # Print the resolved interpreter so a support engineer can see it without
+            # guessing (DESIGN §6.3).
+            res["hook_python_resolved"] = platforms.hook_python(
+                args.python, mode=args.hook_python
+            )
+            if warnings:
+                res["warnings"] = warnings
+    elif args.cmd == "remove-hooks":
+        target = Path(args.target)
+        harness = HARNESS_TARGET_ALIASES.get(args.harness.lower(), args.harness.lower())
+        if harness != "claude-code":
+            res = {"status": "error", "reason": f"remove-hooks supports claude-code only, got {args.harness!r}"}
+        elif not target.is_file():
+            res = {"status": "absent", "path": str(target)}
+        else:
+            try:
+                settings = json.loads(target.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                res = {"status": "error", "reason": f"settings unparseable: {exc}"}
+            else:
+                if not isinstance(settings, dict) or CLAUDE_MARKER_KEY not in settings:
+                    res = {"status": "skipped", "reason": "not-managed", "path": str(target)}
+                else:
+                    out = remove_claude_block(settings)
+                    target.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+                    res = {"status": "removed", "path": str(target)}
+    elif args.cmd == "detect":
+        res = {
+            "harness": args.harness,
+            "binary": detect_harness_binary(args.harness),
+            "duplicate_engine": detect_duplicate_engine(
+                args.harness,
+                settings=Path(args.settings) if args.settings else None,
+                config=Path(args.config) if args.config else None),
+        }
+    elif args.cmd == "upgrade-scope":
+        res = upgrade_scope(Path(args.config), dry_run=_bool(args.dry_run))
     elif args.cmd == "register-mcp":
-        res = register_mcp(Path(args.mcp_json), args.name,
-                           _json_arg(args.entry, args.entry_file))
+        harness = HARNESS_TARGET_ALIASES.get(args.harness.lower(), args.harness.lower())
+        if harness == "codex":
+            res = {"status": "error",
+                   "reason": "codex MCP registration uses set-mcp-toml (config.toml), not --mcp-json"}
+        else:
+            res = register_mcp(Path(args.mcp_json), args.name,
+                               _json_arg(args.entry, args.entry_file))
     elif args.cmd == "unregister-mcp":
         res = unregister_mcp(Path(args.mcp_json), args.name)
+    elif args.cmd == "set-notify":
+        cfg_path = Path(args.config)
+        text = cfg_path.read_text(encoding="utf-8-sig") if cfg_path.is_file() else ""
+        argv = render_codex_notify(args.python, args.dispatcher,
+                                   hook_python_mode=args.hook_python)
+        try:
+            new_text = set_codex_notify(text, argv)
+        except ValueError as exc:
+            res = {"status": "refused", "reason": str(exc)}
+        else:
+            if cfg_path.is_file():
+                shutil.copy2(cfg_path, cfg_path.with_name(cfg_path.name + ".mem0-companion.bak"))
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(new_text, encoding="utf-8")
+            res = {"status": "written", "path": str(cfg_path), "notify": argv}
+    elif args.cmd == "remove-notify":
+        cfg_path = Path(args.config)
+        if not cfg_path.is_file():
+            res = {"status": "absent", "path": str(cfg_path)}
+        else:
+            text = cfg_path.read_text(encoding="utf-8-sig")
+            cfg_path.write_text(remove_codex_notify(text), encoding="utf-8")
+            res = {"status": "removed", "path": str(cfg_path)}
+    elif args.cmd == "set-mcp-toml":
+        cfg_path = Path(args.config)
+        text = cfg_path.read_text(encoding="utf-8-sig") if cfg_path.is_file() else ""
+        new_text = set_codex_mcp_server(text, args.name,
+                                        _json_arg(args.entry, args.entry_file))
+        if cfg_path.is_file():
+            shutil.copy2(cfg_path, cfg_path.with_name(cfg_path.name + ".mem0-companion.bak"))
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(new_text, encoding="utf-8")
+        res = {"status": "written", "path": str(cfg_path)}
+    elif args.cmd == "remove-mcp-toml":
+        cfg_path = Path(args.config)
+        if not cfg_path.is_file():
+            res = {"status": "absent", "path": str(cfg_path)}
+        else:
+            text = cfg_path.read_text(encoding="utf-8-sig")
+            cfg_path.write_text(remove_codex_mcp_server(text, args.name), encoding="utf-8")
+            res = {"status": "removed", "path": str(cfg_path)}
     elif args.cmd == "write-config":
         res = write_config(Path(args.data_dir), _json_arg(args.params, args.params_file))
     elif args.cmd == "write-state":
