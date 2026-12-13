@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from mem0_adapter import platforms
+from mem0_adapter import platforms, scoping
 
 LOCAL_API_KEY_SENTINEL = "local-stack"
 
@@ -166,25 +166,14 @@ def reset_memory_singleton() -> None:
 
 
 def _build_search_filters(user: str, repo: Any, *, scope: str, run_id: str | None) -> dict:
-    """OSS-correct filter shape.
+    """OSS-correct filter shape (delegates to :mod:`mem0_adapter.scoping`).
 
     mem0 OSS requires a top-level ``user_id``/``agent_id``/``run_id`` and matches
     metadata fields as *top-level* keys (it rejects the ``{"metadata": {...}}`` nesting
-    the platform API uses). Repo scope therefore adds ``project_id`` directly; dir scope
-    adds a ``dirs`` ``contains`` operator.
+    the platform API uses). ``scoping.build_search_filters`` is the single source of
+    truth for the scope model (UNIVERSAL-MEMORY-DESIGN §2/§4).
     """
-    filters: dict[str, Any] = {"user_id": user}
-    if run_id:
-        filters["run_id"] = run_id
-    if scope in ("repo", "dir"):
-        project = getattr(repo, "project_id", None)
-        if project:
-            filters["project_id"] = project
-        if scope == "dir":
-            directory = getattr(repo, "directory", "")
-            if directory:
-                filters["dirs"] = {"contains": directory}
-    return filters
+    return scoping.build_search_filters(user, repo, scope=scope, run_id=run_id)
 
 
 # ---------------------------------------------------------------- §5.5 ranking
@@ -322,10 +311,8 @@ def local_search_memories(
         raise ValueError(f"Unknown memory category: {category}")
 
     result_limit = min(max(top_k if top_k is not None else cfg.top_k, 1), 20)
-    scope_f = (scope or cfg.search_scope).strip().lower()
-    if scope_f not in ("repo", "dir", "mine"):
-        scope_f = cfg.search_scope
-    filters = _build_search_filters(cfg.user_id, repo, scope=scope_f, run_id=run_id)
+    scope_f = scoping.resolve_scope(scope, cfg)
+    filters = scoping.build_search_filters(cfg.user_id, repo, scope=scope_f, run_id=run_id)
 
     started = time.perf_counter()
     track_session = store is not None and bool(session_id)

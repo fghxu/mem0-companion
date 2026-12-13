@@ -78,6 +78,10 @@ def test_ven_03_patched_bindings_visible(vendored):
         assert memory_core.flush_session.__module__.startswith("mem0_adapter")
         assert memory_core._doctor_mem0_authentication.__module__.startswith("mem0_adapter")
         assert memory_core.forget_remote_repo.__module__.startswith("mem0_adapter")
+        # UNIVERSAL-MEMORY-DESIGN §5: the patch block rebinds the scope constants
+        assert memory_core.SEARCH_SCOPES[0] == "global"
+        assert memory_core.DEFAULT_SEARCH_SCOPE == "global"
+        assert memory_core._search_filters("frank", None, "global") == {"user_id": "frank"}
     finally:
         for p in (str(CORE), str(ADAPTER)):
             if p in sys.path:

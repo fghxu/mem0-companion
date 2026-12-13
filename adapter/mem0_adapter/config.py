@@ -61,7 +61,13 @@ DEFAULTS: dict[str, Any] = {
     "user_id": "",  # resolved at load: OS username, lower-cased
     "top_k": 5,
     "max_context_chars": 4000,
-    "search_scope": "repo",
+    "search_scope": "global",
+    # "default" = came from DEFAULTS; "user" = explicitly chosen in config.json
+    # (or a preserved legacy installer default). Lets upgrades tell the two apart.
+    "search_scope_source": "default",
+    # Harness identity for reopen/recall provenance. Resolved from source_agent
+    # when empty (see _host_for_source_agent).
+    "host": "",
     "min_query_chars": 20,
     # R-OBS-01/TC-SEC-02: cap of the redacted payload written to logs\hooks.jsonl.
     # An unbounded hook log is a secret-retention leak of a different kind.
@@ -128,8 +134,22 @@ ENUMS: dict[str, tuple[str, ...]] = {
     "hook_coverage": ("full", "medium", "minimum"),
     "hook_python": ("auto", "python", "pythonw"),
     "copilot_memory": ("enabled", "disabled"),
-    "search_scope": ("repo", "dir", "mine"),
+    "search_scope": ("global", "repo", "dir", "mine"),
+    "search_scope_source": ("default", "user"),
 }
+
+# source_agent -> host (reopen/recall provenance). Unknown harnesses are
+# "unknown" so reopen evidence never fabricates a command for them.
+HOST_FOR_SOURCE_AGENT = {
+    "vscode-copilot": "vscode",
+    "copilot-cli": "copilot-cli",
+    "claude-code": "claude-code",
+    "codex": "codex",
+}
+
+
+def _host_for_source_agent(source_agent: str) -> str:
+    return HOST_FOR_SOURCE_AGENT.get(str(source_agent or "").strip().lower(), "unknown")
 
 # DESIGN §22.2. "local" is accepted as an alias of "stack" because TEST-PLAN TC-LLM-01
 # names the value that way; both mean "use the stack config untouched, zero egress".
@@ -419,6 +439,11 @@ class Config:
         self.top_k: int = raw["top_k"]
         self.max_context_chars: int = raw["max_context_chars"]
         self.search_scope: str = raw["search_scope"]
+        self.search_scope_source: str = raw.get("search_scope_source", "default")
+        self.host: str = (
+            str(raw.get("host") or "").strip()
+            or _host_for_source_agent(self.source_agent)
+        )
         self.min_query_chars: int = raw["min_query_chars"]
         self.hook_log_max_chars: int = raw["hook_log_max_chars"]
         # F10: MCP audit log (mcp_audit.configure reads these via cfg.get()).
@@ -615,9 +640,27 @@ def load_config(
 
     # 2. merge: defaults <- config.json <- env
     raw = _deep_merge(DEFAULTS, raw_file)
-    raw = _deep_merge(raw, _env_overrides(env, warnings))
+    env_over = _env_overrides(env, warnings)
+    raw = _deep_merge(raw, env_over)
     _warn_unknown_keys(raw_file, warnings)
     raw["data_dir"] = str(data)
+
+    # Scope-source upgrade policy (UNIVERSAL-MEMORY-DESIGN §3): a config.json
+    # that sets "repo" without search_scope_source predates the scope fix.
+    # Preserve the value, mark it as a user choice, and warn — never silently
+    # upgrade it. An explicit env override is also a user choice.
+    if "search_scope" in env_over:
+        raw["search_scope_source"] = "user"
+    elif (
+        str(raw_file.get("search_scope") or "").strip().lower() == "repo"
+        and "search_scope_source" not in raw_file
+    ):
+        raw["search_scope_source"] = "user"
+        warnings.append(
+            'config: search_scope "repo" preserved as an explicit choice '
+            '(search_scope_source="user"); set "search_scope": "global" in '
+            "config.json for universal recall"
+        )
 
     # 3. validate domains (fail loud)
     _validate(raw)

@@ -6,7 +6,7 @@
     "hook_runner.py": "8791a8641d2a1ad34cdacaf58f6a5b55db4b3a2dda324f2fd0117457f54f7bf3",
     "mcp_server.py": "1125d3f2756c8bc4937b03b859bf94420bc2ac2c2c569784951351672203920c",
     "memory_cli.py": "daf7e4d31b9ef3a92d934d2c4a75c3cabbcf300a95c30bb3e009f8bf22ade38c",
-    "memory_core.py": "713616f7036c673f45ec029c27108cdef0d3fb18a061fb243578fc2a5b03b6ac",
+    "memory_core.py": "dbf9bd505691f853794eef9686d10d4b3154142f1336e3ca49d8bedcad388f82",
     "telemetry.py": "d33cf6c1e9971c47bc44f4971d52b0213636c2e43eb75952176cede370c19658"
   },
   "patches": [

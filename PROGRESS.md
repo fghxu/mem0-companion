@@ -29,6 +29,24 @@ sync_core scope patch, TC-UNI-01…14. Do **not** run any identity migration; it
 is not a prerequisite. Then run the Phase 0 actual-host checklist
 (TC-ACT-01/02/03/05/06/07); reopen checks are Phase 1 (TC-ACT-04).
 
+## 2026-12-13 — Phase 0 (Copilot scope fix) GREEN
+
+**Done:** `adapter/mem0_adapter/scoping.py` (SCOPES/DEFAULT_SCOPE/DEPRECATED_SCOPES,
+`resolve_scope`, `build_search_filters`, `resume_command`, `create_core_search_filters`);
+config `search_scope=global` + `search_scope_source`/`host` keys + legacy-`repo` preserve+warn;
+`local_swap` delegates to scoping; `sync_core` SWAP_PATCH rebinds `SEARCH_SCOPES`/
+`DEFAULT_SEARCH_SCOPE`/`_search_filters`; `adapter/core` regenerated (`--check` OK). No
+migration, no `user_id` change, no `app_id`/`agent_id` in repo/dir filters.
+
+**Tests:** TC-UNI-01…14 + config + local_swap + vendoring + swap_live all green (integration
+1 skip = LLM :3030 offline). Remaining unit reds are the Phase 1/2 specs (harnesses,
+capture_context, reopen, mcp_universal, migrate, conversation_mcp `machine?`, recall rec_13).
+
+**Next action:** Phase 1 per §12 — `harnesses.py`, `capture_context` through
+handoff/flush_worker/local_flush_session, `reopen.status_for`, `memory_search`/`memory_add`/
+`machine?` in `conversation_mcp.py`; then TC-ACT-04. Phase 0 actual-host checklist
+(TC-ACT-01/02/03/05/06/07) still needs the live VS Code host run by the operator.
+
 ---
 **Updated:** 2026-12-08 (session 6 — ALL 14 BUILD STEPS COMPLETE + install.ps1 FIXED and RUN)
 **Current step:** 14 COMPLETE (mechanism) — stage-3 eval gate + package CLI (TC-BKF-10, TC-EVL-04) — full suite 288 passed, 1 skipped (the stage-3 gate — needs only `tests/eval/questions/full50.jsonl`; LLM is UP). ALL 8 conformance groups green (install/smoke/net/dedupe/fault/perf/mini/eval).

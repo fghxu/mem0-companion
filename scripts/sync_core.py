@@ -79,7 +79,12 @@ if str(_LS_ADAPTER_ROOT) not in _ls_sys.path:
     _ls_sys.path.insert(0, str(_LS_ADAPTER_ROOT))
 from mem0_adapter import local_swap as _ls_swap
 _ls_swap.apply(globals())
-del _ls_sys, _ls_Path, _LS_ADAPTER_ROOT, _ls_swap
+from mem0_adapter import scoping as _ls_scoping
+globals()["SEARCH_SCOPES"] = _ls_scoping.SCOPES
+globals()["DEFAULT_SEARCH_SCOPE"] = _ls_scoping.DEFAULT_SCOPE
+if "_search_filters" in globals():
+    globals()["_search_filters"] = _ls_scoping.create_core_search_filters()
+del _ls_sys, _ls_Path, _LS_ADAPTER_ROOT, _ls_swap, _ls_scoping
 # --- END LOCAL-SWAP PATCH ---
 '''
 
