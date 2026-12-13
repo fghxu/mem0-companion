@@ -3,13 +3,14 @@
 Companion to [SPEC.md](./SPEC.md) and [DESIGN.md](./DESIGN.md). **197 test cases** across 23 categories.
 Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `smoke` (end-to-end via fake hook payloads) · `fault` · `perf` · `eval` · `install` · `security`.
 
-> **2026-12-12 — Universal-memory update.** The authoritative new cases are
-> **TC-UNI-01…10, TC-MIG-01…08, TC-HAR-01…08, TC-MCP-08…11** in
+> **2026-12-12 — Universal-memory update (revision 2 after review).** The
+> authoritative new cases are **TC-UNI-01…12, TC-CTX-01…05, TC-REOPEN-01…05,
+> TC-MIG-01…11, TC-HAR-01…10, TC-ACT-01…06, TC-MCP-08…12** in
 > [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §11. `TC-SWP-08` remains
 > valid as an explicit `scope=repo` narrowing test; **TC-UNI-06 supersedes it as
-> the default-scope test**. The identity rule now means the canonical
-> `user_id="default"`; tests still use scratch identities so they never write to
-> the real default scope.
+> the default-scope test**. The identity rule now means the configured
+> `user_id` in Phase 0 (the optional Phase 2 target is `default`); tests still
+> use scratch identities so they never write to the real identity.
 
 ## TDD workflow rules (binding for the implementing agent)
 

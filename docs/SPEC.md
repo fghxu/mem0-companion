@@ -9,13 +9,16 @@
 | **Companion docs** | [DESIGN.md](./DESIGN.md) · [TEST-PLAN.md](./TEST-PLAN.md) · [Installation.md](./Installation.md) |
 | **Source inputs** | Interview (this doc §10) · `D:\downloads\agent_memory_system_requirements.md` · live machine verification (§5) · mem0 monorepo inspection (the fork `C:\git\github\mem0-oss`, `fghxu/mem0`) |
 
-> **2026-12-12 — Universal-memory supersede note.** The user has replaced the
-> original project-scoped read policy with a universal-memory requirement: one
-> single-user identity (`user_id = "default"`), global recall by default, and
-> project/workspace as ranking + provenance only. The authoritative requirements
-> and design are now [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) and
-> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md). The scoping clauses
-> of **§3.2, §6 (`user_id` / `search_scope`), ADR-009, and §8.1 (Codex/Claude Code
+> **2026-12-12 — Universal-memory supersede note (revision 2 after review).** The
+> user has replaced the original project-scoped read policy with universal
+> recall: **Phase 0 changes scope only** — default `global`, configured
+> `user_id`, no payload rewrite, no `config.json` `user_id` rewrite. Project and
+> workspace become ranking + provenance. Identity unification to `"default"` is
+> an **optional Phase 2**, not a prerequisite. The authoritative requirements and
+> design are [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md),
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md), and the
+> [review response](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md). The scoping clauses of
+> **§3.2, §6 (`user_id` / `search_scope`), ADR-009, and §8.1 (Codex/Claude Code
 > are now in scope)** are superseded. The rest of this document remains valid
 > historical context.
 
@@ -386,12 +389,14 @@ Each entry: context → options with value/downside → decision → consequence
 
 ### ADR-009 — Identity & project scoping
 
-> **2026-12-12 — superseded.** The single-user product uses one canonical
-> identity, `user_id = "default"`, and global recall by default. `repo`/`dir`
-> become optional narrowing; `mine` is a deprecated alias of `global`. Legacy
-> `app_id`/`agent_id` records are migrated to `user_id = "default"`. The decision
-> below is retained as history; the authoritative decision is
-> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §2 (D-01…D-09).
+> **2026-12-12 — superseded (revision 2).** Phase 0 uses the configured
+> `user_id` and makes `scope=global` the default; no identity migration is
+> required. `repo`/`dir` become optional narrowing; `mine` is a deprecated alias
+> of `global`. Identity unification to `"default"` and legacy-record adoption are
+> an optional Phase 2, approval-gated and config-last. The decision below is
+> retained as history; the authoritative decision is
+> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §2 (D-01r…D-10r) and
+> [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md).
 
 **Context.** Upstream: two lanes (personal `user_id`, project `agent_id` from git remote hash, `app_id`, `run_id`, scopes repo/dir/mine). The platform splits extracted facts server-side; **OSS has no such split** — one `add()` with both IDs does user-style extraction; emulating the split costs 2× LLM calls per flush against the 4-concurrent cap. All existing local data is `user_id=frank`.
 

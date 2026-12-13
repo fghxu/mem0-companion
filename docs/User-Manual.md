@@ -1,12 +1,13 @@
 # Mem0 VS Code Copilot Adapter — User & Support Manual
 
-> **2026-12-12 — Universal-memory update in progress.** The new direction is a
-> single-user universal memory: `user_id = "default"`, **global recall by
-> default**, and project/workspace as ranking + provenance only. The defaults in
-> this manual still describe the pre-change behavior and will be updated in the
-> implementation's P5 phase. Authoritative documents:
+> **2026-12-12 — Universal-memory update in progress (revision 2 after review).**
+> Phase 0 changes **scope only**: default `search_scope="global"` with the
+> configured `user_id`; no memory rewrite and no `user_id` change. Project and
+> workspace are ranking + provenance. Identity unification to `default` is an
+> optional Phase 2, not a prerequisite. Authoritative documents:
 > [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md),
-> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md).
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md), and the
+> [review response](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md).
 
 *Written 2026-12-08. For end users first, then a support/admin reference. If you only
 want the dependency answer, jump to [§9](#9-does-it-depend-on-the-mem0-code-do-i-need-the-repo-on-the-target-pc).*

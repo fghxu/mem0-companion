@@ -2,7 +2,7 @@
 
 Companion to [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md). This document is written so a coding agent can implement the change without re-deriving the design. It names the files, functions, filter shapes, migration steps, and tests.
 
-**Status:** approved direction, 2026-12-12. Supersedes the scoping parts of [DESIGN.md](./DESIGN.md) §5.4, §6.2, §12.1, §14 and [SPEC.md](./SPEC.md) ADR-009.
+**Status:** revision 2, 2026-12-12, after the [design review](./20261212_224638-review.md). The scope fix and identity migration are now separate; see [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md). Supersedes the scoping parts of [DESIGN.md](./DESIGN.md) §5.4, §6.2, §12.1, §14 and [SPEC.md](./SPEC.md) ADR-009.
 
 ---
 
@@ -56,6 +56,7 @@ USER_ID_DEFAULT = "default"
 SCOPES = ("global", "repo", "dir", "mine")
 DEFAULT_SCOPE = "global"
 DEPRECATED_SCOPES = {"mine": "global"}
+VERIFIED_RESUME_HOSTS = {"vscode", "copilot-cli"}
 WILDCARD = {"*", "**"}
 
 
@@ -65,7 +66,11 @@ def _value(raw: Any) -> str:
 
 
 def canonical_user_id(env: dict[str, str] | None = None) -> str:
-    """The single-user identity; MEM0_USER_ID is reserved for future multi-user tests."""
+    """Optional Phase 2 target identity; Phase 0 uses cfg.user_id (OS username).
+
+    MEM0_USER_ID is reserved for future multi-user testing. Do not use this to
+    change the Phase 0 write/read identity.
+    """
     values = env or os.environ
     for key in ("MEM0_USER_ID", "MEM0_CODE_USER_ID", "MEM0_RESOLVED_USER_ID"):
         value = _value(values.get(key))
@@ -104,7 +109,7 @@ def build_search_filters(
     The shape is top-level keys, never {"metadata": {...}} (mem0 OSS flattens
     caller metadata onto the payload and matches it as a top-level key).
     """
-    user = _value(user) or USER_ID_DEFAULT
+    user = _value(user) or USER_ID_DEFAULT  # Phase 0 callers pass cfg.user_id; this fallback is Phase 2-only
     filters: dict[str, Any] = {"user_id": user}
     if run_id:
         filters["run_id"] = _value(run_id)
@@ -148,11 +153,17 @@ def _legacy_agent_ids(repo: Any) -> list[str]:
     return values
 
 
-def resume_command(host: str | None, session_id: str | None) -> str | None:
-    """Harness-appropriate reopen command, or None when unverified/unknown."""
+def resume_command(host: str | None, session_id: str | None, *, verified_only: bool = True) -> str | None:
+    """Harness-appropriate reopen command, or None when unverified/unknown.
+
+    Phase 0 verifies only Copilot. Claude Code and Codex are added to
+    VERIFIED_RESUME_HOSTS only after their actual-host commands are verified.
+    """
     if not session_id:
         return None
     host = _value(host).lower()
+    if verified_only and host not in VERIFIED_RESUME_HOSTS:
+        return None
     if host in ("vscode", "copilot-cli"):
         return f"copilot --resume {session_id}"
     if host == "claude-code":
@@ -171,7 +182,7 @@ def create_core_search_filters():
 
 ### 2.1 Why the repo branch includes `app_id`
 
-The official mem0-oss plugin's project lane writes `agent_id` and `app_id`, no `user_id`. After migration the record has `user_id="default"`, so global recall works without touching `agent_id`. The `repo` narrowing path still wants to match the legacy project lane; `app_id` is the stable repository key, so it is enough. `agent_id` is a fallback for records where `app_id` is absent. Do not add a wildcard `agent_id` branch; that would match every project.
+The official mem0-oss plugin's project lane writes `agent_id` and `app_id`, no `user_id`. If the optional Phase 2 migration is approved for such a record, it adds the target identity, so global recall works without touching `agent_id`. The `repo` narrowing path still wants to match the legacy project lane; `app_id` is the stable repository key, so it is enough. `agent_id` is a fallback for records where `app_id` is absent. Do not add a wildcard `agent_id` branch; that would match every project.
 
 ### 2.2 Filter examples
 
@@ -207,21 +218,27 @@ The official mem0-oss plugin's project lane writes `agent_id` and `app_id`, no `
 
 ## 3. Config changes (`adapter/mem0_adapter/config.py`)
 
-| Key | Old | New |
+| Key | Old | Phase 0 (revision 2) |
 |---|---|---|
-| `user_id` | `""` → OS username | `"default"`; `MEM0_USER_ID` may override for future multi-user testing |
+| `user_id` | `""` → OS username | **Unchanged**: OS username. `default` is optional Phase 2 only. |
 | `search_scope` | `"repo"` | `"global"` |
 | `ENUMS["search_scope"]` | `("repo","dir","mine")` | `("global","repo","dir","mine")` |
+| `search_scope_source` | — | new: `"default"` or `"user"`; lets upgrades distinguish a legacy default from an intentional setting |
 | `host` | — | new key, default `""`; resolved from `source_agent`/harness profile, else `"unknown"` |
 | `source_agent` | `"vscode-copilot"` | unchanged default; the installer writes the harness value |
 
 Implementation notes:
 
-- Add `DEFAULT_MEMORY_USER_ID = "default"` near the top of the module.
-- `DEFAULTS["user_id"] = DEFAULT_MEMORY_USER_ID`.
-- Delete the `if not raw["user_id"]: raw["user_id"] = default_user_id()` fallback in `load_config` (around line 651). Keep `default_user_id()` for the `machine_id` fallback only; do not repurpose it.
-- `load_config` must warn (not fail) if `MEM0_USER_ID` is set to a value other than `default` in single-user mode:
-  `config: MEM0_USER_ID=<x> overrides the single-user identity; this is reserved for future multi-user testing`.
+- **Do not change the `user_id` default in Phase 0.** Leave `DEFAULTS["user_id"] = ""` and the existing OS-username resolution untouched. The scope fix uses `cfg.user_id` and never rewrites it.
+- `DEFAULTS["search_scope"] = "global"`.
+- Add `DEFAULTS["search_scope_source"] = "default"`; when the installer/`config.json` explicitly sets a scope, write `"user"`.
+- Upgrade policy:
+  - New installs: `search_scope="global"`, `search_scope_source="default"`.
+  - Existing config with `search_scope` absent: use `global`.
+  - Existing config with `search_scope_source="user"`: preserve the user's choice.
+  - Existing config with `"dir"`/`"mine"`: preserve it.
+  - Existing config with `"repo"` and no source: treat it as a legacy installer default. **Do not silently replace it.** Print the one-line switch; change it only when the user passes `-UpgradeScope` (backup first) or edits `config.json` manually.
+  - This satisfies the review's “don't replace an intentional repo/dir setting” while giving existing machines an explicit one-flag upgrade.
 - `Config.host`:
   ```python
   self.host = str(raw.get("host") or "").strip() or _host_for_source_agent(self.source_agent)
@@ -231,7 +248,7 @@ Implementation notes:
 
 Tests to update:
 
-- `tests/unit/test_config.py::test_cfg_01_defaults` — assert `user_id == "default"`, `search_scope == "global"`.
+- `tests/unit/test_config.py::test_cfg_01_defaults` — assert `search_scope == "global"`; assert `user_id` is still the OS username (not `default`).
 - `tests/unit/test_config.py::test_cfg_04_search_scope_enum` — `"global"` is now valid; use a genuinely invalid value (`"everything"`) for the error case.
 - Add TC-UNI-01.
 
@@ -277,15 +294,14 @@ globals()["SEARCH_SCOPES"] = _ls_scoping.SCOPES
 globals()["DEFAULT_SEARCH_SCOPE"] = _ls_scoping.DEFAULT_SCOPE
 if "_search_filters" in globals():
     globals()["_search_filters"] = _ls_scoping.create_core_search_filters()
-if "user_id" in globals():
-    globals()["user_id"] = _ls_scoping.canonical_user_id
 ```
 
 Why:
 
 - `adapter/core/mcp_server.py` imports `SEARCH_SCOPES` at module import time; the patch runs at the end of `memory_core` import, before the MCP module imports it, so the tool schema will advertise `global`.
 - `memory_core.resolve_search_scope()` accepts `global` because `SEARCH_SCOPES` is patched.
-- `memory_core.search_memories` is already rebound to `local_search_memories`; the `_search_filters` and `user_id` rebinds are defense-in-depth for any future consumer (and for a harness port that uses the vendored hook runner directly).
+- `memory_core.search_memories` is already rebound to `local_search_memories`; the `_search_filters` rebind is defense-in-depth for any future consumer.
+- **Do not** rebind `memory_core.user_id()` in Phase 0. It must continue to return the configured identity; changing it to `default` would silently change the write/read identity. Phase 2 can add a rebind only after the approved migration.
 - Do **not** add `_search_filters` to `REQUIRED_UPSTREAM_SYMBOLS`; it is private and may be renamed. Rebind only if present; log one warning otherwise.
 
 `sync_core.py --check` must stay green after the patch generator change. Add a unit test that imports `memory_core` and asserts `SEARCH_SCOPES[0] == "global"` and `DEFAULT_SEARCH_SCOPE == "global"`.
@@ -314,9 +330,12 @@ def format_recall(memories: list[dict], cfg) -> str:
     ...
     full_id: str | None = None
     footer_host: str = ""
+    footer_command: str | None = None
+    footer_archive: str | None = None
     for m in memories:
         ...
-        host = str(meta.get("host") or getattr(cfg, "host", "") or "unknown")
+        # Use the RECORDED source harness; never cfg.host.
+        host = str(meta.get("host") or meta.get("source_harness") or "unknown")
         workspace = _workspace_tail(meta.get("workspace_path"))
         project = str(meta.get("project_id") or meta.get("app_id") or "unknown")
         entry = (f"• {text}\n"
@@ -325,19 +344,68 @@ def format_recall(memories: list[dict], cfg) -> str:
         if full_id is None and sid:
             full_id = sid
             footer_host = host
+            footer_command = meta.get("reopen_command")      # already verified by the producer
+            footer_archive = meta.get("archive_path")        # already verified to exist
     ...
-    resume = scoping.resume_command(footer_host, full_id)
-    footer = (f"Reopen a source chat: {resume}" if resume
-              else f'Open the archive with conversation_open("{full_id}")')
+    if footer_command:
+        footer = f"Reopen a source chat: {footer_command}"
+    elif footer_archive:
+        footer = f"Open the archived source: {footer_archive}"
+    elif full_id:
+        reason = meta.get("reopen_reason") or "no verified reopen path"
+        footer = f"Source chat cannot be reopened from this record ({reason})."
+    else:
+        footer = ""
 ```
 
 Rules:
 
 - The footer is included in `max_context_chars`.
 - `footer_host` is the host of the memory that supplied `full_id`; never mix the session id from one memory with the host of another.
-- If the top-ranked memory has no `session_id`, use the next memory that does (and its host). If **no** memory has a session id, omit the footer (or print only "Archive available via conversation_list"); never fabricate a UUID.
-- If `host` is `unknown` or the resume command is unverified, use the archive/MCP fallback. Never invent a command.
+- If the top-ranked memory has no `session_id`, use the next memory that does (and its host). If **no** memory has a session id, omit the resume/archive footer; never fabricate a UUID.
+- `reopen_command` and `archive_path` come from the producer (`memory_search`/`memory_sources`), which verifies the recorded host command and the archive entry. The formatter does **not** invent them.
+- Both the recall path and `memory_search` must call the shared `reopen.status_for(meta, registry)` helper before formatting/returning; do not let the formatter read raw metadata fields that only one path populates.
+- If neither exists, print the explicit “cannot be reopened” line with the reason.
 - Keep the existing `dedupe_same_session` behavior; it is still useful for result variety.
+
+### 6.4 Shared reopen status (`adapter/mem0_adapter/reopen.py`)
+
+```python
+def status_for(meta: dict, registry=None) -> dict:
+    """Return {source_harness, provenance_quality, reopenable, reopen_command,
+    archive_path, reopen_reason} for one memory payload."""
+    host = str(meta.get("host") or meta.get("source_harness") or "unknown")
+    session_id = meta.get("session_id")
+    session = registry.get_session(meta.get("machine"), session_id) if (registry and session_id) else None
+    archive_path = (session or {}).get("archive_path") if session else None
+    command = (scoping.resume_command(host, session_id)
+               if scoping.command_verified(host) else None)
+    if command or archive_path:
+        reason = None
+    elif not session_id:
+        reason = "no-session-id"
+    elif not archive_path:
+        reason = "no-archive" if host == "unknown" else "unverified-command"
+    else:
+        reason = None
+    return {
+        "source_harness": host,
+        "provenance_quality": meta.get("provenance_quality")
+                              or ("metadata-only" if session_id else "none"),
+        "reopenable": bool(command or archive_path),
+        "reopen_command": command,
+        "archive_path": archive_path,
+        "reopen_reason": reason,
+    }
+```
+
+Use it in `local_flush_session`/`local_search_memories` (attach to each hit before
+ranking) and in `conversation_mcp._memory_row`. `local_search_memories` opens
+`provenance.open_registry(cfg)` lazily (or accepts an injected registry) and
+attaches the status; a registry error must not fail recall — degrade to
+`reopenable=False` with a reason. A migrated legacy record with no
+registry/archive is `reopenable=False` unless the recorded host command is
+verified; the reason is explicit.
 
 ### 6.2 Ranking
 
@@ -364,7 +432,7 @@ final = 0.65 * vector_score + 0.25 * recency + 0.10 * same_project
 | Tool | Status | Notes |
 |---|---|---|
 | `memory_search` | **new** | Canonical universal recall surface. No `user_id` argument. |
-| `memory_add` | **new, phase 2** | Manual save with provenance; server-side identity. |
+| `memory_add` | **new, optional** | Manual save with provenance; server-side identity. |
 | `memory_sources` | extend | Add `resume_command`. |
 | `conversation_search` | extend | Add `machine?` (default all machines) and `resume_command` per row. |
 | `conversation_open` | extend | Harness-aware `resume_command`. |
@@ -428,27 +496,24 @@ def call_memory_search(ctx, arguments):
 ```python
 def _memory_row(m, ctx):
     meta = m.get("metadata") or {}
-    session_id = meta.get("session_id")
-    host = meta.get("host")
+    status = reopen.status_for(meta, ctx.registry)
     return {
         "id": m.get("id"),
         "text": m.get("memory") or m.get("text") or "",
         "score": m.get("score"),
-        "session_id": session_id,
+        "session_id": meta.get("session_id"),
         "machine": meta.get("machine"),
-        "host": host or "unknown",
         "source_agent": meta.get("source_agent"),
         "workspace": meta.get("workspace_path"),
         "project": meta.get("project_id") or meta.get("app_id"),
         "session_start": meta.get("session_start"),
-        "resume_command": scoping.resume_command(host, session_id),
-        "archive_path": ctx.archive_path_for(meta.get("machine"), session_id),
+        **status,
     }
 ```
 
-`ConversationContext.repo_for(cwd)` returns `memory_core.resolve_repo(cwd)` or `None`; never raises. `archive_path_for` queries the registry's `get_session(machine, session_id)` and returns `archive_path` or `None`.
+`ConversationContext.repo_for(cwd)` returns `memory_core.resolve_repo(cwd)` or `None`; never raises. `reopen.status_for` queries the registry's `get_session(machine, session_id)` and returns `archive_path` only if the record/file exists. `command_verified(host)` returns true only for hosts whose resume command has been verified in the installed version (Phase 0: `vscode`, `copilot-cli`; Claude Code/Codex until V-03/V-04). This is the separation between “recallable” and “reopenable.”
 
-### 7.4 `memory_add` (phase 2)
+### 7.4 `memory_add` (optional)
 
 ```python
 def call_memory_add(ctx, arguments):
@@ -568,48 +633,96 @@ def detect(payload: dict, env: dict[str, str], explicit: str = "") -> HarnessPro
 | VS Code/Copilot CLI | existing `parsers.copilot_events` | `events.jsonl` | unchanged |
 | Local-harness backfill | existing `parsers.local_chatsessions` | `chatSessions/*.jsonl` | unchanged |
 | Claude Code | new `parsers/claude_code.py` | hook `transcript_path` | port `integrations/claude-code-plugin/adapters/claude/transcript.py`; follow the active branch by `uuid`/`parentUuid`; extract user/assistant text + tool results; apply the existing redaction. |
-| Codex | new `parsers/codex.py` | `transcript_messages` in the hook payload, else `last_assistant_message` + user prompts | phase-1 message-level capture; transcript-file discovery is V-08. |
+| Codex | new `parsers/codex.py` | **nullable `transcript_path`**; when present parse/archive it, when absent use `last_assistant_message` + user prompts | **message-only fallback**: `provenance_quality="message-only"`, `messages.jsonl`, no full-transcript claim. Do not depend on `transcript_messages`. |
 
-`capture.capture_session` selects the parser by `row["parser"]` or `cfg.source_agent`. Each parser sets `ParsedTranscript.host` to its profile host (`vscode`, `copilot-cli`, `claude-code`, `codex`); `build_metadata` uses `parsed.host or cfg.host or "unknown"`. The normalized message format passed to `mem0.add` is the existing `[{role, content}]` list, so the extraction pipeline does not change.
+`capture.capture_session` selects the parser from `capture_context["parser"]` (falling back to `row["parser"]`/`cfg.source_agent`). Each parser sets `ParsedTranscript.host` to its profile host (`vscode`, `copilot-cli`, `claude-code`, `codex`); `build_metadata` uses `parsed.host`, not `cfg.host`, for the recorded source. The normalized message format passed to `mem0.add` is the existing `[{role, content}]` list, so the extraction pipeline does not change.
 
 ### 8.3 Archive & viewer
 
 The current archive copies the source file and the viewer assumes Copilot `events.jsonl`. Add a format discriminator:
 
-`meta.json` gains `"format": "copilot-events" | "local-chatsessions" | "claude-code-jsonl" | "normalized-v1"`.
+`meta.json` gains:
+```json
+{"format": "copilot-events|local-chatsessions|claude-code-jsonl|normalized-v1",
+ "provenance_quality": "full|message-only|metadata-only|none"}
+```
 
-- VS Code/Copilot CLI: unchanged (`copilot-events`).
-- Claude Code: copy the source JSONL verbatim (`claude-code-jsonl`); `viewer.py` gains `render_claude_code`.
-- Codex (and any harness without a transcript file): write `messages.jsonl` with `{ts, role, content, tool_name?, tool_input?, tool_result?}` (`normalized-v1`); `viewer.py` gains `render_normalized`.
+- VS Code/Copilot CLI: unchanged (`copilot-events`, `full`).
+- Claude Code: copy the source JSONL verbatim (`claude-code-jsonl`, `full`); `viewer.py` gains `render_claude_code`.
+- Codex with `transcript_path`: copy/parse the transcript (`codex-jsonl`, `full`).
+- Codex with null `transcript_path`: write `messages.jsonl` with `{ts, role, content}` (`normalized-v1`, `message-only`); **do not** claim a full transcript.
 - `archive_index.index_archive` reads `meta["format"]` and normalizes user/assistant text through the matching parser before indexing. Rows stay harness-agnostic.
 - `backfill.py`: add `--source claude` / `--source codex` with `--path <transcript-root>`; discovery paths are V-01/V-08. Do not hardcode unverified directories.
 
-This is the minimum needed to satisfy FR-PRV-05 (archive is the guaranteed reopen path) for the new harnesses. The full transcript quality tier per harness:
+The archive path is offered in recall only when the registry/archive entry exists. A `message-only` archive is clearly labeled partial; a migrated legacy record with no archive is not reopenable.
 
-| Harness | Phase-1 capture quality |
-|---|---|
-| VS Code/Copilot CLI | full transcript |
-| Claude Code | full transcript (hook path) |
-| Codex | message-level (prompts + final assistant message); transcript parser fast-follow |
+### 8.4 Capture context in the handoff (worker source of truth)
+
+The review found a real gap: the hook sets harness/profile in memory, but the
+detached worker reloads config independently. Fix it in the queued job.
+
+`handoff.enqueue` gains a `capture_context` argument and writes it at the top
+level of the handoff JSON:
+
+```json
+{
+  "hook_input": {...},
+  "reason": "stop",
+  "capture_context": {
+    "harness": "vscode",
+    "source_agent": "vscode-copilot",
+    "host": "vscode",
+    "parser": "copilot-events",
+    "transcript_path": "C:\\Users\\...\\events.jsonl",
+    "transcript_format": "copilot-events",
+    "provenance_quality": "full",
+    "repo_snapshot": {
+      "identity": "https://github.com/...",
+      "root": "C:\\git\\...",
+      "project_id": "...",
+      "app_id": "...",
+      "directory": ""
+    }
+  }
+}
+```
+
+Flow:
+
+1. `dispatcher.run` builds `capture_context` from the selected `HarnessProfile`, `cfg`, and the hook payload (transcript path), then calls `handoff.enqueue(..., capture_context=...)`.
+2. `flush_worker` reads `capture_context` from the handoff and sets `hook_input["_capture_context"] = capture_context` before `checkpoint_session`.
+3. `local_flush_session` reads `_capture_context`, applies `source_agent`/`host`, selects the parser, and uses `repo_snapshot` (or `store.repo_for_session` if the snapshot is incomplete).
+4. Retries rewrite the handoff with `late_transcript_retries` but leave `capture_context` untouched.
+5. If `capture_context` is missing (old handoff), fall back to the current config + a warning; never silently change the source.
+
+All harness ports must go through the companion dispatcher (or an equivalent wrapper) so `capture_context` is built at the hook boundary. A port that calls the vendored `hook_runner` directly must pass the same fields; it must not rely on the worker's config reload.
+
+Tests: TC-CTX-01…05. This is a Phase 1 requirement and must ship before any
+cross-harness capture is claimed.
 
 ---
 
-## 9. Migration tool (`adapter/mem0_adapter/migrate.py`)
+## 9. Optional identity migration (Phase 2)
+
+> **Not a prerequisite for Phase 0.** The scope fix ships with the configured
+> `user_id` and no data rewrite. This section is only for the user-approved
+> identity unification.
 
 ### 9.1 CLI
 
 ```text
-python -m mem0_adapter migrate --dry-run
-python -m mem0_adapter migrate --apply --backup-dir D:\mem0-backup
-python -m mem0_adapter migrate --verify
-python -m mem0_adapter migrate --rollback <inventory.json>
+python -m mem0_adapter migrate --inventory-out D:\mem0-approval.json
+python -m mem0_adapter migrate --rehearse --copy-collection mem0_copy --approve D:\mem0-approval.json
+python -m mem0_adapter migrate --apply --approve D:\mem0-approval.json --backup-dir D:\mem0-backup
+python -m mem0_adapter migrate --verify --approve D:\mem0-approval.json
+python -m mem0_adapter migrate --rollback D:\mem0-approval.json
 
 options:
   --qdrant-url http://127.0.0.1:6333
   --collection mem0
+  --target-user-id default
   --batch-size 200
   --include-test-scopes
-  --include-user-id <id>   (repeatable)
   --force
   --yes
 ```
@@ -619,67 +732,38 @@ Add `migrate` to `adapter/mem0_adapter/__main__.py`.
 ### 9.2 Algorithm
 
 ```python
-def migrate(cfg, *, dry_run, apply, verify, rollback, ...):
-    normalize_config(cfg, dry_run=dry_run)   # user_id=default, search_scope=global + .bak
-    client = QdrantClient(url, collection)
-    total = client.count()
-    inventory = []
-    skipped = []
-    offset = None
-    while True:
-        points, offset = client.scroll(limit=batch_size, offset=offset,
-                                       with_payload=True, with_vector=False)
-        if not points:
-            break
-        for p in points:
-            action = classify(p.payload)
-            if action is None:
-                skipped.append(...)
-            else:
-                inventory.append({"id": p.id, "old": action.old, "new": {"user_id": "default"}})
-        if offset is None:
-            break
+def migrate(cfg, *, inventory_out, approve, rehearse, apply, verify, rollback, ...):
+    if inventory_out:
+        return write_inventory(scan(cfg), inventory_out)     # no writes
 
-    report = summarize(inventory, skipped, total)
-    if dry_run:
-        return report
+    approved = load_approved(approve)                        # explicit point IDs + evidence
+    if rehearse:
+        copy_collection(cfg, cfg.collection + "_copy")       # Qdrant snapshot/restore or scroll+upsert
+        run_apply(cfg, approved, collection=cfg.collection + "_copy")
+        assert verify_collection(cfg, approved, collection=cfg.collection + "_copy")
+        run_rollback(cfg, approved, collection=cfg.collection + "_copy")
+        assert verify_original(cfg, approved, collection=cfg.collection + "_copy")
+        return {"status": "rehearsed"}
 
-    backup(cfg, client)                      # snapshot + provenance.db + config.json
-    write_inventory(inventory, backup_dir)   # rollback source
-    for batch in chunks(inventory, batch_size):
-        client.set_payload({"user_id": "default", "migrated_from": batch.old},
-                           points=batch.ids)
-    return verify_migration(client, total, inventory)
+    if apply:
+        backup(cfg)                                          # snapshot + provenance.db + config.json + archive-index.db
+        run_apply(cfg, approved)                              # set target identity on approved points only
+        assert verify_collection(cfg, approved)               # exact IDs, points_count, one agent-only record visible
+        write_config_last(cfg)                                # user_id/target, with backup; only after verify
+        return {"status": "applied", "approved": len(approved)}
+
+    if verify:
+        return verify_collection(cfg, approved)
+
+    if rollback:
+        run_rollback(cfg, approved)
+        restore_config(cfg)
+        return {"status": "rolled_back"}
 ```
 
-`normalize_config`:
-
-```python
-def normalize_config(cfg, *, dry_run):
-    """Rewrite <data>/config.json with user_id=default, search_scope=global.
-
-    The installer's write_config preserves hand-added keys and old values, so an
-    upgrade would otherwise keep user_id=frank / search_scope=repo. Back up the
-    original as config.json.pre-universal.bak. Print any MEM0_USER_ID /
-    MEM0_CODE_SEARCH_SCOPE env override that would still win at load time.
-    """
-    raw = json.loads(cfg.config_path.read_text(encoding="utf-8")) if cfg.config_path.is_file() else {}
-    changes = {}
-    if raw.get("user_id") != "default":
-        changes["user_id"] = "default"
-    if raw.get("search_scope") != "global":
-        changes["search_scope"] = "global"
-    if dry_run or not changes:
-        return changes
-    if cfg.config_path.is_file():
-        shutil.copy2(cfg.config_path, cfg.config_path.with_suffix(".json.pre-universal.bak"))
-    cfg.config_path.parent.mkdir(parents=True, exist_ok=True)
-    raw.update(changes)
-    cfg.config_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
-    return changes
-```
-
-This is a P1 requirement: a machine upgraded with an old `config.json` must not keep the old scope.
+The **only** config change is at the end of `--apply`, after `verify_collection`
+passes. Phase 0's `search_scope="global"` is not part of this tool; it is the
+scope fix and can ship independently.
 
 ### 9.3 Qdrant REST calls
 
@@ -691,59 +775,81 @@ Use stdlib `urllib.request` (same as `recall.py`), no `mem0` import:
 - `POST /collections/{c}/snapshots` (V-05; fallback: stop Qdrant and copy `storage/`)
 - `DELETE /collections/{c}/snapshots/{name}` optional cleanup
 
-### 9.4 Classification
+### 9.4 Classification and approval
 
 ```python
 TEST_SCOPES = ("smoke-test-", "test-", "install-check", "alex", "conc")
 
-def classify(payload):
+def classify(payload, *, approved_ids, include_test_scopes):
+    pid = payload.get("id")
+    if pid not in approved_ids:
+        return None                       # not approved; do not touch
     user = str(payload.get("user_id") or "")
     agent = str(payload.get("agent_id") or "")
     app = str(payload.get("app_id") or "")
-    if user == "default":
-        return None  # already migrated
     if not payload.get("data"):
-        return None  # not a memory
+        return None                       # not a memory
+    if user == TARGET_USER_ID:
+        return None                       # already migrated
     if user.startswith(TEST_SCOPES) and not include_test_scopes:
         return None
-    if user and user not in legacy_user_allowlist and user not in include_user_ids:
-        return None  # unknown identity, report only
-    if not user and not (agent or app):
-        return None  # nothing to anchor; report
-    return Action(old={"user_id": user, "agent_id": agent, "app_id": app})
+    # The approval list is the gate; ownership evidence is shown in the inventory,
+    # not used to silently include or exclude an approved record.
+    return Action(old={"user_id": user, "user_id_present": "user_id" in payload,
+                       "agent_id": agent, "app_id": app})
 ```
 
-`legacy_user_allowlist` = `{OS username, getpass.getuser(), "frank", current MEM0_USER_ID}`. The report lists every skipped point and why.
+`inventory_out` lists every candidate with
+`{point_id, old_identity, user_id_present, evidence, proposed: "approve"|"skip", reason}`.
+The user edits/approves it; the tool never migrates an unapproved record.
+`user_id_present` is required so rollback can restore an **absent** `user_id`
+exactly (delete the key, do not write an empty string).
 
 ### 9.5 Verify
 
 - `points_count` unchanged.
-- `count(user_id="default") == total - skipped`.
-- Pick one migrated agent-only point; call `memory().search("...", filters={"user_id": "default"}, top_k=5)` and assert the point is returned. If the LLM/embedder is down, skip the semantic check and report `payload_only`.
-- Pick a companion point from project A; run a global search from a repo B context via `local_search_memories`; assert it is returned.
+- Every approved point has the target identity; every unapproved point is unchanged.
+- Pick one approved agent-only point; call `memory().search("...", filters={"user_id": TARGET}, top_k=5)` and assert it is returned. If the stack is down, report `payload_only`.
+- Assert reopen status is unchanged: no new archive/registry entry was created.
 
 ### 9.6 Rollback
 
-- For each inventory row: `set_payload` the original `user_id`; remove `migrated_from` with `POST /collections/{c}/points/payload/delete` `{"keys": ["migrated_from"], "points": [...]}`.
-- Restore `config.json` from `config.json.pre-universal.bak`.
-- Idempotent: rows already rolled back are skipped.
+- Rehearse first on the copy: apply → verify → rollback → verify original,
+  including a record whose `user_id` was originally **absent**.
+- Real rollback:
+  - `user_id_present == true` → `set_payload` the original `user_id`;
+  - `user_id_present == false` → `delete_payload` the `user_id` key (do **not**
+    write an empty string; that would not restore absence exactly);
+  - remove `migrated_from` via `POST /collections/{c}/points/payload/delete`
+    `{"keys": ["migrated_from"], "points": [...]}`.
+- Restore `config.json` from its backup.
+- Idempotent.
 
-### 9.7 Coexistence with the official plugin
+### 9.7 Config change last
+
+- `write_config_last` backs up `config.json` and sets the target identity (and only then).
+- If verification fails, config is not touched.
+- The installer never changes `user_id` silently; it prints the migration status.
+
+### 9.8 Coexistence with the official plugin
 
 The official mem0-oss plugin writes two lanes:
 - personal: `user_id=<OS>`, `app_id=<repo>`
 - project: `agent_id=<project>`, `app_id=<repo>`, no `user_id`
 
-After migration, every record has `user_id="default"`, so a global read sees both lanes. But if the official plugin remains installed and keeps writing:
-- Its personal writes use `MEM0_USER_ID` (default OS username) unless configured to `default`.
-- Its project-lane writes still have no `user_id` and would be invisible.
+Phase 0's global scope reads the current configured identity; agent-only records
+without that identity are not visible until an approved migration adds it. That
+is why Phase 2 exists — and why Phase 0 does not promise to adopt them.
 
-Therefore the installer's preflight must detect duplicate capture engines:
-- Look for official plugin hook files (`~/.claude/settings.json` hooks containing `mem0`; Codex plugin dir; VS Code `mem0-local` entry) and warn.
-- Recommended state: **one capture engine** (the companion) per harness. Keep the official plugin only if it is configured with `MEM0_USER_ID=default` and its project-lane writes are patched to include `user_id=default`; otherwise disable its hooks.
-- The companion's local-swap already replaces `flush_session`/`search_memories` when its vendored core is used. It does not patch a separately installed official plugin.
+If the official plugin remains installed and keeps writing:
+- Its personal writes use `MEM0_USER_ID` (default OS username) unless configured to the target.
+- Its project-lane writes still have no `user_id` and would be invisible until migrated.
 
-The design does not require deleting old `agent_id`/`app_id` data; it requires stopping new two-lane writes.
+Recommended state: **one capture engine** (the companion) per harness. Keep the
+official plugin only for low-level CRUD; do not run two capture engines against
+the same collection. The companion's local-swap already replaces
+`flush_session`/`search_memories` when its vendored core is used; it does not
+patch a separately installed official plugin.
 
 ---
 
@@ -757,6 +863,7 @@ The design does not require deleting old `agent_id`/`app_id` data; it requires s
 -Harness vscode|copilot-cli|claude-code|codex|all   # default: vscode
 -McpJson <path>                                     # per-harness override
 -HooksFile <path>                                   # per-harness override
+-UpgradeScope                                       # legacy "repo" -> "global", backup first
 ```
 
 `install.py` gains `--harness` on `render-write`, `register-mcp`, `uninstall`.
@@ -785,7 +892,9 @@ The hook command for every harness is the same dispatcher with `--harness <name>
 - Qdrant/LLM/venv checks unchanged.
 - Detect the selected harness binary (`claude --version`, `codex --version`); missing → warning, skip that harness unless `-Force`.
 - Detect duplicate capture engines (official mem0 plugin) and warn.
-- Check that `MEM0_USER_ID` is unset or `default`.
+- Record the effective `user_id` and `MEM0_USER_ID` in the install report; **do not change them**. Phase 0 is identity-neutral.
+- Apply the scope upgrade policy from §3: new configs get `global`; legacy installer-default `repo` upgrades with a backup; explicit `dir`/`mine`/user-marked values are preserved.
+- Print the optional Phase 2 migration status; do not run it.
 
 ### 10.5 Uninstall
 
@@ -798,40 +907,47 @@ The hook command for every harness is the same dispatcher with `--harness <name>
 
 | File | Change | Phase |
 |---|---|---|
-| `adapter/mem0_adapter/scoping.py` | **new** — constants, `resolve_scope`, `build_search_filters`, `resume_command`, `create_core_search_filters` | P0 |
-| `adapter/mem0_adapter/config.py` | `user_id="default"`, `search_scope="global"`, enum, `host`, env warning | P0 |
-| `adapter/mem0_adapter/local_swap.py` | use `scoping`; accept `global`; remove hardcoded tuple | P0 |
-| `scripts/sync_core.py` | extend the local-swap patch: `SEARCH_SCOPES`, `DEFAULT_SEARCH_SCOPE`, optional `_search_filters` | P0 |
-| `adapter/core/memory_core.py` | generated; no hand edit; regenerated by `sync_core.py` | P0 |
-| `adapter/mem0_adapter/recall.py` | host/workspace line, harness-aware footer, workspace tail | P2 |
-| `adapter/mem0_adapter/harnesses.py` | **new** — profiles, detect, resume metadata | P3 |
-| `adapter/mem0_adapter/dispatcher.py` | `--harness` profile wiring, host/source_agent | P3 |
-| `adapter/mem0_adapter/capture.py` | host fallback, parser selection, metadata | P3 |
-| `adapter/mem0_adapter/parsers/claude_code.py` | **new** — port the Claude transcript parser | P3 |
-| `adapter/mem0_adapter/parsers/codex.py` | **new** — `transcript_messages`/fallback parser | P4 |
-| `adapter/mem0_adapter/archive.py` | `format` in `meta.json`, normalized append | P3 |
-| `adapter/mem0_adapter/archive_index.py` | format-aware indexing | P3 |
-| `adapter/mem0_adapter/viewer.py` | Claude/normalized renderers | P3/P4 |
-| `adapter/mem0_adapter/conversation_mcp.py` | `memory_search`, `memory_add`, `machine?`, `resume_command` | P2/P3 |
-| `adapter/mem0_adapter/install.py` | harness-aware hooks/MCP/managed blocks | P5 |
-| `adapter/mem0_adapter/migrate.py` | **new** — migration CLI | P1 |
-| `adapter/mem0_adapter/__main__.py` | add `migrate` verb | P1 |
-| `scripts/install.ps1`, `scripts/uninstall.ps1` | `-Harness`, per-harness files | P5 |
-| `tests/unit/test_config.py` | defaults/enum tests | P0 |
-| `tests/unit/test_scoping.py` | **new** — TC-UNI-01…05/07/09 | P0 |
-| `tests/integration/test_swap_live.py` | TC-UNI-06/10 | P0 |
-| `tests/unit/test_recall.py` | host/workspace/footer | P2 |
-| `tests/unit/test_conversation_mcp.py` | TC-MCP-08…11 | P2 |
-| `tests/unit/test_migrate.py` | **new** — TC-MIG-01/04/05/06/08/09 | P1 |
-| `tests/integration/test_migrate_live.py` | **new** — TC-MIG-02/03/07 | P1 |
-| `tests/unit/test_harnesses.py` | **new** — TC-HAR-01/04/05/08 | P3 |
-| `tests/integration/test_harness_live.py` | **new** — TC-HAR-02/06/07 | P3/P4 |
-| `tests/fixtures/hooks/claude_code_*.json` | **new** | P3 |
-| `tests/fixtures/hooks/codex_*.json` | **new** | P4 |
-| `tests/fixtures/transcripts/claude_code_sample.jsonl` | **new** | P3 |
-| `tests/fixtures/migration/legacy_points.json` | **new** | P1 |
-| `docs/User-Manual.md` | update defaults/scope/reopen in P5 | P5 |
-| `docs/TEST-PLAN.md` | add TC-UNI/TC-MIG/TC-HAR/TC-MCP | P0/P5 |
+| `adapter/mem0_adapter/scoping.py` | **new** — constants, `resolve_scope`, `build_search_filters`, `resume_command`, `create_core_search_filters` | Phase 0 |
+| `adapter/mem0_adapter/config.py` | `search_scope="global"`, enum, `search_scope_source`, `host`; **no `user_id` change** | Phase 0 |
+| `adapter/mem0_adapter/local_swap.py` | use `scoping`; accept `global`; remove hardcoded tuple | Phase 0 |
+| `scripts/sync_core.py` | extend the local-swap patch: `SEARCH_SCOPES`, `DEFAULT_SEARCH_SCOPE`, optional `_search_filters` | Phase 0 |
+| `adapter/core/memory_core.py` | generated; no hand edit; regenerated by `sync_core.py` | Phase 0 |
+| `adapter/mem0_adapter/handoff.py` | **new field** `capture_context` in the queued job | Phase 1 |
+| `flush_worker` (vendored `adapter/core/flush_worker.py`) | pass `capture_context` to `checkpoint_session` | Phase 1 |
+| `adapter/mem0_adapter/local_swap.py` | `local_flush_session` applies `capture_context` | Phase 1 |
+| `adapter/mem0_adapter/dispatcher.py` | build `capture_context`; `--harness` wiring | Phase 1 |
+| `adapter/mem0_adapter/harnesses.py` | **new** — profiles, detect, resume metadata | Phase 1 |
+| `adapter/mem0_adapter/capture.py` | parser/repo from `capture_context`; recorded host | Phase 1 |
+| `adapter/mem0_adapter/recall.py` | recorded host, workspace tail, reopen status | Phase 1 |
+| `adapter/mem0_adapter/reopen.py` | **new** — shared `status_for(meta, registry)` used by recall and MCP | Phase 1 |
+| `adapter/mem0_adapter/conversation_mcp.py` | `memory_search`, `memory_add`, `machine?`, reopen fields | Phase 1 |
+| `adapter/mem0_adapter/migrate.py` | **new** — optional Phase 2 approval/rehearse/apply/rollback CLI | Phase 2 |
+| `adapter/mem0_adapter/__main__.py` | add `migrate` verb | Phase 2 |
+| `adapter/mem0_adapter/parsers/claude_code.py` | **new** — port the Claude transcript parser | Phase 3 |
+| `adapter/mem0_adapter/parsers/codex.py` | **new** — nullable `transcript_path` + message-only fallback | Phase 4 |
+| `adapter/mem0_adapter/archive.py` | `format` + `provenance_quality` in `meta.json` | Phase 3 |
+| `adapter/mem0_adapter/archive_index.py` | format-aware indexing | Phase 3 |
+| `adapter/mem0_adapter/viewer.py` | Claude/normalized renderers | Phase 3/4 |
+| `adapter/mem0_adapter/install.py` | harness-aware hooks/MCP/managed blocks; scope upgrade policy | Phase 5 |
+| `scripts/install.ps1`, `scripts/uninstall.ps1` | `-Harness`, per-harness files | Phase 5 |
+| `tests/unit/test_config.py` | defaults/enum/scope-source tests | Phase 0 |
+| `tests/unit/test_scoping.py` | **new** — TC-UNI-01…12 | Phase 0 |
+| `tests/integration/test_swap_live.py` | TC-UNI-06/10/12 | Phase 0 |
+| `tests/unit/test_handoff.py` | TC-CTX-01/04 | Phase 1 |
+| `tests/unit/test_dispatcher.py` | TC-CTX-02/03 | Phase 1 |
+| `tests/unit/test_recall.py` | TC-REOPEN-01…05 | Phase 1 |
+| `tests/unit/test_conversation_mcp.py` | TC-MCP-08…12 | Phase 1 |
+| `tests/unit/test_migrate.py` | **new** — TC-MIG-01/04/05/06/08/09/10 | Phase 2 |
+| `tests/integration/test_migrate_live.py` | **new** — TC-MIG-02/03/07/11 | Phase 2 |
+| `tests/unit/test_harnesses.py` | **new** — TC-HAR-01/04/05/08 | Phase 3 |
+| `tests/integration/test_harness_live.py` | **new** — TC-HAR-02/06/07 | Phase 3/4 |
+| `tests/fixtures/hooks/claude_code_*.json` | **new** | Phase 3 |
+| `tests/fixtures/hooks/codex_*.json` | **new** | Phase 4 |
+| `tests/fixtures/transcripts/claude_code_sample.jsonl` | **new** | Phase 3 |
+| `tests/fixtures/migration/legacy_points.json` | **new** | Phase 2 |
+| `tests/acceptance/*` | **new** — TC-ACT-01…06, TC-HAR-09/10 | Phase 5 |
+| `docs/User-Manual.md` | update defaults/scope/reopen in Phase 5 | Phase 5 |
+| `docs/TEST-PLAN.md` | add TC-UNI/TC-CTX/TC-REOPEN/TC-MIG/TC-HAR/TC-ACT | Phase 0/5 |
 
 Do **not** edit `adapter/core/*` by hand. Regenerate with `python scripts/sync_core.py` and verify with `--check`.
 
@@ -839,112 +955,133 @@ Do **not** edit `adapter/core/*` by hand. Regenerate with `python scripts/sync_c
 
 ## 12. Implementation order (red → green)
 
-### P0 — identity + scope (one focused change)
+### Phase 0 — Copilot scope fix (ship first, no migration)
 
-1. Add `tests/unit/test_scoping.py` with TC-UNI-01/02/03/04/05/07/09. Run red.
+1. Add `tests/unit/test_scoping.py` with TC-UNI-01…12. Run red.
 2. Add `scoping.py`.
-3. Update `config.py` defaults/enums/host and the config tests.
+3. Update `config.py`: `search_scope="global"`, enum, `search_scope_source`, `host`; **leave `user_id` untouched**.
 4. Update `local_swap._build_search_filters` / `local_search_memories`.
-5. Extend the `sync_core.py` patch block; regenerate `adapter/core`; run `sync_core --check`.
-6. Add TC-UNI-06/10 integration tests on a scratch identity.
-7. Run the full unit suite + the swap integration suite.
+5. Extend the `sync_core.py` patch block for scopes only; regenerate `adapter/core`; run `sync_core --check`.
+6. Add TC-UNI-06/10/12 integration tests on a scratch identity.
+7. Run the actual-host acceptance checklist TC-ACT-01…06 in VS Code/Copilot CLI.
 
-Exit gate: a fact in project A is recalled from project B with the default config; explicit `repo` still narrows.
+Exit gate: a fact in project A is recalled from project B with the configured identity and **no migration**; explicit `repo` still narrows; a folderless chat captures and recalls.
 
-### P1 — migration
-
-1. Add `tests/unit/test_migrate.py` with classification/dry-run/rollback tests using a fake Qdrant client.
-2. Implement `migrate.py` against the fake client.
-3. Add `tests/integration/test_migrate_live.py` on `mem0_test_<run>` with legacy payloads.
-4. Add the `migrate` verb to `__main__.py`.
-5. Run the dry-run on the real collection **read-only**; inspect the report. Do not apply to real data without the user.
-
-Exit gate: a legacy agent-only point becomes visible to a `user_id=default` search; rollback works.
-
-### P2 — recall provenance + MCP
-
-1. Add `tests/unit/test_recall.py` assertions for host/workspace/footer.
-2. Update `format_recall`.
-3. Add TC-MCP-08…11 tests.
-4. Add `memory_search` (and optionally `memory_add`) to `conversation_mcp.py`.
-5. Verify the MCP handshake/tools list with the installed stack venv.
-
-Exit gate: `memory_search` returns a fact from another project with `session_id`, `host`, `workspace`, `resume_command`.
-
-### P3 — Claude Code
+### Phase 1 — Provenance/reopen separation + worker context
 
 1. Add `harnesses.py` + tests.
-2. Wire `dispatcher.py` `--harness`.
-3. Port the Claude transcript parser; add fixtures.
-4. Add archive `format` + viewer renderer + index support.
-5. Add installer support (managed hooks/MCP or plugin bundle; V-01).
-6. Smoke: fake Claude hook payload → capture → recall.
+2. Add `capture_context` to `handoff.enqueue`; pass it through `flush_worker` and `local_flush_session`.
+3. Add TC-CTX-01…05 tests, including a retry with a changed config.
+4. Update `format_recall` to use the recorded source harness and reopen status.
+5. Add `memory_search`/`memory_add` and the reopen fields to `conversation_mcp.py`.
+6. Add TC-REOPEN-01…05 and TC-MCP-08…12.
+7. Verify the MCP handshake/tools list with the installed stack venv.
 
-### P4 — Codex
+Exit gate: `memory_search` returns a fact from another project with `source_harness`, `provenance_quality`, `reopenable`, and no fabricated command/archive.
 
-1. Add `parsers/codex.py` + fixtures (`transcript_messages` and fallback).
+### Phase 2 — Optional identity migration
+
+1. Add `tests/unit/test_migrate.py` for inventory/approval/rehearse/rollback.
+2. Implement `migrate.py` with `--inventory-out`, `--approve`, `--rehearse`, `--apply`, `--verify`, `--rollback`.
+3. Add `tests/integration/test_migrate_live.py` on `mem0_test_<run>`; apply + rollback on a copy.
+4. Add the `migrate` verb to `__main__.py`.
+5. Run the inventory on the real collection **read-only**; do not apply without the user.
+
+Exit gate: an approved agent-only record becomes visible to the target identity; rollback was proven on a copy; config changed last.
+
+### Phase 3 — Claude Code
+
+1. Port the Claude transcript parser; add fixtures.
+2. Add archive `format`/`provenance_quality` + viewer renderer + index support.
+3. Add installer support (managed hooks/MCP or plugin bundle; V-01).
+4. Actual-host acceptance TC-HAR-09 in both directions.
+
+### Phase 4 — Codex
+
+1. Add `parsers/codex.py`: nullable `transcript_path` first; message-only fallback.
 2. Add the Codex plugin bundle generator (V-02).
-3. Add the normalized archive/viewer path.
-4. Smoke: fake Codex hook payload → capture → recall.
+3. Add the normalized archive/viewer path and `provenance_quality`.
+4. Actual-host acceptance TC-HAR-10 in both directions.
 
-### P5 — docs, manual, full regression
+### Phase 5 — capability matrix, docs, full regression
 
-1. Update `docs/User-Manual.md` defaults, scope semantics, troubleshooting.
-2. Update `docs/TEST-PLAN.md` counts and categories.
-3. Run the full suite, smoke, net, fault, perf, dedupe, and the existing eval gates.
-4. Update `PROGRESS.md`.
+1. Publish the capability matrix (automatic capture / MCP recall / backfill only / reopen).
+2. Update `docs/User-Manual.md` defaults, scope semantics, reopen status, troubleshooting.
+3. Update `docs/TEST-PLAN.md` counts and categories.
+4. Run the full suite, smoke, net, fault, perf, dedupe, and the existing eval gates.
+5. Update `PROGRESS.md`.
 
 ---
 
-## 13. Migration runbook (operator)
+## 13. Operator runbooks
+
+### 13.1 Phase 0 — scope fix (no migration)
 
 ```text
-1. Close VS Code, Copilot CLI, Claude Code, and Codex.
-2. Back up:
-     - Qdrant: POST /collections/mem0/snapshots (or stop Qdrant and copy storage\)
-     - %USERPROFILE%\.mem0\vscode-copilot-plugin\provenance.db
-     - %USERPROFILE%\.mem0\vscode-copilot-plugin\config.json
-     - %USERPROFILE%\.mem0\vscode-copilot-plugin\archive-index.db
-3. Set the new code (install / PYTHONPATH). Normalize `config.json`:
-   `python -m mem0_adapter migrate --dry-run` reports the planned rewrite; the
-   apply step writes `user_id="default"` / `search_scope="global"` and backs up
-   the old file as `config.json.pre-universal.bak`. Unset `MEM0_USER_ID` /
-   `MEM0_CODE_SEARCH_SCOPE` unless they are set to `default` / `global`.
-4. Dry run:
-     python -m mem0_adapter migrate --dry-run
-   Review counts: already-migrated / legacy-personal / agent-only / test-skipped / unknown.
-5. Apply:
-     python -m mem0_adapter migrate --apply --backup-dir D:\mem0-backup
-6. Verify:
-     python -m mem0_adapter migrate --verify
-   Also run one manual search from a DIFFERENT workspace:
-     memory_search("a fact from another project")  → must return it.
-7. Install the new hooks/MCP for every harness:
-     .\scripts\install.ps1 -Harness all
-8. Open a new session in project B and ask about a fact from project A.
-   The recall line must show session/host/workspace; the footer must give a
-   resume command or the archive path.
-9. If anything is wrong:
-     python -m mem0_adapter migrate --rollback <inventory.json>
+1. Install the new code. Do NOT run any identity migration.
+2. Confirm config.json:
+     "search_scope": "global",
+     "search_scope_source": "default",
+     "user_id": "<unchanged configured identity>"
+   If the old config says "search_scope": "repo" and has no source marker,
+   run `.\scripts\install.ps1 -UpgradeScope` (backs up config.json) or edit it
+   manually. Do not let the installer silently replace a user-marked
+   "repo"/"dir" setting.
+3. Reload VS Code / restart the CLI so the hooks and MCP pick up the change.
+4. Open a folderless chat, save a unique nonce fact.
+5. Open a different workspace; confirm first-prompt recall returns the nonce.
+6. In a later session, use a trigger phrase; confirm the same memory returns.
+7. Open memory_sources for the memory; confirm the session id and either a
+   verified reopen command or an explicit "cannot reopen" reason.
+8. Repeat in the other direction (save in workspace B, recall in the folderless chat).
+9. Confirm an explicit "repo"/"dir" config still narrows when requested.
+```
+
+No Qdrant snapshot is required for Phase 0 because no memory is rewritten.
+
+### 13.2 Phase 2 — optional identity migration (only if approved)
+
+```text
+1. Phase 0 must be shipped and the Copilot acceptance checklist green.
+2. Close VS Code, Copilot CLI, Claude Code, and Codex.
+3. Back up:
+     - Qdrant snapshot (or stop Qdrant and copy storage\)
+     - provenance.db, config.json, archive-index.db
+4. Build the approval inventory (read-only):
+     python -m mem0_adapter migrate --inventory-out D:\mem0-approval.json
+   Review every candidate; remove anything you do not recognize.
+5. Rehearse on a copy:
+     python -m mem0_adapter migrate --rehearse --copy-collection mem0_copy \
+       --approve D:\mem0-approval.json
+6. Apply to the real collection:
+     python -m mem0_adapter migrate --apply --approve D:\mem0-approval.json \
+       --backup-dir D:\mem0-backup
+7. Verify:
+     python -m mem0_adapter migrate --verify --approve D:\mem0-approval.json
+   Only then change config.json (the tool does this last, with a backup).
+8. If anything is wrong:
+     python -m mem0_adapter migrate --rollback D:\mem0-approval.json
    or restore the Qdrant snapshot.
 ```
 
-The migration must be run **after** the new code is installed and **before** any new capture, so no new record is written under the old identity.
+The identity migration is never a prerequisite for the Phase 0 scope fix, and
+`config.json` is never changed before the data is verified.
 
 ---
 
 ## 14. Test strategy
 
-- **Unit:** `scoping.py`, config defaults, `format_recall`, MCP schemas, harness profiles, migration classification, resume mapping. No stack required.
-- **Integration:** scratch identity `smoke-test-<run>` or throwaway collection `mem0_test_<run>`. Never write to the real `default` scope in tests. The universal behavior is identity-agnostic; test it with a scratch `user_id`.
-- **Migration:** throwaway collection with representative payloads:
+- **Unit:** `scoping.py`, config defaults/scope-source, `format_recall`, reopen status, MCP schemas, harness profiles, `capture_context`, migration approval/rollback. No stack required.
+- **Integration:** scratch identity `smoke-test-<run>` or throwaway collection `mem0_test_<run>`. Never write to the real configured identity in tests. The universal behavior is identity-agnostic; test it with a scratch `user_id`.
+- **Migration (optional Phase 2):** throwaway collection with representative payloads:
   - companion: `user_id=frank`, `project_id=P`, `session_id=S`
   - official personal: `user_id=frank`, `app_id=A`
   - official project: `agent_id=G`, `app_id=A`, no `user_id`
   - already migrated: `user_id=default`
+  - unapproved: any record not in the approval list
   - test: `user_id=smoke-test-x`
   - junk: no `data`
-- **Harness:** fake hook payloads/fixtures; no real Claude Code/Codex process required for unit/integration. Smoke tests may invoke the dispatcher directly with the fixture stdin.
+- **Harness:** fake hook payloads/fixtures for unit/integration. **Actual-host acceptance is separate** (TC-ACT-01…06, TC-HAR-09/10): it uses the installed VS Code/Copilot/Claude Code/Codex hosts and is not replaced by fake payloads.
 - **MCP:** in-process `handle_request` calls with a fake/scratch `ConversationContext`.
 - **No-cloud:** existing TC-NET-* static/runtime audits stay in force.
 
@@ -957,13 +1094,17 @@ Test IDs are defined in the spec §11. Keep the existing 197 cases green; TC-SWP
 | Risk | Mitigation |
 |---|---|
 | Cross-project noise in recall | Keep the project ranking component; measure Recall@5 and precision with the eval set; tune the weight, do not reintroduce a gate. |
-| Migration corrupts the store | Dry-run, snapshot, inventory, `points_count` check, rollback; never re-embed. |
-| Two capture engines write different identities | Preflight detects official plugin hooks; recommend one engine; document `MEM0_USER_ID=default`. |
-| Codex/Claude Code hook paths differ from the docs | V-01/V-02; plugin-bundle fallback; installer refuses to write an unverified path. |
-| Archive format divergence | `meta.format` discriminator + generic normalized renderer; no viewer assumes Copilot for new harnesses. |
-| `mem0` OSS `OR` filter behavior differs | TC-UNI-04 runs the same filter through the warm path and the cold path; degrade to a flat `project_id` filter if the stack rejects `OR`. |
-| `app_id` legacy records remain invisible | Migration sets `user_id=default` on agent-only points; verifier asserts one. |
-| `MEM0_USER_ID` left set on the target PC | Config warning + installer preflight; migration classifies the old id. |
+| Migration coupled to the scope fix | Phase 0 ships with no migration; Phase 2 is optional and approval-gated. |
+| Migration adopts records without ownership | Explicit approval inventory; evidence displayed; unapproved records are untouched. |
+| Migration corrupts the store | Backup, rehearsal on a copy, exact-ID verification, `points_count` check, rollback; never re-embed. |
+| Config changed before data verified | `config.json` changes last, after `--verify`; installer never changes `user_id`. |
+| Worker reloads config and loses the harness/parser | `capture_context` persisted in the handoff; retries preserve it. |
+| Codex has no `transcript_messages` | Use nullable `transcript_path`; message-only fallback with `provenance_quality="message-only"`. |
+| Reopen claimed without evidence | `reopenable`/`reopen_reason`; command only for verified hosts; archive only if an entry exists. |
+| Two capture engines write different identities | Preflight detects official plugin hooks; recommend one engine; document the identity. |
+| Claude Code/Codex hook paths differ | V-01/V-02; plugin-bundle fallback; installer refuses to write an unverified path. |
+| Archive format divergence | `meta.format` + `provenance_quality` discriminator; generic normalized renderer. |
+| `mem0` OSS `OR` filter behavior differs | TC-UNI-04 runs the same filter through warm and cold paths; degrade to a flat `project_id` filter if the stack rejects `OR`. |
 
 ---
 
@@ -973,23 +1114,46 @@ Test IDs are defined in the spec §11. Keep the existing 197 cases green; TC-SWP
 |---|---|---|
 | V-01 | Claude Code user-level hooks path / managed block; MCP registration method. | Generated plugin bundle under the verified plugin root. |
 | V-02 | Codex plugin root and hook installation path. | Use the official `codex-plugin` bundle shape at the verified root; refuse if unknown. |
-| V-03 | `claude --resume <id>` | Footer uses archive / `conversation_open`. |
-| V-04 | `codex resume <id>` | Footer uses archive / `conversation_open`. |
+| V-03 | `claude --resume <id>` | No command; archive only if an archive entry exists. |
+| V-04 | `codex resume <id>` | No command; archive only if an archive entry exists. |
 | V-05 | Qdrant snapshot endpoint on the installed version. | Stop Qdrant and copy `storage/`. |
-| V-06 | Vendored patch can replace `SEARCH_SCOPES`/`DEFAULT_SEARCH_SCOPE`. | Keep every harness on `local_search_memories`; the vendored `_search_filters` is not called. |
-| V-07 | `mem0-local` coexistence. | Make `mem0-companion` the only canonical search surface; disable/avoid the official app-scoped search tool. |
-| V-08 | Codex transcript discovery. | Message-level capture; parser fast-follow. |
+| V-06 | Config upgrade marker: legacy default vs intentional `repo`/`dir`. | `search_scope_source`; upgrade only unmarked legacy defaults with a backup; preserve user-marked values. |
+| V-07 | Folderless chat: hook `cwd`/workspace and repo identity. | Capture with `project_id=null`, `workspace_path=null`, `identity="local:unknown"`; still recallable. |
+| V-08 | Codex `transcript_path` JSONL schema and null behavior. | Present → parse/archive; null → message-only + `provenance_quality="message-only"`. |
+| V-09 | Worker config reload vs handoff context. | Persist `capture_context`; TC-CTX-04 retry test. |
+| V-10 | Ownership evidence for Phase 2. | Machine id + session id or explicit user approval; skip everything else. |
+| V-11 | `mem0-local` coexistence. | Make `mem0-companion` the canonical search surface; one capture engine per host. |
+| V-12 | Actual-host acceptance harness. | Manual checklist TC-ACT-01…06 with logs/screenshots; no fake-payload substitute. |
 
 ---
 
 ## 17. Definition of done
 
-- Default config = `user_id="default"`, `search_scope="global"`.
-- A fact from project A is recalled from project B in every supported harness.
-- Recall output includes session/host/workspace/project and a verified resume/archive path.
-- `memory_search` MCP tool returns provenance and never accepts `user_id`.
-- Legacy companion and official-plugin records are visible after migration; rollback works.
-- `repo`/`dir` narrowing still works when explicitly requested.
+### Phase 0
+
+- Default `search_scope="global"`; `user_id` is the configured identity and is unchanged.
+- A fact from project A is recalled from project B **without any migration**.
+- Explicit `repo`/`dir` settings still narrow; no intentional setting is replaced.
+- A folderless chat captures a fact and it is recalled from another workspace.
+- Actual-host acceptance TC-ACT-01…06 passes.
+
+### Phase 1
+
+- `capture_context` is persisted in the handoff and used by the worker; retries keep the source.
+- Recall uses the recorded source harness, never `cfg.host`.
+- `memory_search`/`memory_sources` return `source_harness`, `provenance_quality`, `reopenable`, `reopen_command`, `archive_path`, `reopen_reason`.
+- No command/archive is fabricated; a non-reopenable source says so explicitly.
+
+### Phase 2 (optional)
+
+- Only approved records migrate; exact IDs and `points_count` verified.
+- Rollback was proven on a copy; config changed last.
+- Migration does not create archives or registry entries.
+
+### Phases 3–5
+
+- Claude Code and Codex pass actual-host acceptance in both directions.
+- Codex with null `transcript_path` is reported as `message-only`.
+- The capability matrix is published; docs/test plan updated.
 - `sync_core --check` is green; `adapter/core` is generated, not hand-edited.
-- The full existing suite plus TC-UNI/TC-MIG/TC-HAR/TC-MCP is green.
-- The user manual and test plan describe the new defaults.
+- The full existing suite plus TC-UNI/TC-CTX/TC-REOPEN/TC-MIG/TC-HAR/TC-ACT is green.
