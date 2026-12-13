@@ -22,9 +22,10 @@ from typing import Any
 
 # Bootstrap (same pattern as dispatcher.py:27-31): VS Code launches this server by
 # direct path from mcp.json with no PYTHONPATH, so make `mem0_adapter` importable
-# from its own location first.
+# from its own location first. `core` is included because memory_core backs the
+# repo lookup and the evidence store (TC-PI-60..62).
 _HERE = Path(__file__).resolve().parent
-for _p in (_HERE.parent,):
+for _p in (_HERE.parent, _HERE.parent / "core"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
