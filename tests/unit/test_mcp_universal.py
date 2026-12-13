@@ -121,6 +121,9 @@ def test_mcp_09_memory_search_returns_provenance_and_reopen_fields(monkeypatch):
 
     out = mcp.call_memory_search(ctx, {"query": "backoff"})
     row = out["memories"][0]
+    # PI-4.1 names memory_id; the existing contract uses id. Expose both.
+    assert row["id"] == "mem-1"
+    assert row["memory_id"] == "mem-1"
     for key in (
         "source_harness",
         "provenance_quality",

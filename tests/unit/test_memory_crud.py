@@ -35,13 +35,15 @@ class FakeMemory:
                           "machine": "machine-1", "project_id": "proj-1"}},
         ]
 
-    def get_all(self, **kwargs):
-        self.calls.append(("get_all", kwargs))
+    # mem0 2.x: entity ids must ride in `filters`, the cap is `top_k`, and
+    # update() takes `text` (`data=` is a deprecated alias).
+    def get_all(self, *, filters=None, top_k=20, **kwargs):
+        self.calls.append(("get_all", {"filters": filters, "top_k": top_k, **kwargs}))
         return {"results": list(self.items)}
 
-    def update(self, memory_id, data=None, **kwargs):
-        self.calls.append(("update", memory_id, data, kwargs))
-        return {"id": memory_id, "memory": data}
+    def update(self, memory_id, text=None, **kwargs):
+        self.calls.append(("update", memory_id, text, kwargs))
+        return {"id": memory_id, "memory": text}
 
     def delete(self, memory_id, **kwargs):
         self.calls.append(("delete", memory_id, kwargs))
@@ -134,8 +136,12 @@ def test_pi_50_memory_list_returns_provenance(ctx, cfg, fake_memory, registry):
     row = next(r for r in out["memories"] if r["id"] == "mem-1")
     assert row["session_id"] == "sess-old"
     assert row["title"] == "caching chat"
+    assert row["memory_id"] == "mem-1"      # alias required by PI-4.1
     assert "reopen_kind" in row
-    assert fake_memory.calls[0][1].get("user_id") == cfg.user_id
+    call = fake_memory.calls[0][1]
+    assert call["filters"] == {"user_id": cfg.user_id}
+    assert call["top_k"] == 5
+    assert "user_id" not in call             # mem0 2.x rejects a top-level entity kwarg
 
 
 def test_pi_50_memory_list_has_no_user_id_argument():
@@ -155,7 +161,9 @@ def test_pi_51_memory_update_preserves_the_session_link(ctx, cfg, fake_memory, r
     assert out["memory_id"] == "mem-1"
     row = registry.session_for_memory("mem-1")
     assert row["session_id"] == "sess-original"
-    assert any(call[0] == "update" for call in fake_memory.calls)
+    update = next(call for call in fake_memory.calls if call[0] == "update")
+    assert update[2] == "Use Redis 7 for caching."   # update(memory_id, text=...)
+    assert "data" not in update[3]
 
 
 def test_pi_51_memory_update_requires_text_and_id():

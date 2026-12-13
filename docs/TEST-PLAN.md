@@ -24,7 +24,7 @@ Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `
 > parameters and run `install.ps1 -WhatIf` end to end.
 >
 > **2026-12-13 — Provenance-integrity family.** The current gate is
-> **TC-PI-01…54** in
+> **TC-PI-01…54** (including TC-PI-10B/21B/41B) in
 > [PROVENANCE-INTEGRITY-SPEC.md](./PROVENANCE-INTEGRITY-SPEC.md) §7 plus the
 > manual checklist [tests/acceptance/PROVENANCE-HOST-CHECKLIST.md](../tests/acceptance/PROVENANCE-HOST-CHECKLIST.md).
 > TC-PI supersedes the reopen expectations in TC-REOPEN-01/10 (a VS Code host no

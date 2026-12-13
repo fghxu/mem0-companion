@@ -169,9 +169,11 @@ def test_pi_06_window_is_configurable(session_context, cfg, store, monkeypatch):
 
 
 def test_pi_07_manual_session_id_and_row(session_context, cfg):
+    # An injected `now` must be used as-is: converting it to UTC or machine-local
+    # time would make the date machine-dependent.
     ref = session_context.resolve_active_session(
         cfg, store=None, env={}, cwd=None,
-        now=datetime(2026, 12, 13, 9, 30, tzinfo=timezone.utc),
+        now=datetime(2026, 12, 13, 0, 30, tzinfo=timezone(timedelta(hours=14))),
     )
     assert ref.session_id == "manual-20261213"
     assert ref.source == "manual"

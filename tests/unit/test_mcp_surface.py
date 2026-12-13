@@ -81,6 +81,18 @@ def test_pi_41_allowlist_keeps_crud_but_stops_writes(tmp_path):
     assert data["servers"]["mineru-local"] == {"command": "y"}
 
 
+def test_pi_41b_allowlist_works_with_the_mcpservers_key(tmp_path):
+    """Copilot's file uses `mcpServers`; VS Code's uses `servers`. Both must work."""
+    path = write_json(tmp_path / "mcp-config.json", {"mcpServers": {
+        "mem0-local": {"command": "x", "tools": ["*"]},
+    }})
+    install.apply_memory_surface(path, SERVER_ENTRY)
+    data = read_json(path)
+    assert data["mcpServers"]["mem0-local"]["tools"] == install.LOCAL_CRUD_ALLOWLIST
+    assert data["mcpServers"]["mem0-companion"] == SERVER_ENTRY
+    assert "servers" not in data
+
+
 # ---------------------------------------------------------------- TC-PI-42
 
 
@@ -149,6 +161,8 @@ def test_pi_45_repo_instructions_use_only_the_companion():
     lowered = text.lower()
     if "mem0-local" in lowered:
         assert "do not use" in lowered
+    # The cwd hint is what makes session correlation deterministic (G/3.1).
+    assert "cwd" in lowered
 
 
 # ---------------------------------------------------------------- TC-PI-46

@@ -16,7 +16,7 @@ evidence path for every row.
 
 | ID | Check | Evidence | Result |
 |---|---|---|---|
-| PI-ACT-04 | In a normal VS Code chat, save a nonce with `memory_add`. The response has a real `session_id` (not `manual-*`) and `session_match.matched_on` = `cwd`. | Tool response | |
+| PI-ACT-04 | In a normal VS Code chat, save a nonce with `memory_add`, **explicitly passing the workspace path as `cwd`**. The response has a real `session_id` (not `manual-*`) and `session_match.matched_on` = `cwd`. If the agent omits `cwd`, record a failure and fix the instruction block, not the resolver. | Tool response | |
 | PI-ACT-05 | In a second VS Code chat in the same workspace, save another nonce. The response resolves to the second chat's session, not the first. | Two responses | |
 | PI-ACT-06 | In a chat with no hooks and no active session, `memory_add` returns `session_source=manual`, `provenance_quality=manual`, `reopen_kind=none`. | Tool response | |
 
@@ -46,6 +46,8 @@ evidence path for every row.
 | PI-ACT-16 | `memory_sources` for a memory written outside companion capture (or an unknown id) returns `status=no-provenance`, `actionable=false`, and the stop instruction — not an MCP error. | Tool response | |
 | PI-ACT-17 | After PI-ACT-16, the agent stops and tells the user; the session log shows **no** reads of `.copilot/session-state` or `workspaceStorage`. | Session log | |
 | PI-ACT-18 | A tombstoned memory still returns the tombstone error (that path must stay actionable). | Tool response | |
+| PI-ACT-19 | The session row created by the stop-time sync has a `title`, `session_start`, `workspace`, and `host` — not just an id and a cursor. `ui_steps` shows the real title. | `memory_sources` + `conversation_list` | |
+| PI-ACT-20 | A `manual-YYYYMMDD` session returns `reopen_kind=none` with no `terminal_cli_resume` and `ui_steps=[]`, even on the VS Code host. | Tool response | |
 
 ## Minimum evidence per row
 

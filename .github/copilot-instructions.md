@@ -2,9 +2,10 @@
 
 ## Memory tools (`mem0-companion` — the only memory surface)
 
-- Save durable facts with `memory_add`. Pass only `content` (and optionally
-  `category` and `cwd`). The server records the active session, host, and
-  workspace itself.
+- Save durable facts with `memory_add`. Pass `content`, and **always pass the
+  current workspace path as `cwd` when a workspace is open** — that is how the
+  server matches the active chat session. `category` is optional. Never pass a
+  `user_id`.
 - Search with `memory_search`. Default scope is universal; do not narrow to a
   project or session unless the user asks.
 - Trace a recalled memory with `memory_sources` to get the source session,

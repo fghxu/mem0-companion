@@ -152,6 +152,10 @@ may not. For `manual`/`meta` it may not. Insert a minimal row when missing:
 Manual sessions are identified by `parser="manual"`, which the reopen contract
 maps to `reopen_kind="none"` with `reopen_reason="manual-session"`.
 
+`manual_session_id(now)`: when `now` is provided, use `now.date()` **as-is**.
+Do not call `.astimezone()` or convert to UTC — that makes the date depend on
+the test machine's timezone (TC-PI-07 pins a `+14:00` instant).
+
 ---
 
 ## 3. `adapter/mem0_adapter/archive_sync.py` (new)
@@ -187,32 +191,73 @@ Returns:
    `transcript_path`). `None` → `status="no-transcript"` (not an error: a
    folderless or already-deleted transcript is legitimate).
 3. **Registry** — injected or `open_registry(cfg)`; close only if we opened it.
-4. **Ensure row** — `get_session(machine, session_id)`; when missing, upsert
-   with `origin="live"`, `source_agent`, `host`, `parser`, `parser_version`,
-   `workspace_path`, `project_id`, `session_start` from the hook payload
-   (`sessionId`, `cwd`, `session_start`/`startTime`) or defaults.
-   `parser` selection order: existing row → `hook_input["_capture_context"]
-   ["parser"]` → `cfg.source_agent` mapping (`vscode-copilot` →
-   `copilot-events`) → `"copilot-events"`.
-5. **Sizes** — `size = transcript.stat().st_size`; `cursor = ArchiveStore.cursor(
+   Read the existing row (`get_session`) once; it supplies the parser and any
+   metadata the current pass cannot derive.
+4. **Sizes** — `size = transcript.stat().st_size`; `cursor = ArchiveStore.cursor(
    session_id)` (new helper returning `int(meta.get("cursor") or 0)`).
    - `size < cursor` → `status="rotated"`; append nothing (rotation is handled
      by capture's existing reset logic; V-PI-05).
    - `size == cursor` and not `force_index` → `status="ok"`, `appended_bytes=0`,
      `indexed=False`; done.
-6. **Append** — `ArchiveStore.append(session_id, transcript, cursor, size,
+5. **Append** — `ArchiveStore.append(session_id, transcript, cursor, size,
    meta={origin, parser, parser_version, format, provenance_quality,
    workspace_path, project_id, session_start})`. An `error` result →
    `status="error"` with the reason.
-7. **Session row** — `registry.set_archive_path(machine, session_id,
-   arc.archive_path(session_id))`; re-read the row for indexing.
+6. **Parse once** — `parser = parsers.get_parser(parser_name)`;
+   `parsed = parser.parse(archive_dir, 0)`. The archive is the source of truth,
+   and this single parse feeds both metadata (step 7) and indexing (step 9).
+   `parser_name` order: existing row → `hook_input["_capture_context"]["parser"]`
+   → `cfg.source_agent` mapping (`vscode-copilot` → `copilot-events`) →
+   `"copilot-events"`.
+7. **Session metadata — derive, then merge** (this is the step the first draft
+   missed):
+
+   ```python
+   derived = {
+       "origin": (row or {}).get("origin") or "live",
+       "source_agent": capture.live_source_agent(cfg),
+       "host": capture.resolve_host(cfg, parsed),
+       "parser": parsed.parser,
+       "parser_version": parsed.parser_version,
+       "workspace_path": parsed.workspace_path or (row or {}).get("workspace_path"),
+       "project_id": getattr(repo, "project_id", None) or (row or {}).get("project_id"),
+       "repo_root": getattr(repo, "root", None) or (row or {}).get("repo_root"),
+       "git_remote": getattr(repo, "identity", None) or (row or {}).get("git_remote"),
+       "branch": getattr(repo, "branch", None) or (row or {}).get("branch"),
+       "session_start": parsed.session_start or (row or {}).get("session_start"),
+       "transcript_path": str(transcript),
+       "transcript_kind": ref.kind,
+       # Prefer a real first-message title, then the existing one, and only
+       # fall back to a placeholder on first insert. This prevents a later
+       # parse with no user turn from overwriting a good title.
+       "title": (capture.derive_title(parsed, hook_input)
+                 or (row or {}).get("title")
+                 or f"Session {session_id[:8]}"),
+   }
+   row = registry.upsert_session(cfg.machine_id, session_id, derived)
+   registry.set_archive_path(cfg.machine_id, session_id, arc.archive_path(session_id))
+   ```
+
+   `derive_title` returns the first user message (80 chars), falling back to
+   `hook_input.initial_prompt` and then the session id, so `title` is never
+   empty. `upsert_session` preserves a non-empty existing title (S705) and
+   keeps a field when the passed value is the existing one, so the merge is
+   non-destructive.
 8. **Index** — skip when the archived size exceeds `archive_sync_index_max_bytes`
    (`indexed=False`, `skipped_reason="size-cap"`). Otherwise
    `archive_index.index_archive(cfg, session_id, machine, Path(archive_dir),
-   row)` (it replaces that session's FTS row, so repeat calls are idempotent).
-   Index failures are logged; `status` stays `ok` with `indexed=False`.
+   row, parsed=parsed)` — pass the already-parsed session so the sync does not
+   parse the archive twice. It replaces that session's FTS row, so repeat calls
+   are idempotent. Index failures are logged; `status` stays `ok` with
+   `indexed=False`.
 9. **No LLM, no Qdrant.** Test asserts this by patching `local_swap.memory` to
    raise.
+
+**Why step 7 matters.** The sync runs on `agentStop`/`memory_add`, before
+`capture_session` ever runs. Without this merge the row is created bare, and
+capture's `if row is None:` branch never fires again — every live session would
+have `title = None`, `session_start = None`, and no repo fields, breaking
+`ui_steps`, recall, and the host checklist.
 
 ### 3.2 Why the archive cursor, not the provenance cursor
 
@@ -244,6 +289,41 @@ sync = archive_sync.sync_archive_and_index(
 `appended_bytes == 0` because the archive is already ahead, the result still
 carries the current archive size and hash (read from `meta.json`).
 
+`capture_session` must also **backfill on an existing row**. Today it does:
+
+```python
+if row is None:
+    row = registry.upsert_session(... rich metadata ...)
+elif row.get("transcript_path") != str(transcript) or ...:
+    row = registry.upsert_session(..., {"transcript_path": ..., "transcript_kind": ...})
+```
+
+After the sync, `row` is never `None`, so the rich branch is dead. Replace both
+branches with one upsert that always merges derived values, using the existing
+value when the parse cannot supply one:
+
+```python
+row = registry.upsert_session(cfg.machine_id, session_id, {
+    "origin": origin,
+    "source_agent": live_source_agent(cfg),
+    "host": resolve_host(cfg, parsed),
+    "parser": parsed.parser,
+    "parser_version": parsed.parser_version,
+    "workspace_path": parsed.workspace_path or row.get("workspace_path"),
+    "project_id": getattr(repo, "project_id", None) or row.get("project_id"),
+    "repo_root": getattr(repo, "root", None) or row.get("repo_root"),
+    "git_remote": getattr(repo, "identity", None) or row.get("git_remote"),
+    "branch": getattr(repo, "branch", None) or row.get("branch"),
+    "session_start": parsed.session_start or row.get("session_start"),
+    "transcript_path": str(transcript),
+    "transcript_kind": ref.kind,
+    "title": derive_title(parsed, hook_input) or row.get("title"),
+    "status": "suspect" if parsed.suspect else row.get("status") or "ok",
+})
+```
+
+This is TC-PI-10B. Do not leave the `if row is None:` guard in place.
+
 ### 3.3 ArchiveStore additions
 
 ```python
@@ -252,6 +332,16 @@ def cursor(self, session_id: str) -> int:
 
 def archived_size(self, session_id: str) -> int:
     return int(self._load_meta(session_id).get("bytes") or 0)
+```
+
+`archive_index.index_archive` gains an optional `parsed=None` parameter so the
+sync can reuse the parse it already performed:
+
+```python
+def index_archive(cfg, session_id, machine, archive_dir, row, *,
+                  index=None, parsed=None) -> bool:
+    parsed = parsed or get_parser(row.get("parser") or "copilot-events").parse(archive_dir, 0)
+    ...
 ```
 
 Also extend `_archive_exists` semantics in reopen: an archive directory counts
@@ -267,7 +357,7 @@ variant (Codex message-only).
 ```json
 {
   "name": "memory_add",
-  "description": "Save a durable fact. The server records the active session, host, and workspace automatically; do not pass a user id. Use this instead of any other memory server.",
+  "description": "Save a durable fact. Always pass the current workspace path in `cwd` when a workspace is open: the server uses it to match the active chat session. Do not pass a user id; the server records host and identity. Use this instead of any other memory server.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -275,7 +365,7 @@ variant (Codex message-only).
       "category": {"type": "string",
         "enum": ["project_knowledge", "decisions_and_constraints", "workflows",
                  "problems_and_fixes", "results"]},
-      "cwd": {"type": "string", "description": "Client workspace; used only to match the active session."}
+      "cwd": {"type": "string", "description": "Always pass the current workspace path when one is open; the server uses it to match the active chat session."}
     },
     "required": ["content"],
     "additionalProperties": false
@@ -338,7 +428,10 @@ def call_memory_add(ctx, arguments, params=None):
     messages = llm_provider.redact_before_egress(messages, ctx.cfg)
 
     try:
-        res = local_swap.memory(ctx.cfg).add(
+        # llm_provider.memory() keeps the configured extraction provider
+        # (openai/anthropic/bedrock); for stack/auto it delegates to
+        # local_swap.memory(), so the existing test seam still applies.
+        res = llm_provider.memory(ctx.cfg).add(
             messages, user_id=ctx.cfg.user_id, run_id=ref.session_id,
             metadata=metadata, infer=True,
         )
@@ -396,10 +489,17 @@ def _dispatch(ctx, name, arguments, params=None):
 ## 5. `reopen.py` — host-accurate contract
 
 ```python
+# A LIST of short steps (SPEC §4.2). No {markdown} placeholder: status_for runs
+# during recall, before conversation_open has rendered anything.
 UI_STEPS_VSCODE = (
-    "In VS Code, open Copilot Chat, open the Chat view menu and choose "
-    "\"Show Chats\", then select \"{title}\" ({date}). The rendered transcript "
-    "is at {markdown}."
+    "Open the Copilot Chat view.",
+    "Open the Chat view menu and choose \"Show Chats\".",
+    "Select \"{title}\" ({date}).",
+)
+UI_STEPS_VSCODE_UNTITLED = (
+    "Open the Copilot Chat view.",
+    "Open the Chat view menu and choose \"Show Chats\".",
+    "Select the chat from {date}.",
 )
 STOP_INSTRUCTION = (
     "Stop: no session provenance exists for this memory. Tell the user it "
@@ -410,27 +510,110 @@ STOP_INSTRUCTION = (
 
 `status_for(meta, registry=None)` returns every field in SPEC §4.2.
 
-Decision table:
+Decision table (**manual first**):
 
-| host | session row | archive exists | verified command | `reopen_kind` | `reopen_command` | `terminal_cli_resume` | `ui_steps` |
-|---|---|---|---|---|---|---|---|
-| `vscode` | yes | yes | n/a | `archive` | `null` | `copilot --resume …` | yes |
-| `vscode` | yes | no | n/a | `none` | `null` | `copilot --resume …` | yes (no archive) |
-| `vscode` | no | no | n/a | `none` | `null` | `null` | no |
-| `copilot-cli` | yes | any | yes | `terminal-cli` | `copilot --resume …` | `null` | no |
-| `claude-code` | yes | yes | no | `archive` | `null` | `null` | no |
-| `claude-code` | yes | no | yes (V-03) | `terminal-cli` | `claude --resume …` | `null` | no |
-| `codex` | yes | yes | no | `archive` | `null` | `null` | no |
-| any | yes (`parser="manual"`) | no | — | `none` | `null` | `null` | no |
-| any | no | no | — | `none` | `null` | `null` | no |
+| host | session row | archive exists | verified command | `reopen_kind` | `reopen_command` | `terminal_cli_resume` | `ui_steps` | `terminal_cli_only` |
+|---|---|---|---|---|---|---|---|---|
+| any | `parser="manual"` | — | — | `none` | `null` | `null` | `[]` | `false` |
+| `vscode` | yes | yes | n/a | `archive` | `null` | `copilot --resume …` | steps | `true` |
+| `vscode` | yes | no | n/a | `none` | `null` | `copilot --resume …` | steps | `true` |
+| `vscode` | no | no | n/a | `none` | `null` | `null` | `[]` | `false` |
+| `copilot-cli` | yes | any | yes | `terminal-cli` | `copilot --resume …` | `null` | `[]` | `true` |
+| `claude-code` | yes | yes | no | `archive` | `null` | `null` | `[]` | `false` |
+| `claude-code` | yes | no | yes (V-03) | `terminal-cli` | `claude --resume …` | `null` | `[]` | `true` |
+| `codex` | yes | yes | no | `archive` | `null` | `null` | `[]` | `false` |
+| any | yes | no | no | `none` | `null` | `null` | `[]` | `false` |
+| any | no | no | — | `none` | `null` | `null` | `[]` | `false` |
 
 Rules:
+- **Manual short-circuit first.** If the session row exists and its
+  `parser == "manual"`, return `reopen_kind="none"`,
+  `reopen_reason="manual-session"`, `ui_steps=[]`, and no command fields — before
+  any host branch. A manual note must never inherit the vscode row behavior.
+- `terminal_cli_only = bool(reopen_command or terminal_cli_resume)`. It is true
+  for every host that surfaces a terminal command, including `copilot-cli`.
+- `ui_steps` is a `list[str]` built from the tuple above, only for
+  `host="vscode"` **and** an existing session row. It uses the title when
+  present and the date otherwise, and never references a render file.
 - `reopenable = reopen_kind != "none"`.
 - `actionable = reopenable`.
 - `agent_instruction = STOP_INSTRUCTION` when not actionable; else `null`.
 - `title` and `reopen_reason` always present.
 - Never construct an `agent-host-session://` URI.
 - `_archive_exists` accepts `events.jsonl`/`messages.jsonl` (+ `.gz`).
+- **Do not change** `scoping.resume_command("vscode", …)`: it is pinned by
+  `tests/unit/test_scoping.py` and remains the terminal-CLI mapping. The VS Code
+  suppression lives in `status_for` (it never assigns that string to
+  `reopen_command`).
+- **Do not remove** the resume hint from `viewer.render_archive`: it is pinned by
+  `tests/unit/test_viewer.py`. `call_conversation_open` overrides it for vscode.
+
+Reference implementation (the order is the contract):
+
+```python
+def status_for(meta, registry=None):
+    meta = meta or {}
+    host = str(meta.get("host") or meta.get("source_harness") or "unknown").lower()
+    sid = meta.get("session_id")
+    quality = meta.get("provenance_quality") or ("metadata-only" if sid else "none")
+    session = (registry.get_session(meta.get("machine"), sid)
+               if (registry and sid) else None)
+    manual = (session or {}).get("parser") == "manual"
+    title = (session or {}).get("title")
+    date = str((session or {}).get("session_start")
+               or meta.get("session_start") or "")[:10]
+
+    archive = (session or {}).get("archive_path")
+    if archive and not _archive_exists(archive):
+        archive = None
+    terminal = scoping.resume_command(host, sid, verified_only=False) if sid else None
+    verified = scoping.command_verified(host)
+
+    reopen_command = terminal_resume = None
+    steps: list[str] = []
+    reason = None
+
+    if manual:                                   # 1. manual wins, always
+        kind, reason = "none", "manual-session"
+    else:
+        if verified and terminal and host != "vscode":
+            kind, reopen_command = "terminal-cli", terminal      # 2. CLI host
+        elif archive:
+            kind = "archive"                                     # 3. archive
+        else:
+            kind = "none"                                        # 4. nothing
+        if host == "vscode" and session:
+            terminal_resume = terminal          # terminal-only, never a reopen claim
+            template = UI_STEPS_VSCODE if title else UI_STEPS_VSCODE_UNTITLED
+            steps = [s.format(title=title or "", date=date or "unknown date")
+                     for s in template]
+        if kind == "none":
+            if not sid:
+                reason = "no-session-id"
+            elif not session or host == "unknown":
+                reason = "no-archive"
+            else:
+                reason = "unverified-command"
+        elif archive and quality == "message-only":
+            reason = "partial-archive"
+
+    actionable = kind != "none"
+    return {
+        "source_harness": host,
+        "provenance_quality": quality,
+        "reopen_kind": kind,
+        "reopenable": actionable,
+        "actionable": actionable,
+        "reopen_command": reopen_command,
+        "terminal_cli_resume": terminal_resume,
+        "terminal_cli_only": bool(reopen_command or terminal_resume),
+        "ui_steps": steps,
+        "title": title,
+        "archive_path": archive,
+        "reopen_reason": reason,
+        "agent_instruction": None if actionable else STOP_INSTRUCTION,
+    }
+```
 
 ### 5.1 `format_recall`
 
@@ -462,9 +645,10 @@ reappearing.
 ### 6.1 `_memory_row`
 
 Add: `title`, `reopen_kind`, `actionable`, `agent_instruction`, `ui_steps`,
-`terminal_cli_resume`, `terminal_cli_only`. Keep `reopen_command` (CLI hosts).
-`title`/`ui_steps` come from `status_for`, which already has the session row.
-No extra query for title.
+`terminal_cli_resume`, `terminal_cli_only`, and `memory_id` (alias of `id`,
+required by PI-4.1 — keep `id` for existing callers). Keep `reopen_command`
+(CLI hosts). `title`/`ui_steps` come from `status_for`, which already has the
+session row. No extra query for title.
 
 ### 6.2 `memory_sources`
 
@@ -490,7 +674,7 @@ if row is None:
 ```python
 def payload_for_memory(cfg, memory_id) -> dict | None:
     try:
-        item = memory(cfg).get(memory_id)
+        item = memory(cfg).get(memory_id)      # mem0 2.x: {id, memory, metadata}
     except Exception:
         return None
     if not item:
@@ -510,15 +694,16 @@ REST scroll by id.
 `call_conversation_open` then augments:
 
 ```python
+# render_archive already proved the archive exists (it read row["archive_path"]),
+# so do NOT pass a fake archive_path in meta: status_for reads the session row.
 status = reopen.status_for({"host": row_host, "session_id": session_id,
-                            "machine": row_machine, "archive_path": markdown_path},
-                           ctx.registry)
-return {**res, "title": row_title,
+                            "machine": row_machine}, ctx.registry)
+return {**res, "title": res.get("title") or row_title,
         "ui_steps": status["ui_steps"],
         "terminal_cli_only": status["terminal_cli_only"],
         "terminal_cli_resume": status["terminal_cli_resume"],
-        "resume_command": status["reopen_command"],   # CLI hosts only
-        "open_hint": f"code -r \"{res['markdown_path']}\""}
+        "resume_command": status["reopen_command"],   # CLI hosts only; None for vscode
+        "open_hint": f'code -r "{res["markdown_path"]}"'}
 ```
 
 Not-found keeps its error (never a fake path).
@@ -588,6 +773,16 @@ Return shapes used by the tests:
 
 `resolve_mcp_configs` returns the dataclass in §7.1; `effective` is ordered by
 candidate priority and never contains a path that does not exist.
+
+**Server-map key:** every function above must use `install._servers_key(data)`
+(`mcpServers` for `~/.copilot/mcp-config.json`, `servers` for
+`%APPDATA%/Code/User/mcp.json`) instead of hard-coding `data["servers"]`. A
+hard-coded key silently writes an entry the host never reads.
+
+**Uninstall:** `scripts/uninstall.ps1` must call `resolve_mcp_configs` and then
+`restore_memory_surface` for each effective file. Resolving only
+`harness-targets` leaves `~/.copilot/mcp-config.json` modified on a machine where
+that is the effective file (V-PI-08).
 
 `scripts/install.ps1` additions:
 
@@ -670,8 +865,8 @@ Add to `DEFAULTS`; env overrides follow the existing `MEM0_CODE_*` /
 
 | Tool | Implementation | Notes |
 |---|---|---|
-| `memory_list` | `local_swap.memory(cfg).get_all(user_id=cfg.user_id, limit=n)` (V-PI-08) | Attach provenance/reopen per row via `status_for`. |
-| `memory_update` | `mem.update(memory_id, data=redacted_text)` (V-PI-08) | Preserve metadata; `link_memory` keeps the original session. |
+| `memory_list` | `llm_provider.memory(cfg).get_all(filters={"user_id": cfg.user_id}, top_k=n)` | mem0 2.x rejects a top-level `user_id` kwarg (`_reject_top_level_entity_params`) and uses `top_k`, not `limit`. Attach provenance/reopen + `memory_id` per row via `status_for`. |
+| `memory_update` | `mem.update(memory_id, text=redacted_text)` | `data=` is a deprecated alias in mem0 2.x. Preserve metadata; `link_memory` keeps the original session. |
 | `memory_delete` | `mem.delete(memory_id)` then `registry.tombstone(memory_id, reason="memory_delete")` | `memory_sources` then raises the tombstone error. |
 
 All three reject a `user_id` argument; all three are registered only on
@@ -693,7 +888,8 @@ All three reject a `user_id` argument; all three are registered only on
 | `adapter/mem0_adapter/local_swap.py` | `payload_for_memory` | A |
 | `adapter/mem0_adapter/dispatcher.py` | sync on `stop` and `session-end` | A |
 | `adapter/mem0_adapter/install.py` | MCP resolution, surface policy, coverage/timeouts | A |
-| `scripts/install.ps1` | `-SingleSurface` | A |
+| `scripts/install.ps1` | `-SingleSurface` + effective-MCP report | A |
+| `scripts/uninstall.ps1` | resolve effective MCP files, then `restore_memory_surface` | A |
 | `.github/copilot-instructions.md`, `docs/templates/copilot-instructions-memory.md` | companion-only guidance | A |
 | `adapter/mem0_adapter/config.py` | five new keys | A |
 | CRUD tools in `conversation_mcp.py` | Phase B | B |
@@ -702,28 +898,42 @@ All three reject a `user_id` argument; all three are registered only on
 
 ## 12. Implementation order (red → green)
 
+The red tests are already committed:
+`tests/unit/test_session_context.py`, `test_archive_sync.py`,
+`test_memory_add.py`, `test_reopen_contract.py`, `test_mcp_surface.py`, and
+`test_memory_crud.py`. The CRUD module is red from day 1, so **Phase A and
+Phase B ship in one release**; a Phase A-only commit cannot claim a green
+suite. Internal red→green commits are expected.
+
 ### Phase A
 
-1. Add the red tests (already present in the repo from this change):
-   `tests/unit/test_session_context.py`, `test_archive_sync.py`,
-   `test_memory_add.py`, `test_reopen_contract.py`, `test_mcp_surface.py`.
-2. `session_context.py` → green TC-PI-01…09.
-3. `archive.py` helpers + `archive_sync.py` + `capture.py` integration →
-   TC-PI-10…19.
+1. `session_context.py` → green TC-PI-01…09 (injected `now` used as-is).
+2. `archive.py` helpers + `archive_sync.py` (parse once → metadata merge →
+   index) → TC-PI-10/10B…19.
+3. `capture.py` step 4 delegates to the sync and backfills metadata on an
+   existing row → TC-PI-10B.
 4. `conversation_mcp.call_memory_add` + `local_swap.payload_for_memory` →
-   TC-PI-20…29.
+   TC-PI-20…29. Use `llm_provider.memory(cfg)`.
 5. `reopen.py` + `recall.py` + `memory_sources` + `conversation_open` →
-   TC-PI-30…39.
-6. `install.py` resolution/surface + inline CRUD allowlist + docs →
-   TC-PI-40…46.
-7. Run the host checklist (`tests/acceptance/PROVENANCE-HOST-CHECKLIST.md`).
-8. Update `PROGRESS.md`; commit.
+   TC-PI-30…39 (manual short-circuit, `ui_steps` list, `memory_id` alias).
+6. `install.py` resolution/surface + coverage/timeouts + docs →
+   TC-PI-40…46. Update the two superseded regression tests
+   (`tests/unit/test_install.py::test_ins_03`,
+   `tests/smoke/test_fix_2026_12_11.py::test_s709`) in the same commit; the
+   install conformance group is an install.ps1 gate.
+7. `scripts/uninstall.ps1` uses the resolver (V-PI-08).
 
-### Phase B
+### Phase B (same release)
 
-1. Add `tests/unit/test_memory_crud.py`.
-2. Implement `memory_list/update/delete`, then flip
-   `-SingleSurface` default to `remove`.
+1. `memory_list/update/delete` with the mem0 2.x call shapes →
+   TC-PI-50…54.
+2. Keep `-SingleSurface allowlist` as the default in this release; removal is a
+   later, separate decision.
+
+### Release gate
+
+Run the full unit + smoke suites, the host checklist, and `sync_core --check`.
+Then update `PROGRESS.md` and commit the release.
 
 ---
 
@@ -776,6 +986,12 @@ All three reject a `user_id` argument; all three are registered only on
 | `memory_add` duplicates an existing memory | Existing dedupe knob; `memory_source` metadata makes manual adds identifiable; no automatic merge |
 | Index cost on long sessions | Skip when no new bytes; size cap; re-index is per-session only |
 | Agent still retries after a stop response | `actionable=false` + explicit instruction; TC-PI-31/36; host checklist step 10 |
+| The sync creates a bare row and capture never enriches it | Parse once in the sync, merge title/session_start/workspace/host/repo before indexing; capture backfills on an existing row (PI-3.5a/b, TC-PI-10/10B) |
+| mem0 2.x rejects v1 call shapes | `get_all(filters=…, top_k=…)`, `update(text=…)`, `get()` → `{metadata}`; verified against the installed 2.2.1 (SPEC §10) |
+| A manual note inherits a host reopen branch | Manual short-circuit before host branches (SPEC §4.4, TC-PI-31) |
+| `ui_steps` references a render that does not exist | `ui_steps` is a list built from title/date only; the Markdown path comes from `conversation_open` (TC-PI-30/38) |
+| An agent omits `cwd` and the write is mis-attributed | Tool description + instruction block require `cwd` when a workspace is open; `session_match` exposes a low-confidence match (PI-2.11, TC-PI-20/45) |
+| A manual/CRUD call bypasses a configured LLM provider | All writes go through `llm_provider.memory(cfg)` (PI-2.10, TC-PI-21B) |
 
 ---
 
@@ -788,10 +1004,15 @@ All three reject a `user_id` argument; all three are registered only on
 - `conversation_search` and `conversation_list` return a short chat within
   seconds of `agentStop`.
 - `capture_session` after the stop-time sync neither duplicates archive bytes
-  nor skips turns.
-- VS Code recalls report `reopen_kind=archive` with UI steps and never print
-  `copilot --resume`.
+  nor skips turns, and the session keeps its `title`, `session_start`, and repo
+  metadata (TC-PI-10B).
+- VS Code recalls report `reopen_kind=archive` with list-shaped UI steps and
+  never print `copilot --resume`.
 - A no-provenance memory returns a stop instruction and the agent does not
   probe storage.
-- TC-PI-01…46 green; the existing suite stays green; `sync_core --check` green.
+- `memory_list/update/delete` exist on the companion with the mem0 2.x call
+  shapes.
+- TC-PI-01…54 green; the existing suite stays green; `sync_core --check` green.
+- `scripts/uninstall.ps1` restores the same effective MCP file(s) that install
+  wrote.
 - No identity migration was run and `config.json` `user_id` is unchanged.

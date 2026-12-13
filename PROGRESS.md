@@ -58,6 +58,16 @@ flush, and `copilot --resume` presented as a VS Code IDE reopen — plus a fifth
 found during verification: the installer wrote `Code\User\mcp.json` while the
 live tools came from `.copilot\mcp-config.json`.
 
+**Review 2 (2026-12-13, `8710130`) — all 10 findings accepted and applied.**
+Dispositions: [docs/PROVENANCE-INTEGRITY-REVIEW-2-RESPONSE.md](docs/PROVENANCE-INTEGRITY-REVIEW-2-RESPONSE.md).
+Key corrections: mem0 2.x call shapes (`get_all(filters=, top_k=)`,
+`update(text=)`); Phase A+B ship in one release; the stop-time sync must derive
+`title`/`session_start`/`host`/`workspace` before indexing and capture must
+backfill them; `ui_steps` is a list with no render placeholder; manual sessions
+short-circuit reopen; `memory_id` alias; `cwd` required in instructions; writes
+go through `llm_provider.memory`; `_servers_key` + `uninstall.ps1`; the manual
+id uses the injected date as-is.
+
 **TDD state:** the new tests are intentionally red:
 `tests/unit/test_session_context.py`, `test_archive_sync.py`,
 `test_memory_add.py`, `test_reopen_contract.py`, `test_mcp_surface.py`, and

@@ -130,6 +130,10 @@ def test_pi_20_schema_has_no_user_id():
     assert "user_id" not in props
     assert "content" in props
     assert tool["inputSchema"]["required"] == ["content"]
+    # cwd stays optional (manual saves have none), but the description must ask
+    # for it so the server can match the active chat session.
+    assert "cwd" in props
+    assert "cwd" in tool["description"].lower()
     with pytest.raises(mcp.ToolInputError):
         mcp.call_memory_add(FakeCtx(SimpleNamespace(machine_id="m", user_id="u"), None),
                             {"content": "x", "user_id": "y"})
@@ -155,6 +159,25 @@ def test_pi_21_write_uses_configured_identity_and_session(
     assert meta["host"] == cfg.host
     assert meta["source_agent"] == cfg.source_agent
     assert meta["project_id"] == "proj-1"
+
+
+def test_pi_21b_uses_the_configured_extraction_provider(ctx, cfg, monkeypatch):
+    """A manual save must honour llm.provider (openai/anthropic/bedrock), not
+    always dial the local stack."""
+    from mem0_adapter import llm_provider
+
+    seed_session(cfg, "sess-add-21b", r"C:\git\proj-a")
+    fake = FakeMemory()
+    monkeypatch.setattr(llm_provider, "memory", lambda _cfg=None: fake)
+
+    def no_direct_client(*_args, **_kwargs):
+        raise AssertionError("memory_add must go through llm_provider.memory")
+
+    monkeypatch.setattr(swp, "memory", no_direct_client)
+
+    out = mcp.call_memory_add(ctx, {"content": "A fact.", "cwd": r"C:\git\proj-a"})
+    assert out["status"] == "ok"
+    assert fake.add_calls
 
 
 # ---------------------------------------------------------------- TC-PI-22

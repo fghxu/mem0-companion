@@ -93,7 +93,11 @@ def test_pi_30_vscode_archive_is_honest(tmp_path):
     assert status["reopen_command"] is None
     assert status["terminal_cli_only"] is True
     assert status["terminal_cli_resume"] == "copilot --resume sess-1"
-    assert status["ui_steps"]
+    # SPEC §4.2: a list of steps, not one pre-rendered sentence. It must not
+    # reference a render path that conversation_open has not produced yet.
+    assert isinstance(status["ui_steps"], list) and status["ui_steps"]
+    assert all(isinstance(step, str) and step for step in status["ui_steps"])
+    assert "{markdown}" not in " ".join(status["ui_steps"])
     assert status["title"] == "retry policy"
     assert status["actionable"] is True
 
@@ -108,9 +112,15 @@ def test_pi_31_vscode_without_archive_stops_the_agent(tmp_path):
     })
     status = reopen.status_for(meta(), registry)
 
+    # A manual session must short-circuit before any host-specific branch: a VS
+    # Code manual note must never carry copilot --resume or UI steps.
     assert status["reopen_kind"] == "none"
     assert status["reopenable"] is False
     assert status["actionable"] is False
+    assert status["reopen_command"] is None
+    assert status["terminal_cli_resume"] is None
+    assert status["terminal_cli_only"] is False
+    assert status["ui_steps"] == []
     assert "do not probe" in status["agent_instruction"].lower()
     assert status["reopen_reason"] in {"no-archive", "manual-session"}
 
@@ -127,6 +137,9 @@ def test_pi_32_copilot_cli_uses_a_real_terminal_command(tmp_path):
 
     assert status["reopen_kind"] == "terminal-cli"
     assert status["reopen_command"] == "copilot --resume sess-1"
+    # CLI hosts use reopen_command; terminal_cli_resume is the VS Code-only
+    # field for a command that cannot reopen the IDE chat.
+    assert status["terminal_cli_resume"] is None
     assert status["terminal_cli_only"] is True
 
 
@@ -249,7 +262,9 @@ def test_pi_38_conversation_open_returns_ui_fields(tmp_path, monkeypatch):
 
     out = mcp.call_conversation_open(ctx, {"session_id": "sess-1"})
     assert out["title"] == "retry policy"
-    assert out["ui_steps"]
+    assert isinstance(out["ui_steps"], list) and out["ui_steps"]
+    assert "{markdown}" not in str(out)
+    assert out["markdown_path"]
     assert out["terminal_cli_only"] is True
     assert out["resume_command"] is None          # never presented as an IDE reopen
     assert "agent-host-session://" not in str(out)

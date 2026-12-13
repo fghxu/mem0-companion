@@ -105,6 +105,12 @@ def test_pi_10_sync_appends_archive_and_indexes(archive_sync, cfg, registry, tmp
 
     row = registry.get_session(cfg.machine_id, sid)
     assert row and row["archive_path"]
+    # The sync runs BEFORE capture_session, so it must not create a bare row:
+    # title/session_start/host/workspace are needed by ui_steps and recall.
+    assert row["title"] == "We decided to use Redis for caching."
+    assert row["session_start"] == "2026-12-13T10:00:00Z"
+    assert row["workspace_path"] == "C:/proj"
+    assert row["host"] == "vscode"
 
     idx = ai.ArchiveIndex(ai.index_path(cfg))
     try:
@@ -112,6 +118,36 @@ def test_pi_10_sync_appends_archive_and_indexes(archive_sync, cfg, registry, tmp
         assert any(h["session_id"] == sid for h in hits)
     finally:
         idx.close()
+
+
+def test_pi_10b_capture_preserves_the_sync_metadata(
+    archive_sync, cfg, registry, store, tmp_path, monkeypatch
+):
+    """A pre-existing row must be enriched, not skipped, by capture_session.
+
+    The sync creates the row first; capture's old `if row is None:` branch would
+    then never fill title/session_start. Backfill must happen on the existing row.
+    """
+    sid = "sess-sync-10b"
+    path = write_transcript(tmp_path, sid, ["First turn."])
+    call(archive_sync, cfg, registry, path, sid)
+    before = registry.get_session(cfg.machine_id, sid)
+
+    fake = FakeMemory()
+    monkeypatch.setattr(swp, "memory", lambda *_a, **_k: fake)
+    repo = store.repo_for_session(sid, "C:/proj")
+    capture.capture_session(
+        sid, reason="stop", cfg=cfg, repo=repo, store=store,
+        hook_input={"session_id": sid, "cwd": "C:/proj",
+                    "transcript_path": str(path)},
+    )
+
+    after = registry.get_session(cfg.machine_id, sid)
+    assert after["title"] == before["title"]
+    assert after["session_start"] == "2026-12-13T10:00:00Z"
+    assert after["workspace_path"] == "C:/proj"
+    assert after["host"] == "vscode"
+    assert after["transcript_path"] == str(path)
 
 
 # ---------------------------------------------------------------- TC-PI-11

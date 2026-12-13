@@ -85,6 +85,8 @@ the LLM, and an honest reopen contract.**
 | PI-2.7 | When the session is a hooked session and a transcript resolves, `memory_add` runs the archive/index sync (PI-3) **before** calling the LLM, so the source is discoverable even if extraction fails. |
 | PI-2.8 | LLM failure returns a structured result (`status="error"`, `retryable=true`, plus session/provenance fields); it must not raise an unhandled MCP error and must not discard the archive. |
 | PI-2.9 | The `memory_add` response reports `session_id`, `session_source`, `session_match`, `provenance_quality`, the created `memory_ids`, and the reopen contract for the resolved session. |
+| PI-2.10 | `memory_add` writes through the **configured extraction provider** (`llm_provider.memory(cfg)`), so `openai`/`anthropic`/`aws_bedrock` installs work. It must not hard-code the local stack client. |
+| PI-2.11 | The `memory_add` tool description and the shipped instruction block tell the agent to pass `cwd` whenever a workspace is open. `cwd` stays optional in the schema (manual saves have none), but a missing `cwd` is the known cause of a `recency`/`low` match. |
 
 ### 3.3 Zero-latency archive and index (PI-3)
 
@@ -95,6 +97,8 @@ the LLM, and an honest reopen contract.**
 | PI-3.3 | Appends are driven by the **archive meta cursor**, not the provenance cursor (D-PI-05). A second call with no new bytes must append nothing and leave the archive byte-identical. |
 | PI-3.4 | `capture_session` must use the same archive path so bytes are never appended twice; extraction continues to use the provenance cursor and must still see every unextracted turn. |
 | PI-3.5 | The session row must exist (with `archive_path`) as soon as the sync succeeds, so `conversation_list` and `conversation_search` return the session immediately. |
+| PI-3.5a | The sync must also populate the metadata a later `capture_session` would have derived: `title` (first user message, via `capture.derive_title`), `session_start`, `workspace_path`, `host`, and the repo fields when a repo is known. Indexing reuses the same parse. |
+| PI-3.5b | `capture_session` must **backfill** missing `title`, `session_start`, `workspace_path`, `host`, `repo_root`, `git_remote`, and `branch` on an existing row. The old `if row is None:` guard is not sufficient once the sync creates the row first. |
 | PI-3.6 | Indexing is skipped when no bytes were appended and the index row already exists. Full re-indexing is bounded by `archive_sync_index_max_bytes` (default 33 554 432); above the bound the sync reports `indexed=false` and logs one line instead of blocking the hook. |
 | PI-3.7 | Transcript rotation (live size < archive cursor) must not append duplicate bytes. The sync reports `rotated=true` and leaves extraction to the existing rotation logic. |
 | PI-3.8 | A sync failure is contained: the hook still exits 0 and the dispatcher records the failure once. |
@@ -104,7 +108,7 @@ the LLM, and an honest reopen contract.**
 
 | ID | Requirement |
 |---|---|
-| PI-4.1 | Each `memory_search` row includes `memory_id`, `session_id`, `title`, `host`, `workspace`, `project`, `session_start`, and every reopen field in PI-5. |
+| PI-4.1 | Each `memory_search` row includes `memory_id` (and the existing `id` alias), `session_id`, `title`, `host`, `workspace`, `project`, `session_start`, and every reopen field in PI-5. |
 | PI-4.2 | The hook recall footer uses the **recorded** host and includes the session title when the registry has one. |
 | PI-4.3 | `memory_sources` falls back to the Qdrant payload when the registry has no row, returning `provenance_quality="metadata-only"` when the payload carries session metadata. |
 | PI-4.4 | When neither registry nor payload has provenance, `memory_sources` returns a normal result: `{status:"no-provenance", reopen_kind:"none", actionable:false, agent_instruction:...}` plus the requested `memory_id`. Tombstoned and duplicate-marked memories keep their existing error behavior. |
@@ -174,8 +178,8 @@ session/provenance fields.
 | `archive_path` | string \| null | Existing archive directory/file only. |
 | `reopen_command` | string \| null | Verified **terminal** command (CLI hosts only). |
 | `terminal_cli_resume` | string \| null | A true terminal command even when it cannot reopen an IDE chat. |
-| `terminal_cli_only` | bool | True when the command is terminal-only. |
-| `ui_steps` | list[string] | Host UI path (VS Code), empty for CLI hosts. |
+| `terminal_cli_only` | bool | `bool(reopen_command or terminal_cli_resume)`: true whenever the payload carries a terminal command, including copilot-cli/claude/codex. |
+| `ui_steps` | list[string] | Short UI steps (VS Code); `[]` for CLI hosts and non-reopenable records. Never contains an unrendered placeholder such as `{markdown}` and never depends on a render file existing. |
 | `title` | string \| null | Session title from the registry. |
 | `reopen_reason` | `no-session-id \| no-archive \| unverified-command \| partial-archive \| manual-session \| null` | Why it cannot reopen. |
 | `actionable` | bool | False when the caller must stop. |
@@ -191,6 +195,20 @@ there can be used to reopen it.
 
 When a session exists but has no archive/command, use the same sentence with
 `reopen_reason` substituted for "no session provenance exists".
+
+### 4.4 Reopen precedence (normative)
+
+1. A manual session (`sessions.parser == "manual"`) is evaluated **first**:
+   `reopen_kind="none"`, `reopen_reason="manual-session"`, no command, no
+   `terminal_cli_resume`, no `ui_steps`. It must never inherit a host branch.
+2. A CLI host with a verified command (`copilot-cli`, and claude-code/codex once
+   V-03/V-04 pass) yields `terminal-cli`.
+3. Otherwise an existing archive yields `archive`.
+4. Otherwise `none`.
+
+`ui_steps` are produced only for `host="vscode"` and only when a session row
+exists. They describe the Chat view path and the session title; they must not
+mention a render file (that is `conversation_open`'s output).
 
 ---
 
@@ -233,7 +251,9 @@ No `user_id`, no `search_scope`, and no `search_scope_source` change.
 12. Uninstall restores the prior file from backup and removes only the
     companion entry.
 13. No identity migration ran; `config.json` `user_id` is unchanged.
-14. All TC-PI-* tests pass; the existing suite stays green.
+14. All TC-PI-* tests pass, including the CRUD cases (TC-PI-50…54), and the
+    existing suite stays green. The CRUD module is committed red; the release
+    gate is the full TC-PI set, so Phase A is not released on its own.
 
 ---
 
@@ -247,10 +267,11 @@ No `user_id`, no `search_scope`, and no `search_scope_source` change.
 | TC-PI-04 | unit | A cwd under a session root matches with `confidence=high`. |
 | TC-PI-05 | unit | A non-matching cwd falls back to the most recent session with `confidence=low`. |
 | TC-PI-06 | unit | Sessions older than the window are ignored → manual. |
-| TC-PI-07 | unit | Manual session uses `manual-YYYYMMDD`, `origin=live`, `parser=manual`. |
+| TC-PI-07 | unit | Manual session uses `manual-YYYYMMDD`, `origin=live`, `parser=manual`. An injected `now` is used as-is (no UTC/local conversion), so the date is machine-independent. |
 | TC-PI-08 | unit | Two same-cwd sessions within the ambiguity window set `ambiguous=true`. |
 | TC-PI-09 | unit | A missing evidence DB degrades to manual without raising. |
-| TC-PI-10 | unit | Sync appends the full transcript and creates the archive + registry row. |
+| TC-PI-10 | unit | Sync appends the full transcript and creates the archive + registry row, including `title`, `session_start`, `workspace_path`, and `host`. |
+| TC-PI-10B | unit | `capture_session` on the pre-existing row backfills/preserves that metadata instead of skipping it. |
 | TC-PI-11 | unit | A second sync with no new bytes appends nothing (byte-identical archive). |
 | TC-PI-12 | unit | An appended transcript syncs only the delta. |
 | TC-PI-13 | unit | Sync does not move the provenance `sessions.cursor`. |
@@ -262,6 +283,7 @@ No `user_id`, no `search_scope`, and no `search_scope_source` change.
 | TC-PI-19 | unit | The sync respects `archive_sync_index_max_bytes`. |
 | TC-PI-20 | unit | `memory_add` schema has no `user_id`; `content` is required. |
 | TC-PI-21 | unit | `memory_add` writes `session_id` into Qdrant metadata and uses `cfg.user_id`. |
+| TC-PI-21B | unit | `memory_add` writes through `llm_provider.memory(cfg)`, not the stack client directly. |
 | TC-PI-22 | unit | `memory_add` creates the registry row and links every returned memory id. |
 | TC-PI-23 | unit | `memory_add` syncs the archive/index before the LLM call. |
 | TC-PI-24 | unit | `memory_add` redacts secrets before the LLM call. |
@@ -270,9 +292,9 @@ No `user_id`, no `search_scope`, and no `search_scope_source` change.
 | TC-PI-27 | unit | The response carries session source/match and reopen fields. |
 | TC-PI-28 | unit | `memory_add` is present in `tools/list`. |
 | TC-PI-29 | unit | A cwd-mismatched latest session is not used when a cwd match exists. |
-| TC-PI-30 | unit | VS Code + archive → `reopen_kind=archive`, no `reopen_command`, `terminal_cli_only=true`, `ui_steps` non-empty. |
-| TC-PI-31 | unit | VS Code + no archive → `reopen_kind=none`, `actionable=false`, stop instruction present. |
-| TC-PI-32 | unit | Copilot CLI + session row → `reopen_kind=terminal-cli`, command present. |
+| TC-PI-30 | unit | VS Code + archive → `reopen_kind=archive`, no `reopen_command`, `terminal_cli_only=true`, `ui_steps` is a non-empty list with no `{markdown}` placeholder. |
+| TC-PI-31 | unit | Manual session on a VS Code host → `reopen_kind=none`, no command/`terminal_cli_resume`/`ui_steps`, stop instruction present (manual precedence). |
+| TC-PI-32 | unit | Copilot CLI + session row → `reopen_kind=terminal-cli`, `reopen_command` present, `terminal_cli_resume` null, `terminal_cli_only=true`. |
 | TC-PI-33 | unit | Recall footer for VS Code prints the archive, never `copilot --resume`. |
 | TC-PI-34 | unit | Recall footer with no reopen path prints the cannot-reopen line. |
 | TC-PI-35 | unit | `memory_sources` falls back to payload metadata on registry miss. |
@@ -282,13 +304,14 @@ No `user_id`, no `search_scope`, and no `search_scope_source` change.
 | TC-PI-39 | unit | Status fields never contain an `agent-host-session://` URI. |
 | TC-PI-40 | unit | The MCP resolver reports both existing candidates and flags the effective one. |
 | TC-PI-41 | unit | `disable_mem0_local` applies the CRUD allowlist by default. |
+| TC-PI-41B | unit | The same policy works on a file that uses `mcpServers` instead of `servers`. |
 | TC-PI-42 | unit | The allowlist mode is idempotent and preserves other servers. |
 | TC-PI-43 | unit | Removal mode backs up the file and removes only `mem0-local`. |
 | TC-PI-44 | unit | Uninstall removes only the companion entry and does not re-enable `mem0-local` writes. |
 | TC-PI-45 | unit | The repo instructions point only at companion tools; any `mem0-local` mention is a prohibition. |
 | TC-PI-46 | unit | The resolver reports `reason="default"` and the harness default when no candidate file exists. |
-| TC-PI-50 | unit | `memory_list` returns recent memories with provenance and no `user_id` arg. |
-| TC-PI-51 | unit | `memory_update` preserves the original session link. |
+| TC-PI-50 | unit | `memory_list` calls `get_all(filters={"user_id": ...}, top_k=n)` (mem0 2.x shape), returns provenance + `memory_id`/`id`, and has no `user_id` arg. |
+| TC-PI-51 | unit | `memory_update` calls `update(id, text=...)` (not the deprecated `data=`) and preserves the original session link. |
 | TC-PI-52 | unit | `memory_delete` deletes and tombstones. |
 | TC-PI-53 | unit | A tombstoned id then raises the tombstone error from `memory_sources`. |
 | TC-PI-54 | unit | CRUD tools appear only in the companion surface. |
@@ -300,7 +323,12 @@ No `user_id`, no `search_scope`, and no `search_scope_source` change.
 | Phase | Deliverable | Gate |
 |---|---|---|
 | **A (P0)** | Session context, `memory_add`, zero-latency sync, self-contained recall, host-accurate reopen, MCP surface resolution | TC-PI-01…46; host checklist |
-| **B (P1)** | `memory_list/update/delete`, full `mem0-local` retirement, prompt templates | TC-PI-50…54; host checklist |
+| **B (P0.5, same release)** | `memory_list/update/delete` and the prompt templates; `mem0-local` stays allowlisted | TC-PI-50…54; host checklist |
+
+Phase A and Phase B ship in **one release**: the CRUD tests are committed and
+red, so a Phase A-only commit cannot claim a green suite. Internal red→green
+commits are fine; the release gate is the full TC-PI set. `mem0-local` remains
+allowlisted in this release (removal is a later, separate decision).
 | **C (P2)** | Reconcile legacy un-provenanced memories (opt-in inventory; no rewrite without approval) | Not required for A/B |
 
 Phase C is explicit about not repeating the Phase 2 migration mistake: inventory
@@ -329,3 +357,10 @@ only, no payload writes without approval.
 | V-PI-05 | Transcript rotation behavior with a pre-existing archive (duplicate risk). | Report `rotated=true`; do not append. |
 | V-PI-06 | `mem0` 2.2.1 `Memory.get(memory_id)` availability for the payload fallback. | Scroll Qdrant REST by id. |
 | V-PI-07 | Hook budget for large transcripts (sync cost). | Size cap + `indexed=false`. |
+| V-PI-08 | `scripts/uninstall.ps1` must resolve the effective MCP file(s), not only `harness-targets`; verify against a `.copilot/mcp-config.json` install. | Use `resolve_mcp_configs` + `restore_memory_surface`. |
+| V-PI-09 | Does the installed host honor the `tools` allowlist on `mem0-local`? (repeated from V-PI-01 for Phase B removal.) | Remove the entry, back up, print the CRUD warning. |
+
+Verified during review (record once, do not re-check): `mem0 2.2.1` exposes
+`Memory.get_all(*, filters=None, top_k=20)`, `Memory.update(memory_id, text=...)`
+(`data=` is deprecated), `Memory.get(memory_id)` returning
+`{id, memory, metadata}`, and `Memory.delete(memory_id)`.

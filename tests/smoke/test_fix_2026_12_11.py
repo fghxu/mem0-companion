@@ -2565,16 +2565,22 @@ def test_s708_memory_sources_full_fields(isolated_env, cfg, launched, no_autoflu
 
 
 @pytest.mark.p1
-def test_s709_unknown_memory_clear_error(isolated_env, cfg):
-    """S709: unknown id -> clear "No provenance" error, no fabricated fields."""
-    from mem0_adapter.conversation_mcp import ConversationContext, ToolInputError, \
-        call_memory_sources
+def test_s709_unknown_memory_returns_an_actionable_stop(isolated_env, cfg):
+    """S709 + PI-4.4/PI-5.8: unknown id -> structured no-provenance result.
+
+    An MCP error invites retries; the agent-probing incident (2026-12-13) showed
+    that a definitive, non-error stop is the only thing that ends the loop.
+    """
+    from mem0_adapter.conversation_mcp import ConversationContext, call_memory_sources
 
     ctx = ConversationContext(cfg)
     try:
-        with pytest.raises(ToolInputError) as exc:
-            call_memory_sources(ctx, {"memory_id": "nope-1"})
-        assert "No provenance" in str(exc.value)
+        out = call_memory_sources(ctx, {"memory_id": "nope-1"})
+        assert out["status"] == "no-provenance"
+        assert out["memory_id"] == "nope-1"
+        assert out["reopen_kind"] == "none"
+        assert out["actionable"] is False
+        assert "do not probe" in out["agent_instruction"].lower()
     finally:
         ctx.close()
 

@@ -22,26 +22,31 @@ from mem0_adapter import install
 # ---------------------------------------------------------------- TC-INS-03 hooks render
 
 
-def test_ins_03_medium_has_4_entries_absolute_quoted():
+def test_ins_03_medium_has_5_entries_absolute_quoted():
     """2026-12-09 handoff supersedes the old "both spellings" contract (R-HST-01):
-    registering camelCase *and* PascalCase fires every event twice. medium = 4 keys."""
+    registering camelCase *and* PascalCase fires every event twice.
+    Provenance integrity (PI-3.9) adds sessionEnd to medium and gives the
+    stop/end hooks a 6 s budget for the synchronous archive/index pass."""
     obj = install.render_hooks(r"C:\py\python.exe", r"C:\git\mem0-companion\adapter\mem0_adapter\dispatcher.py",
                                coverage="medium")
     hooks = obj["hooks"]
-    assert len(hooks) == 4
-    for name in ("sessionStart", "userPromptSubmitted", "agentStop", "preCompact"):
+    assert len(hooks) == 5
+    for name in ("sessionStart", "userPromptSubmitted", "agentStop", "preCompact",
+                 "sessionEnd"):
         assert name in hooks
-    for pascal in ("SessionStart", "UserPromptSubmit", "Stop", "PreCompact"):
+    for pascal in ("SessionStart", "UserPromptSubmit", "Stop", "PreCompact",
+                   "SessionEnd"):
         assert pascal not in hooks
     # absolute quoted dispatcher path in every command
     for entries in hooks.values():
         cmd = entries[0]["hooks"][0]["command"]
         assert '"C:\\git\\mem0-companion\\adapter\\mem0_adapter\\dispatcher.py"' in cmd
-    # timeouts 6/6/3/3
+    # timeouts 6/6/6/3/6
     assert hooks["sessionStart"][0]["hooks"][0]["timeout"] == 6
     assert hooks["userPromptSubmitted"][0]["hooks"][0]["timeout"] == 6
-    assert hooks["agentStop"][0]["hooks"][0]["timeout"] == 3
+    assert hooks["agentStop"][0]["hooks"][0]["timeout"] == 6
     assert hooks["preCompact"][0]["hooks"][0]["timeout"] == 3
+    assert hooks["sessionEnd"][0]["hooks"][0]["timeout"] == 6
 
 
 def test_render_minimum_and_full():
