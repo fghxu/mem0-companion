@@ -172,6 +172,56 @@ TOOL_DEFS: list[dict[str, Any]] = [
         },
         "annotations": {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": False},
     },
+    {
+        "name": "memory_list",
+        "description": (
+            "List recent memories for this machine's identity, newest first, each with "
+            "its provenance and reopen contract. Do not pass a user id; the server uses "
+            "the configured identity."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "memory_update",
+        "description": (
+            "Replace the text of one memory by id. The original session provenance is "
+            "preserved. Secrets are redacted before the write."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {"type": "string", "minLength": 1},
+                "text": {"type": "string", "minLength": 1, "maxLength": 20000},
+            },
+            "required": ["memory_id", "text"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "memory_delete",
+        "description": (
+            "Delete one memory by id and record a tombstone, so a later memory_sources "
+            "call reports why the id is gone instead of looking like missing provenance."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {"type": "string", "minLength": 1},
+            },
+            "required": ["memory_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": False},
+    },
 ]
 
 
@@ -446,6 +496,102 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
     }
 
 
+def _with_registry_provenance(m: dict, ctx) -> dict:
+    """Prefer the registry over payload metadata for machine/session (PI-4.1).
+
+    The metadata a memory carries can name a machine this registry has no row
+    for, which would silently drop the title and reopen fields. The registry is
+    the provenance source of truth; metadata is the fallback.
+    """
+    meta = dict(m.get("metadata") or {})
+    memory_id = m.get("id")
+    if not memory_id:
+        return {**m, "metadata": meta}
+    try:
+        row = ctx.registry.session_for_memory(memory_id)
+    except Exception:  # noqa: BLE001 - provenance enrichment is best-effort
+        row = None
+    if row:
+        meta["machine"] = row.get("machine_id") or meta.get("machine")
+        meta["session_id"] = row.get("session_id") or meta.get("session_id")
+        for key, column in (("host", "host"), ("workspace_path", "workspace_path"),
+                            ("project_id", "project_id"),
+                            ("session_start", "session_start")):
+            if not meta.get(key) and row.get(column):
+                meta[key] = row[column]
+    return {**m, "metadata": meta}
+
+
+def call_memory_list(ctx, arguments: Any) -> dict[str, Any]:
+    """Recent memories for this machine's identity, with provenance (PI-6.1).
+
+    mem0 2.x takes entity ids inside ``filters`` and caps with ``top_k``; a
+    top-level ``user_id`` kwarg is rejected, and there is never one here.
+    """
+    from mem0_adapter import llm_provider
+
+    args = _as_object(arguments)
+    _reject_unknown(args, {"limit"})
+    limit = _optional_int(args, "limit", default=20, lo=1, hi=100)
+    try:
+        res = llm_provider.memory(ctx.cfg).get_all(
+            filters={"user_id": ctx.cfg.user_id}, top_k=limit)
+    except Exception as exc:  # noqa: BLE001 - a provider failure is a result
+        return {"status": "error", "retryable": True, "reason": str(exc),
+                "count": 0, "memories": []}
+    items = (res or {}).get("results") or []
+    rows = [_memory_row(_with_registry_provenance(m, ctx), ctx) for m in items]
+    return {"status": "ok", "count": len(rows), "memories": rows}
+
+
+def call_memory_update(ctx, arguments: Any) -> dict[str, Any]:
+    """Replace one memory's text, keeping its provenance (PI-6.2).
+
+    ``text=`` is the mem0 2.x spelling (``data=`` is deprecated). Metadata is
+    untouched, and ``link_memory`` is never re-issued, so an edit cannot steal
+    the session the memory was born in (S710).
+    """
+    from mem0_adapter import llm_provider
+
+    args = _as_object(arguments)
+    _reject_unknown(args, {"memory_id", "text"})
+    memory_id = _require_str(args, "memory_id")
+    text = _require_str(args, "text")[:20000]
+    redacted = llm_provider.redact_before_egress(
+        [{"role": "user", "content": text}], ctx.cfg)[0]["content"]
+    try:
+        res = llm_provider.memory(ctx.cfg).update(memory_id, text=redacted)
+    except Exception as exc:  # noqa: BLE001 - a provider failure is a result
+        return {"status": "error", "retryable": True, "reason": str(exc),
+                "memory_id": memory_id}
+    return {"status": "ok", "memory_id": memory_id,
+            "memory": (res or {}).get("memory") or redacted}
+
+
+def call_memory_delete(ctx, arguments: Any) -> dict[str, Any]:
+    """Delete a memory and tombstone its provenance (PI-6.3).
+
+    The tombstone is written only after Qdrant confirms the delete, so a failed
+    delete never marks a live memory as gone.
+    """
+    from mem0_adapter import llm_provider
+
+    args = _as_object(arguments)
+    _reject_unknown(args, {"memory_id"})
+    memory_id = _require_str(args, "memory_id")
+    try:
+        llm_provider.memory(ctx.cfg).delete(memory_id)
+    except Exception as exc:  # noqa: BLE001 - a provider failure is a result
+        return {"status": "error", "retryable": True, "reason": str(exc),
+                "memory_id": memory_id}
+    try:
+        ctx.registry.tombstone(memory_id, reason="memory_delete")
+    except Exception as exc:  # noqa: BLE001 - the memory is gone either way
+        return {"status": "ok", "memory_id": memory_id,
+                "tombstoned": False, "reason": f"tombstone failed: {exc}"}
+    return {"status": "ok", "memory_id": memory_id, "tombstoned": True}
+
+
 def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
     args = _as_object(arguments)
     _reject_unknown(args, {"memory_id"})
@@ -643,6 +789,12 @@ def _dispatch(ctx: ConversationContext, name: str, arguments: Any,
         return call_memory_add(ctx, arguments, params)
     if name == "memory_sources":
         return call_memory_sources(ctx, arguments)
+    if name == "memory_list":
+        return call_memory_list(ctx, arguments)
+    if name == "memory_update":
+        return call_memory_update(ctx, arguments)
+    if name == "memory_delete":
+        return call_memory_delete(ctx, arguments)
     raise ToolInputError(f"Unknown tool: {name}")
 
 
