@@ -200,6 +200,19 @@ class ArchiveStore:
         return meta
 
     # -- meta read -----------------------------------------------------------
+    def cursor(self, session_id: str) -> int:
+        """Bytes already copied into the archive (the ARCHIVE cursor).
+
+        This is the only value that may drive an append. The provenance
+        ``sessions.cursor`` measures something else — bytes already extracted
+        into Mem0 — and deriving one from the other double-appends bytes or
+        skips extraction (D-PI-05).
+        """
+        return int(self._load_meta(session_id).get("cursor") or 0)
+
+    def archived_size(self, session_id: str) -> int:
+        return int(self._load_meta(session_id).get("bytes") or 0)
+
     def snapshot_meta(self, session_id: str) -> dict[str, Any]:
         return self._load_meta(session_id)
 

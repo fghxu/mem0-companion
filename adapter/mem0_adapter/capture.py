@@ -269,74 +269,65 @@ def capture_session(
             # restarted from byte 0, so the archive range must start there too.
             cursor = 0
 
-        # 2. ensure registry row exists (create from parsed session.start if absent)
-        if row is None:
-            row = registry.upsert_session(
-                cfg.machine_id,
-                session_id,
-                {
-                    "origin": origin,
-                    "source_agent": live_source_agent(cfg),
-                    "host": resolve_host(cfg, parsed),
-                    "parser": parsed.parser,
-                    "parser_version": parsed.parser_version,
-                    "workspace_path": parsed.workspace_path,
-                    "project_id": getattr(repo, "project_id", None) if repo else None,
-                    "repo_root": getattr(repo, "root", None) if repo else None,
-                    "git_remote": getattr(repo, "identity", None) if repo else None,
-                    "branch": getattr(repo, "branch", None) if repo else None,
-                    "session_start": parsed.session_start,
-                    "transcript_path": str(transcript),
-                    "transcript_kind": ref.kind,
-                    "title": derive_title(parsed, hook_input, session_id),
-                    "status": "suspect" if parsed.suspect else "ok",
-                },
-            )
-        elif (row.get("transcript_path") != str(transcript)
-              or row.get("transcript_kind") != ref.kind):
-            # R-TRA-02: keep the recorded location in step with reality — a session
-            # whose session-state dir was cleaned up and is now served from
-            # workspaceStorage must not keep pointing at the dead path.
-            row = registry.upsert_session(
-                cfg.machine_id, session_id,
-                {"transcript_path": str(transcript), "transcript_kind": ref.kind},
-            )
+        # 2. merge derived metadata into the registry row (PI-3.5b).
+        #    The stop-time sync usually created this row already, so the old
+        #    `if row is None:` guard would have made the rich branch dead code and
+        #    left title/session_start/host empty forever. Every pass merges, and
+        #    keeps the existing value whenever this parse cannot supply one.
+        existing = row or {}
+        row = registry.upsert_session(
+            cfg.machine_id,
+            session_id,
+            {
+                "origin": origin,
+                "source_agent": live_source_agent(cfg),
+                "host": resolve_host(cfg, parsed),
+                "parser": parsed.parser,
+                "parser_version": parsed.parser_version,
+                # R-TRA-02: keep the recorded location in step with reality — a
+                # session whose session-state dir was cleaned up and is now served
+                # from workspaceStorage must not keep pointing at the dead path.
+                "workspace_path": parsed.workspace_path or existing.get("workspace_path"),
+                "project_id": (getattr(repo, "project_id", None) if repo else None)
+                              or existing.get("project_id"),
+                "repo_root": (getattr(repo, "root", None) if repo else None)
+                             or existing.get("repo_root"),
+                "git_remote": (getattr(repo, "identity", None) if repo else None)
+                              or existing.get("git_remote"),
+                "branch": (getattr(repo, "branch", None) if repo else None)
+                          or existing.get("branch"),
+                "session_start": parsed.session_start or existing.get("session_start"),
+                "transcript_path": str(transcript),
+                "transcript_kind": ref.kind,
+                # Turn 2+ must not overwrite Turn 1's title with this turn's prompt,
+                # and no placeholder may be locked in before a user turn exists.
+                "title": derive_title(parsed, hook_input,
+                                      session_id if row is None else None)
+                         or existing.get("title"),
+                "status": "suspect" if parsed.suspect else "ok",
+            },
+        )
 
-        # 4. archive the raw bytes [cursor, new_offset) + compaction checkpoints
+        # 4. archive the raw bytes + compaction checkpoints.
+        #    Appending is delegated to archive_sync so the archive cursor — never the
+        #    provenance cursor — drives it; otherwise a stop-time sync followed by a
+        #    flush would write the same bytes twice (D-PI-05, TC-PI-15).
         archived_bytes = 0
         content_hash = None
         if (cfg.archive or {}).get("enabled", True):
-            arc = archive_mod.ArchiveStore(cfg, cfg.machine_id)
-            ares = arc.append(
-                session_id,
-                transcript,
-                cursor,
-                parsed.new_offset,
-                meta={
-                    "origin": origin,
-                    "parser": parsed.parser,
-                    "parser_version": parsed.parser_version,
-                    "format": parsed.parser,
-                    "provenance_quality": getattr(parsed, "provenance_quality", None) or "full",
-                    "workspace_path": parsed.workspace_path,
-                    "project_id": getattr(repo, "project_id", None) if repo else None,
-                    "session_start": parsed.session_start,
-                },
-            )
-            if ares.get("status") == "ok":
-                archived_bytes = ares.get("archived_bytes", 0)
-                content_hash = ares.get("content_hash")
-                archive_dir = arc.archive_path(session_id)
-                registry.set_archive_path(cfg.machine_id, session_id, archive_dir)
-                # 4b. (re-)index the archived text for conversation_search (DESIGN §14).
-                # Incremental: only this session's row is rewritten (TC-MCP-08).
-                from mem0_adapter import archive_index
+            from mem0_adapter import archive_sync
 
-                arc_row = registry.get_session(cfg.machine_id, session_id) or row
-                archive_index.index_archive(cfg, session_id, cfg.machine_id,
-                                            Path(archive_dir), arc_row)
+            arc = archive_mod.ArchiveStore(cfg, cfg.machine_id)
+            sync = archive_sync.sync_archive_and_index(
+                cfg, session_id=session_id, hook_input=hook_input, store=store,
+                registry=registry, repo=repo, force_index=True,
+            )
+            if sync.get("status") in ("ok", "rotated"):
+                archived_bytes = sync.get("archived_bytes", 0)
+                content_hash = sync.get("content_hash")
             else:
-                _log(f"archive failed for {session_id}: {ares.get('reason')}")
+                _log(f"archive failed for {session_id}: "
+                     f"{sync.get('reason') or sync.get('status')}")
             for i, ev in enumerate(parsed.events):
                 if ev.get("type") != "session.compaction_complete":
                     continue

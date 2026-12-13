@@ -171,17 +171,21 @@ def session_text(parsed) -> tuple[str, str]:
 
 
 def index_archive(cfg, session_id: str, machine: str, archive_dir: Path,
-                  row: dict[str, Any], *, index: "ArchiveIndex | None" = None) -> bool:
+                  row: dict[str, Any], *, index: "ArchiveIndex | None" = None,
+                  parsed=None) -> bool:
     """(Re-)index one archived session from its archive (the source of truth).
 
     Called from capture step 4b after the archive append. Returns True on success.
     ``index`` lets the auto-rebuild path reuse an already-open handle.
+    ``parsed`` lets a caller that already parsed the archive (the stop-time sync)
+    hand the result over instead of paying for a second full parse.
     """
     from mem0_adapter.parsers import get_parser
 
     try:
-        parser = get_parser(row.get("parser") or "copilot-events")
-        parsed = parser.parse(Path(archive_dir), 0)
+        if parsed is None:
+            parser = get_parser(row.get("parser") or "copilot-events")
+            parsed = parser.parse(Path(archive_dir), 0)
         user_text, assistant_text = session_text(parsed)
         if not user_text and not assistant_text:
             return False
