@@ -108,6 +108,65 @@ class ArchiveStore:
         self._save_meta(session_id, merged)
         return {"status": "ok", "archived_bytes": archived_bytes, "content_hash": content_hash}
 
+    def write_messages(
+        self,
+        session_id: str,
+        records: list[Any],
+        meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """normalized-v1 message-only archive (DESIGN §8.3).
+
+        Codex without a transcript file archives ``messages.jsonl`` with
+        ``{ts, role, content}`` lines — never a full-transcript claim.
+        """
+        try:
+            sdir = self.session_dir(session_id)
+            sdir.mkdir(parents=True, exist_ok=True)
+            path = sdir / "messages.jsonl"
+            lines = [
+                json.dumps(
+                    {
+                        "ts": getattr(rec, "timestamp", None),
+                        "role": getattr(rec, "kind", "user"),
+                        "content": (rec.data or {}).get("content") or "",
+                    },
+                    ensure_ascii=False,
+                )
+                for rec in records
+            ]
+            path.write_text("\n".join(lines) + "\n" if lines else "", encoding="utf-8")
+        except OSError as exc:
+            platforms.log_stderr(
+                f"[mem0-adapter] archive: message write failed for {session_id}: {exc}"
+            )
+            return {"status": "error", "reason": f"archive-write: {exc}"}
+
+        existing = self._load_meta(session_id)
+        archived_bytes = path.stat().st_size
+        merged = {
+            "session_id": session_id,
+            "machine": self.machine_id,
+            "origin": meta.get("origin", existing.get("origin", "live")),
+            "parser": meta.get("parser", existing.get("parser", "")),
+            "parser_version": meta.get("parser_version", existing.get("parser_version", "")),
+            "format": "normalized-v1",
+            "provenance_quality": "message-only",
+            "workspace_path": meta.get("workspace_path", existing.get("workspace_path")),
+            "project_id": meta.get("project_id", existing.get("project_id")),
+            "session_start": meta.get("session_start", existing.get("session_start")),
+            "content_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "bytes": archived_bytes,
+            "finalized": existing.get("finalized", False),
+            "gz": False,
+            "updated_at": _now_iso(),
+        }
+        for k, v in meta.items():
+            if k not in merged:
+                merged[k] = v
+        self._save_meta(session_id, merged)
+        return {"status": "ok", "archived_bytes": archived_bytes,
+                "content_hash": merged["content_hash"]}
+
     # -- checkpoints ---------------------------------------------------------
     def copy_checkpoint(self, session_id: str, checkpoint_number: int, source_path: Path) -> dict:
         try:

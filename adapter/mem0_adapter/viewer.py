@@ -141,6 +141,18 @@ def render(parsed, *, include_reasoning: bool = False, resume_id: str | None = N
     return "\n".join(out) + "\n"
 
 
+def render_claude_code(path, *, include_reasoning: bool = False) -> str:
+    """Render a Claude Code transcript (or its archive) to Markdown (DESIGN §8.3).
+
+    The archive stores the source JSONL verbatim, so this works on both the
+    live ``transcript_path`` and the archived ``events.jsonl``.
+    """
+    from mem0_adapter.parsers import claude_code
+
+    parsed = claude_code.parse(Path(path))
+    return render(parsed, include_reasoning=include_reasoning)
+
+
 # ----------------------------------------------------------------- archive -> render
 
 

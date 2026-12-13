@@ -103,6 +103,32 @@ integration green except the 4 Phase 3/4 `test_harness_live` parsers/viewer case
 TC-HAR-09/10 in the installed hosts. TC-ACT-01…07 + TC-ACT-04 operator results still pending.
 
 ---
+
+## 2026-12-13 — Phase 3/4 (Claude Code + Codex parsers) GREEN at fixture level
+
+**Done:** `parsers/claude_code.py` (v1: JSONL transcript, active branch via
+uuid/parentUuid, sidechain/meta lines excluded, tool_use/tool_result blocks,
+archive-dir replay, suspect ratio) and `parsers/codex.py` (v1: transcript parse +
+`parse_message_only` fallback with `provenance_quality="message-only"`, never
+requiring `transcript_messages`) replace the Phase 1 stubs; registry updated.
+`viewer.render_claude_code` renders a Claude transcript/archive to Markdown.
+`archive.write_messages` writes the normalized-v1 `messages.jsonl` archive;
+capture meta gains `format` + `provenance_quality` discriminators (DESIGN §8.3);
+`capture_session` selects the parser from `capture_context["parser"]` and runs the
+Codex message-only path when no transcript exists. `VERIFIED_RESUME_HOSTS`
+unchanged — claude/codex resume commands stay unverified until TC-HAR-09/10.
+Backfill `--source claude/codex` intentionally NOT added (V-01/V-08 discovery
+paths unverified; DESIGN forbids hardcoding unverified directories).
+
+**Tests:** all 4 `test_harness_live.py` cases green; full unit + integration +
+smoke green (only the permanent LLM-down skips remain).
+
+**Next action:** operator runs TC-HAR-09/10 (Claude Code / Codex ↔ VS Code
+round-trips in the installed hosts; both CLIs detected on this machine). On
+pass, add `claude-code`/`codex` to `VERIFIED_RESUME_HOSTS`. TC-ACT-01…07 +
+TC-ACT-04 operator results still pending.
+
+---
 **Updated:** 2026-12-08 (session 6 — ALL 14 BUILD STEPS COMPLETE + install.ps1 FIXED and RUN)
 **Current step:** 14 COMPLETE (mechanism) — stage-3 eval gate + package CLI (TC-BKF-10, TC-EVL-04) — full suite 288 passed, 1 skipped (the stage-3 gate — needs only `tests/eval/questions/full50.jsonl`; LLM is UP). ALL 8 conformance groups green (install/smoke/net/dedupe/fault/perf/mini/eval).
 **Next step:** NONE for the build plan. **`install.ps1` is fixed and has been RUN on this PC
