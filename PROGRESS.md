@@ -2,6 +2,34 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
+## 2026-12-13 — Provenance-integrity release: Phase A + B green, host checklist run
+
+**Commits (on red-tests baseline `5cf2dbb`):** `0e5617c` A1 `session_context.py`;
+`646298b` A2 `archive_sync.py` + cursor; `b08409e` A3+A4 `memory_add` + reopen
+contract; `ac73bed` A5 installer surface/coverage + dispatcher sync-on-stop;
+`501ea62` Phase B `memory_list/update/delete`. Suite: 842 unit + smoke green
+(`python -m pytest tests\unit tests\smoke`).
+
+**A6 checklist:** surface applied live (`apply-surface --disable-local allowlist`
+→ `mem0-local` tools = list/update/delete, idempotent). PASS: PI-ACT-01/02(cfg)/
+06/08/09/10/11/12/13/14/16/19/20 (+18 unit). PENDING (operator, live-chat only):
+PI-ACT-03/04/05/07(timing)/15/17/18(live) — steps recorded in
+`tests\acceptance\PROVENANCE-HOST-CHECKLIST.md`.
+
+**Deviations:** `-SingleSurface` default stays `allowlist` (remove awaits
+V-PI-01/09 host confirmation). Live `memory_add` extraction hit a transient LLM
+JSON parse error (`status:error retryable:true`, archive kept) — contract held.
+`test_s402` medium key set updated for PI-3.9. Fixed a pre-existing (baseline
+`5cf2dbb`) cross-suite leak: unit `test_f5_*` left `autoschedule._logged` /
+`_probe_cache` populated, failing smoke S503/S506 only in a combined run —
+autouse `_clear_autoschedule_caches` fixture in `tests\smoke\conftest.py`.
+
+**Next action:** operator runs the PENDING rows in a fresh VS Code chat (restart
+first so the new MCP tool list loads); then flip `-SingleSurface` default to
+`remove` once PI-ACT-02/03 pass live.
+
+---
+
 ## 2026-12-13 — TC-ACT live run: two reopen bugs found and fixed (`e1e89f9`)
 
 **Live install:** `install.ps1 -HookCoverage full -Force` at 03:03 (host `vscode`,

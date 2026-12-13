@@ -1508,8 +1508,9 @@ def test_s402_render_medium_minimum_key_sets(isolated_env):
     from mem0_adapter import install
 
     medium = install.render_hooks("python", "d.py", "medium")["hooks"]
+    # PI-3.9: medium gained sessionEnd so the archive/index sync runs at end of chat.
     assert set(medium) == {"sessionStart", "userPromptSubmitted", "agentStop",
-                           "preCompact"}
+                           "preCompact", "sessionEnd"}
     assert "postToolUse" not in medium
     assert not ({"subagentStart", "subagentStop"} & set(medium))
     minimum = install.render_hooks("python", "d.py", "minimum")["hooks"]

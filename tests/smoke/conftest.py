@@ -38,6 +38,25 @@ def _clear_plugin_env(monkeypatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _clear_autoschedule_caches():
+    """Drop the process-global once-log and probe cache (S503/S506).
+
+    Both are per-process dedupe state. When unit and smoke run in one pytest
+    process, a unit test that logged "auto-flush disabled" or probed
+    127.0.0.1:3030 would otherwise suppress the smoke test's own write/probe
+    and make it fail for the wrong reason.
+    """
+    try:
+        from mem0_adapter import autoschedule
+    except ImportError:  # pragma: no cover - adapter always importable here
+        yield
+        return
+    autoschedule._logged.clear()
+    autoschedule._probe_cache.clear()
+    yield
+
+
 @pytest.fixture
 def isolated_env(tmp_path, monkeypatch):
     """Fresh HOME + clean env. MEM0_CODE_DATA_DIR stays unset unless a case sets it."""
