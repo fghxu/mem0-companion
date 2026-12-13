@@ -333,10 +333,14 @@ def _parse_args(argv: list[str] | None):
     parser.add_argument("action", nargs="?", default="unknown")
     parser.add_argument("--reason", default="manual")
     parser.add_argument("--harness", default="")
+    # DESIGN §10.2: per-harness installs keep separate data dirs; the rendered
+    # hook command carries the path. Same env contract as the vendored core.
+    parser.add_argument("--plugin-data-dir", default="")
     try:
         return parser.parse_args(argv)
     except (argparse.ArgumentError, SystemExit):
-        return argparse.Namespace(action="unknown", reason="manual", harness="")
+        return argparse.Namespace(action="unknown", reason="manual", harness="",
+                                  plugin_data_dir="")
 
 
 def _align_core_data_dir(cfg, harness: str = "") -> None:
@@ -400,6 +404,11 @@ def build_capture_context(cfg, payload: dict, repo=None) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+
+    # Must precede the config load: the env override moves where config.json is
+    # read from and where all runtime data lives (config.py precedence).
+    if getattr(args, "plugin_data_dir", ""):
+        os.environ["MEM0_CODE_DATA_DIR"] = args.plugin_data_dir
 
     cfg = load_config_safe()
     # DESIGN §8: the harness profile governs source_agent/host/parser only. It

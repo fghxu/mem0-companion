@@ -192,6 +192,41 @@ patches still apply; there is deliberately no `-SkipVendorCheck` switch.
 
 Used **only** by that gate (step 1); nothing at runtime reads this path.
 
+### -HooksFile
+
+Optional override for the vscode/copilot-cli hooks file. Leave empty (the default)
+to use the per-harness target resolved by `install.py harness-targets`
+(`%USERPROFILE%\.copilot\hooks\mem0-adapter.json`).
+
+### -Harness
+
+Which host(s) to install for: `vscode` (default), `copilot-cli`, `claude-code`,
+`codex`, or `all`. Each harness writes its own managed files (DESIGN §10.2):
+
+| Harness | Hooks | MCP | Data dir |
+|---|---|---|---|
+| `vscode` | `%USERPROFILE%\.copilot\hooks\mem0-adapter.json` | `%APPDATA%\Code\User\mcp.json` | `.mem0\vscode-copilot-plugin` |
+| `copilot-cli` | same hooks file | `%USERPROFILE%\.copilot\mcp-config.json` | same as `vscode` |
+| `claude-code` | managed `hooks` block merged into `%USERPROFILE%\.claude\settings.json` | `%USERPROFILE%\.claude.json` (`mcpServers`) | `.mem0\claude-code-plugin` |
+| `codex` | `notify` key in `%USERPROFILE%\.codex\config.toml` | `[mcp_servers.mem0-companion]` in the same file | `.mem0\codex-plugin` |
+
+`all` installs every harness (the shared hooks file is written once). Preflight
+probes the harness binary (`claude --version`, `codex --version`); a missing
+binary skips that harness unless `-Force`, and a foreign mem0 capture engine
+registered for the harness produces a warning (DESIGN §9.6/§10.4). Claude Code
+capture is full-transcript via hooks; Codex capture is message-only (the
+`notify` payload carries just the turn's two messages).
+
+### -UpgradeScope
+
+Switch (no value). Applies the scope upgrade policy from DESIGN §3 to each
+selected harness's `config.json`: a legacy installer-default
+`"search_scope": "repo"` (no `search_scope_source`) becomes `"global"` with a
+timestamped backup of the config file. A `repo`/`dir`/`mine` value marked
+`"search_scope_source": "user"`, or an explicit `dir`/`mine`, is preserved.
+`user_id` is never touched. Without this switch the installer never changes
+`search_scope`.
+
 ### -McpJson
 
 Which MCP config file to register `mem0-companion` in. Default:
@@ -609,12 +644,21 @@ default). Uninstall reports it but never deletes it — see `-PurgeData`.
 Stack folder holding `.venv\Scripts\python.exe`, used to run the surgical uninstall
 logic in `mem0_adapter.install`. Must match the value used at install time.
 
+### -Harness
+
+Must match the `-Harness` used at install time (or `all` to clean every harness).
+Removes only that harness's managed entries: the vscode/copilot-cli hooks file and
+MCP entry, the Claude Code `settings.json` managed block (foreign hooks preserved)
+plus its `.claude.json` server, or the marked `notify`/`[mcp_servers.mem0-companion]`
+lines in `%USERPROFILE%\.codex\config.toml` (DESIGN §10.5).
+
 ### -McpJson
 
 MCP registration to clean up. Must match the `-McpJson` used at install time:
 `%APPDATA%\Code\User\mcp.json` (VS Code, the default) or
 `%USERPROFILE%\.copilot\mcp-config.json` (Copilot CLI). Only the `mem0-companion`
-server is removed; sibling servers are preserved and a `.bak` is written.
+server is removed; sibling servers are preserved and a `.bak` is written. Ignored
+for `claude-code`/`codex`, whose MCP files are resolved from `-Harness`.
 
 ### -PurgeData
 

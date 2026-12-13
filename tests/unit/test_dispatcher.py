@@ -217,6 +217,16 @@ def test_dis_16_notify_without_messages_is_silent(cfg, store):
     assert not list((Path(cfg.data_dir) / "pending").glob("*.json"))
 
 
+def test_dis_17_plugin_data_dir_arg_sets_env(tmp_path, monkeypatch):
+    """Per-harness installs route the data dir via --plugin-data-dir (DESIGN §10.2)."""
+    monkeypatch.delenv("MEM0_CODE_DATA_DIR", raising=False)
+    args = dispatcher._parse_args(["stop", "--harness", "codex",
+                                   "--plugin-data-dir", str(tmp_path)])
+    assert args.plugin_data_dir == str(tmp_path)
+    # An unknown flag must still degrade to action=unknown, never SystemExit.
+    assert dispatcher._parse_args(["--bogus-flag"]).action == "unknown"
+
+
 # ---------------------------------------------------------------- F1 canonicalization
 # FIX-DESIGN 2026-12-11 F1: camelCase Copilot payloads must record under the real
 # session id (never `unknown-session`), while the raw camelCase shape stays in the log.

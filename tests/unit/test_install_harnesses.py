@@ -56,6 +56,23 @@ def test_targets_unknown_harness_raises():
         install.harness_targets("bogus", home=Path("."), appdata=Path("."))
 
 
+def test_cli_harness_targets_verb(tmp_path):
+    """The PS driver resolves per-harness paths through this verb (single source)."""
+    import json as _json
+    import os
+    import subprocess
+
+    cmd = [sys.executable, "-m", "mem0_adapter.install", "harness-targets",
+           "--harness", "claude-code", "--home", str(tmp_path),
+           "--appdata", str(tmp_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": str(ROOT / "adapter")})
+    assert proc.returncode == 0, proc.stderr
+    out = _json.loads(proc.stdout)
+    assert Path(out["settings"]).name == "settings.json"
+    assert Path(out["mcp"]).name == ".claude.json"
+
+
 # ----------------------------------------------------------------- Claude Code hooks
 
 
@@ -76,6 +93,22 @@ def test_render_claude_hooks_shape():
 def test_render_claude_hooks_rejects_unknown_coverage():
     with pytest.raises(ValueError):
         install.render_claude_hooks("py", "d.py", coverage="nope")
+
+
+def test_render_claude_hooks_routes_data_dir(tmp_path):
+    """Per-harness installs keep separate data dirs (DESIGN §10.2)."""
+    obj = install.render_claude_hooks("py", "d.py", coverage="minimum",
+                                      data_dir=str(tmp_path / "claude-code-plugin"))
+    cmd = obj["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert "--plugin-data-dir" in cmd
+    assert "claude-code-plugin" in cmd
+
+
+def test_render_codex_notify_routes_data_dir(tmp_path):
+    argv = install.render_codex_notify("py", "d.py",
+                                       data_dir=str(tmp_path / "codex-plugin"))
+    assert "--plugin-data-dir" in argv
+    assert any("codex-plugin" in a for a in argv)
 
 
 def test_merge_claude_block_preserves_foreign_hooks(tmp_path):
@@ -215,6 +248,55 @@ def test_remove_codex_mcp_server_only_ours():
     assert "[mcp_servers.mem0-companion]" not in new
     assert "[mcp_servers.other]" in new
     assert "keep" in new
+
+
+# ----------------------------------------------------------------- uninstall verb
+
+
+def test_uninstall_claude_removes_block_and_mcp(tmp_path):
+    settings = tmp_path / "settings.json"
+    block = install.render_claude_hooks("py", "d.py")
+    merged = install.merge_claude_block(
+        {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "keep"}]}]},
+         "model": "x"}, block)
+    settings.write_text(json.dumps(merged), encoding="utf-8")
+    mcp = tmp_path / ".claude.json"
+    mcp.write_text(json.dumps({"mcpServers": {"mem0-companion": {"command": "py"},
+                                              "other": {"command": "k"}}}),
+                   encoding="utf-8")
+    res = install.uninstall(hooks_file=tmp_path / "absent.json", mcp_json=mcp,
+                            settings=settings)
+    assert res["status"] == "removed"
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert "_mem0_companion" not in data
+    assert "Stop" not in data.get("hooks", {})
+    assert data["hooks"]["PreToolUse"]  # foreign hook preserved
+    assert data["model"] == "x"
+    servers = json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]
+    assert "mem0-companion" not in servers and "other" in servers
+
+
+def test_uninstall_claude_foreign_settings_skipped(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"Stop": []}}), encoding="utf-8")
+    res = install.uninstall(hooks_file=tmp_path / "absent.json",
+                            mcp_json=tmp_path / "mcp.json", settings=settings)
+    assert res["status"] == "skipped"
+    assert json.loads(settings.read_text(encoding="utf-8")) == {"hooks": {"Stop": []}}
+
+
+def test_uninstall_codex_removes_notify_and_mcp(tmp_path):
+    cfg = tmp_path / "config.toml"
+    text = install.set_codex_mcp_server(
+        install.set_codex_notify('model = "gpt-5"\n', ["py", "d.py", "notify"]),
+        "mem0-companion", {"command": "py", "args": ["d.py"]})
+    cfg.write_text(text, encoding="utf-8")
+    res = install.uninstall(hooks_file=tmp_path / "absent.json",
+                            mcp_json=tmp_path / "mcp.json", config_toml=cfg)
+    assert res["status"] == "removed"
+    new = cfg.read_text(encoding="utf-8")
+    assert "mem0-companion" not in new
+    assert 'model = "gpt-5"' in new
 
 
 # ----------------------------------------------------------------- scope upgrade policy

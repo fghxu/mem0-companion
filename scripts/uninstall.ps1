@@ -1,4 +1,4 @@
-# uninstall.ps1 — remove exactly what install.ps1 wrote (DESIGN §17).
+# uninstall.ps1 — remove exactly what install.ps1 wrote (DESIGN §10.5, §17).
 # Never touches the data dir unless -PurgeData (which still requires confirmation).
 [CmdletBinding()]
 param(
@@ -9,6 +9,9 @@ param(
     [string]$Mem0Install = 'C:\git\ad-hoc\mem0-install',
     # Must match the -McpJson used at install time (VS Code vs Copilot CLI).
     [string]$McpJson = '',
+    # Must match the -Harness used at install time. 'all' removes every harness's
+    # managed entries (targets come from install.py harness-targets).
+    [ValidateSet('vscode','copilot-cli','claude-code','codex','all')][string]$Harness = 'vscode',
     [switch]$PurgeData,
     [switch]$WhatIf
 )
@@ -19,17 +22,57 @@ $VenvPy = Join-Path $Mem0Install '.venv\Scripts\python.exe'
 # The uninstall subcommand runs via `-m mem0_adapter.install` — the stack venv needs
 # the adapter root importable (Installation-Findings D1 fix).
 $env:PYTHONPATH = Join-Path $InstallRoot 'adapter'
-$HooksFile = Join-Path $env:USERPROFILE '.copilot\hooks\mem0-adapter.json'
-if (-not $McpJson) { $McpJson = Join-Path $env:APPDATA 'Code\User\mcp.json' }
+if ($Harness -eq 'all') { $Harnesses = @('vscode','copilot-cli','claude-code','codex') }
+else { $Harnesses = @($Harness) }
+$DataDirRoot = Split-Path -Parent $DataDir
+function Get-HarnessDataDir($h) {
+    switch ($h) {
+        'claude-code' { Join-Path $DataDirRoot 'claude-code-plugin' }
+        'codex'       { Join-Path $DataDirRoot 'codex-plugin' }
+        default       { $DataDir }
+    }
+}
+function Resolve-HarnessTargets($h) {
+    $cmdArgs = @('-m','mem0_adapter.install','harness-targets','--harness',$h,
+                 '--home',$env:USERPROFILE,'--appdata',$env:APPDATA)
+    $out = (& $VenvPy @cmdArgs) | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "adapter command failed: $($cmdArgs -join ' ')" }
+    return ($out | ConvertFrom-Json)
+}
 
-if ($WhatIf) { Write-Host "[WhatIf] would remove hooks file, MCP entry, bridge task"; exit 0 }
+if ($WhatIf) { Write-Host "[WhatIf] would remove hooks/MCP entries for: $($Harnesses -join ', '); bridge task"; exit 0 }
 
-# Hooks file (only if it carries our marker) + MCP entry, via the shared Python logic.
-& $VenvPy -m mem0_adapter.install uninstall --hooks-file $HooksFile --mcp-json $McpJson --name mem0-companion --data-dir $DataDir --purge-data $([bool]$PurgeData)
-if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
+$absent = Join-Path $env:TEMP 'mem0-adapter-absent.json'
+[System.IO.File]::WriteAllText($absent, '{}')
+
+# Per-harness removal via the shared Python logic: vscode/copilot-cli delete the
+# hooks file + MCP entry; claude-code removes only the settings.json managed block
+# (+ .claude.json server); codex removes only the marked notify/MCP lines in
+# config.toml. Foreign hooks/servers are never touched (§10.5).
+$seenMcp = @{}
+foreach ($h in $Harnesses) {
+    $t = Resolve-HarnessTargets $h
+    $dd = Get-HarnessDataDir $h
+    $cmdArgs = @('-m','mem0_adapter.install','uninstall','--name','mem0-companion',
+                 '--data-dir',$dd,'--purge-data',([string][bool]$PurgeData))
+    if ($t.hooks) { $cmdArgs += @('--hooks-file', [string]$t.hooks) }
+    else          { $cmdArgs += @('--hooks-file', $absent) }
+    if ($t.mcp -and -not $seenMcp.ContainsKey([string]$t.mcp)) {
+        $cmdArgs += @('--mcp-json', [string]$t.mcp)
+        $seenMcp[[string]$t.mcp] = $true
+    } else {
+        # Sibling harness already cleaned this MCP file (or none): scratch file = no-op.
+        $cmdArgs += @('--mcp-json', $absent)
+    }
+    if ($t.settings) { $cmdArgs += @('--settings', [string]$t.settings) }
+    if ($t.config)   { $cmdArgs += @('--config-toml', [string]$t.config) }
+    & $VenvPy @cmdArgs
+    if ($LASTEXITCODE -ne 0) { throw "uninstall failed for harness $h" }
+}
+Remove-Item $absent -ErrorAction SilentlyContinue
 
 # Bridge scheduled task (if present).
 schtasks /Query /TN "mem0-adapter-bridge" 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) { schtasks /Delete /TN "mem0-adapter-bridge" /F | Out-Null }
 
-Write-Host "Uninstall complete. Data dir preserved at $DataDir (use -PurgeData to remove)."
+Write-Host "Uninstall complete. Data dirs preserved under $DataDirRoot (use -PurgeData to remove)."

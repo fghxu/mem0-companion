@@ -1,13 +1,15 @@
-# install.ps1 — Mem0 VS Code Copilot Adapter installer (DESIGN §17).
+# install.ps1 — Mem0 Companion harness installer (DESIGN §10, §17).
 # Thin driver: params, pre-flight probes, and task registration live here; every
-# correctness-critical decision (hooks render, idempotent MCP edit, config write) is
-# delegated to `python -m mem0_adapter.install` so the conformance harness exercises
-# the same code. Run with -WhatIf for a dry plan.
+# correctness-critical decision (hooks render, idempotent MCP edit, config write,
+# per-harness targets) is delegated to `python -m mem0_adapter.install` so the
+# conformance harness exercises the same code. Run with -WhatIf for a dry plan.
 [CmdletBinding()]
 param(
     # NB: $PSScriptRoot is EMPTY in param defaults under PS 5.1 + [CmdletBinding()];
     # default to '' and resolve in the body (pwsh 7 is unaffected either way).
     [string]$InstallRoot = '',
+    # Data dir for the vscode/copilot-cli harness (other harnesses derive their own
+    # dir next to it: .mem0\claude-code-plugin, .mem0\codex-plugin).
     [string]$DataDir = (Join-Path $env:USERPROFILE '.mem0\vscode-copilot-plugin'),
     [string]$Mem0Install = 'C:\git\ad-hoc\mem0-install',
     # Dotted "module:function" that returns a configured mem0 Memory. Leave empty to
@@ -18,10 +20,15 @@ param(
     # default is this project's dev path; point it elsewhere on a machine that keeps
     # the clone somewhere else.
     [string]$Mem0Upstream = 'C:\git\github\mem0-oss',
-    # MCP registration target. VS Code's user file is %APPDATA%\Code\User\mcp.json;
-    # the Copilot CLI uses %USERPROFILE%\.copilot\mcp-config.json. Resolve in the body
+    # MCP registration target. Leave empty to resolve per harness (DESIGN §10.2):
+    # VS Code %APPDATA%\Code\User\mcp.json, Copilot CLI %USERPROFILE%\.copilot\
+    # mcp-config.json, Claude Code %USERPROFILE%\.claude.json. Resolve in the body
     # (D10: $PSScriptRoot/env composition in a default is fragile under 5.1).
     [string]$McpJson = '',
+    # Hooks-file override for the vscode/copilot-cli harness (per-harness targets
+    # otherwise come from `install.py harness-targets`).
+    [string]$HooksFile = '',
+    [ValidateSet('vscode','copilot-cli','claude-code','codex','all')][string]$Harness = 'vscode',
     [ValidateSet('full','medium','minimum')][string]$HookCoverage = 'medium',
     # Hook interpreter mode (DESIGN §17 step 1, R-PYW-03). 'auto' picks pythonw.exe
     # next to the stack interpreter on Windows when it exists, else python.exe.
@@ -31,6 +38,10 @@ param(
     # Harness identity stamped on live-captured sessions (F7). Rarely changed; the
     # default matches the adapter's built-in default.
     [string]$SourceAgent = 'vscode-copilot',
+    # Phase 5 convenience (DESIGN §3/§10.4): legacy installer-default "repo" scope ->
+    # "global", with a timestamped backup. User-marked scopes and user_id are never
+    # touched. Without this switch the installer never changes search_scope.
+    [switch]$UpgradeScope,
     [switch]$RegisterTask,
     [switch]$Force,
     [switch]$WhatIf
@@ -44,11 +55,30 @@ $Dispatcher = Join-Path $Adapter 'mem0_adapter\dispatcher.py'
 # stack venv has no mem0_adapter on its path (Installation-Findings D1 fix).
 $env:PYTHONPATH = $Adapter
 $VenvPy = Join-Path $Mem0Install '.venv\Scripts\python.exe'
-$HooksDir = Join-Path $env:USERPROFILE '.copilot\hooks'
-$HooksFile = Join-Path $HooksDir 'mem0-adapter.json'
-if (-not $McpJson) { $McpJson = Join-Path $env:APPDATA 'Code\User\mcp.json' }
 # The smoke gate runs pytest from the REPO venv (the stack venv has no pytest).
 $RepoPy = Join-Path $InstallRoot '.venv\Scripts\python.exe'
+
+# Harness list + per-harness data dirs. vscode and copilot-cli share one data dir
+# (and the hooks file); claude-code/codex keep their own so identity, evidence and
+# archives stay separable per host (DESIGN §10.2).
+if ($Harness -eq 'all') { $Harnesses = @('vscode','copilot-cli','claude-code','codex') }
+else { $Harnesses = @($Harness) }
+$DataDirRoot = Split-Path -Parent $DataDir
+function Get-HarnessDataDir($h) {
+    switch ($h) {
+        'claude-code' { Join-Path $DataDirRoot 'claude-code-plugin' }
+        'codex'       { Join-Path $DataDirRoot 'codex-plugin' }
+        default       { $DataDir }
+    }
+}
+function Get-HarnessSourceAgent($h) {
+    switch ($h) {
+        'claude-code' { 'claude-code' }
+        'codex'       { 'codex' }
+        'copilot-cli' { 'copilot-cli' }
+        default       { $SourceAgent }
+    }
+}
 
 # NB: the parameter is NOT named $args — that is a PowerShell automatic variable and
 # cannot be used as a parameter name, so every call silently bound nothing and
@@ -66,7 +96,13 @@ function Invoke-AdapterJson($cmdArgs) {
     return ($out | ConvertFrom-Json)
 }
 
-Write-Host "== Mem0 Copilot Adapter install =="
+function Resolve-HarnessTargets($h) {
+    # Single source of truth for per-harness paths: install.py harness-targets.
+    return Invoke-AdapterJson @('-m','mem0_adapter.install','harness-targets',
+        '--harness',$h,'--home',$env:USERPROFILE,'--appdata',$env:APPDATA)
+}
+
+Write-Host "== Mem0 Companion install (harness=$Harness) =="
 
 # 1b. Fail early with an actionable message if the repo venv (pytest, used by the smoke
 #     gate) is missing, rather than dying at step 8 after everything is written.
@@ -112,25 +148,68 @@ try {
     }
 } catch { $venvOk = $false }
 finally { Pop-Location }
-$hooksDirOk = Test-Path $HooksDir
+# Harness preflight (DESIGN §10.4): binary probe + duplicate-engine warning. A
+# missing binary skips that harness unless -Force.
+$SelectedHarnesses = @()
+foreach ($h in $Harnesses) {
+    $t = Resolve-HarnessTargets $h
+    $detArgs = @('-m','mem0_adapter.install','detect','--harness',$h)
+    if ($t.settings) { $detArgs += @('--settings', [string]$t.settings) }
+    if ($t.config)   { $detArgs += @('--config', [string]$t.config) }
+    $det = Invoke-AdapterJson $detArgs
+    if (-not [bool]$det.binary) {
+        if ($Force) { Write-Host "WARNING: $h binary not detected; installing anyway (-Force)." }
+        else { Write-Host "Skipping ${h}: binary not detected (use -Force to install anyway)."; continue }
+    }
+    if ([bool]$det.duplicate_engine) {
+        Write-Host "WARNING: a foreign mem0 capture engine is registered for $h (DESIGN §9.6). One capture engine per harness is recommended."
+    }
+    $SelectedHarnesses += $h
+}
+if (-not $SelectedHarnesses) { Write-Error "No harness selected for install."; exit 1 }
+$Harnesses = $SelectedHarnesses
+$hooksDirOk = Test-Path (Join-Path $env:USERPROFILE '.copilot\hooks')
 # A down LLM does NOT abort (Installation.md step 2): extraction is unavailable but
 # recall/capture degrade gracefully (Installation-Findings D4 fix).
 $pf = Invoke-AdapterJson @('-m','mem0_adapter.install','pre-flight','--qdrant',$qdrant,'--llm',$llm,'--venv',$venvOk,'--hooks-dir',$hooksDirOk,'--vendor',1,'--llm-required',$false)
 if (-not $pf.ok) { Write-Error "Pre-flight failed: $($pf.failed -join ', ')"; exit 1 }
 
+# Resolve every harness's targets up front so -WhatIf can print concrete paths.
+$Targets = @{}
+foreach ($h in $Harnesses) { $Targets[$h] = Resolve-HarnessTargets $h }
+if ($HooksFile) {
+    foreach ($h in $Harnesses) {
+        if ($Targets[$h].PSObject.Properties.Name -contains 'hooks' -and $Targets[$h].hooks) {
+            $Targets[$h].hooks = $HooksFile
+        }
+    }
+}
+if ($McpJson) {
+    foreach ($h in $Harnesses) {
+        if ($Targets[$h].PSObject.Properties.Name -contains 'mcp' -and $Targets[$h].mcp) {
+            $Targets[$h].mcp = $McpJson
+        }
+    }
+}
+
 if ($WhatIf) {
     # Print the concrete targets, not just the step names, so the dry run doubles as a
     # check that -DataDir/-McpJson point where the operator thinks they do (TC-INS-09).
-    Write-Host "[WhatIf] would write config       -> $(Join-Path $DataDir 'config.json')"
-    Write-Host "[WhatIf] would render hooks       -> $HooksFile (coverage=$HookCoverage, hook-python=$HookPython)"
-    Write-Host "[WhatIf] would register MCP entry -> $McpJson (server mem0-companion)"
+    foreach ($h in $Harnesses) {
+        $dd = Get-HarnessDataDir $h
+        $t = $Targets[$h]
+        Write-Host "[WhatIf] [$h] would write config  -> $(Join-Path $dd 'config.json')"
+        if ($t.hooks)    { Write-Host "[WhatIf] [$h] would render hooks      -> $([string]$t.hooks) (coverage=$HookCoverage, hook-python=$HookPython)" }
+        if ($t.settings) { Write-Host "[WhatIf] [$h] would merge hooks block -> $([string]$t.settings)" }
+        if ($t.config)   { Write-Host "[WhatIf] [$h] would set notify + MCP  -> $([string]$t.config)" }
+        if ($t.mcp)      { Write-Host "[WhatIf] [$h] would register MCP      -> $([string]$t.mcp) (server mem0-companion)" }
+    }
+    if ($UpgradeScope) { Write-Host "[WhatIf] would apply -UpgradeScope (legacy repo -> global, backup first)" }
     if ($RegisterTask) { Write-Host "[WhatIf] would register task      -> mem0-adapter-bridge (logon, Limited)" }
-    Write-Host "[WhatIf] would write install-state -> $(Join-Path $DataDir 'install-state.json')"
     Write-Host "[WhatIf] nothing was written"
     exit 0
 }
 
-# 4. Write config.json.
 # JSON payloads go through temp files, never the command line: PS 5.1 strips the
 # double quotes out of a native-command argument while pwsh 7 needs the opposite
 # escaping, so no inline spelling is portable (Installation-Findings D12).
@@ -142,23 +221,62 @@ function Write-JsonFile($obj, $name) {
     return $p
 }
 
-$params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory; source_agent = $SourceAgent }
-$paramsFile = Write-JsonFile $params 'params'
-Invoke-AdapterJson @('-m','mem0_adapter.install','write-config','--data-dir',$DataDir,'--params-file',$paramsFile)
-
-# 5. Render hooks.json.template -> hooks file (refuse overwrite without -Force).
-#    render-write resolves the hook interpreter (DESIGN §17 step 5) and reports it.
-$render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--hook-python',$HookPython,'--target',$HooksFile,'--force',$Force)
-if ($render.status -eq 'refused') { Write-Error "Hooks file not overwritten: $($render.reason). Use -Force."; exit 1 }
-Write-Host "Hook interpreter: $($render.hook_python_resolved)"
-
-# 6. Register MCP server (idempotent, with backup).
-# Direct-path entry: VS Code launches this with NO PYTHONPATH, so the server must
+# Direct-path entry: the host launches this with NO PYTHONPATH, so the server must
 # self-bootstrap (bootstrap added at the top of conversation_mcp.py — D5/D6 fix).
 $McpEntry = Join-Path $Adapter 'mem0_adapter\conversation_mcp.py'
 $serverEntry = @{ command = $VenvPy; args = @($McpEntry) }
 $entryFile = Write-JsonFile $serverEntry 'mcp-entry'
-Invoke-AdapterJson @('-m','mem0_adapter.install','register-mcp','--mcp-json',$McpJson,'--name','mem0-companion','--entry-file',$entryFile)
+
+foreach ($h in $Harnesses) {
+    $dd = Get-HarnessDataDir $h
+    $t = $Targets[$h]
+    $ResolvedPy = ''
+    Write-Host "-- Installing harness $h (data dir: $dd)"
+
+    # 4. Write config.json (per-harness data dir; identity-neutral, §10.4).
+    $params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory; source_agent = (Get-HarnessSourceAgent $h); host = $h }
+    $paramsFile = Write-JsonFile $params "params-$h"
+    Invoke-AdapterJson @('-m','mem0_adapter.install','write-config','--data-dir',$dd,'--params-file',$paramsFile)
+
+    # 5. Hooks, per harness shape (DESIGN §10.2/§10.3). render-write resolves the
+    #    hook interpreter and reports it.
+    if ($t.hooks) {
+        $render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--hook-python',$HookPython,'--harness',$h,'--target',[string]$t.hooks,'--force',$Force)
+        if ($render.status -eq 'refused') { Write-Error "Hooks file not overwritten: $($render.reason). Use -Force."; exit 1 }
+        $ResolvedPy = [string]$render.hook_python_resolved
+    }
+    if ($t.settings) {
+        $render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--hook-python',$HookPython,'--harness','claude-code','--data-dir',$dd,'--target',[string]$t.settings,'--force',$Force)
+        if ($render.status -eq 'refused') { Write-Error "Claude settings refused: $($render.reason)"; exit 1 }
+        $ResolvedPy = [string]$render.hook_python_resolved
+    }
+    if ($t.config) {
+        $notify = Invoke-AdapterJson @('-m','mem0_adapter.install','set-notify','--config',[string]$t.config,'--python',$VenvPy,'--dispatcher',$Dispatcher,'--hook-python',$HookPython,'--data-dir',$dd)
+        if ($notify.status -eq 'refused') { Write-Error "Codex notify refused: $($notify.reason)"; exit 1 }
+        Write-Host "Codex notify set: $($notify.notify -join ' ')"
+        Invoke-AdapterJson @('-m','mem0_adapter.install','set-mcp-toml','--config',[string]$t.config,'--name','mem0-companion','--entry-file',$entryFile) | Out-Null
+    }
+    if ($ResolvedPy) { Write-Host "Hook interpreter: $ResolvedPy" }
+
+    # 6. Register MCP server (idempotent, with backup) — JSON hosts only; codex uses
+    #    the [mcp_servers] table written above.
+    if ($t.mcp) {
+        Invoke-AdapterJson @('-m','mem0_adapter.install','register-mcp','--mcp-json',[string]$t.mcp,'--name','mem0-companion','--harness',$h,'--entry-file',$entryFile) | Out-Null
+    }
+
+    # 6b. Optional scope upgrade (DESIGN §3 policy; never touches user_id).
+    if ($UpgradeScope) {
+        $up = Invoke-AdapterJson @('-m','mem0_adapter.install','upgrade-scope','--config',(Join-Path $dd 'config.json'))
+        Write-Host "UpgradeScope [$h]: $($up.status)"
+    }
+
+    # 9. install-state.json (DESIGN §17 step 10: version, timestamp, params, resolved
+    #    interpreter). The resolved path is only known after render, so record it here.
+    $stateParams = @{} + $params
+    if ($ResolvedPy) { $stateParams['hook_python_resolved'] = $ResolvedPy }
+    $stateFile = Write-JsonFile $stateParams "state-$h"
+    Invoke-AdapterJson @('-m','mem0_adapter.install','write-state','--data-dir',$dd,'--version','0.1.0','--params-file',$stateFile) | Out-Null
+}
 
 # 7. Optional bridge scheduled task (logon, Limited).
 if ($RegisterTask) {
@@ -187,10 +305,4 @@ finally {
 & $RepoPy (Join-Path $InstallRoot 'scripts\run_conformance.py') '--group' 'install' '--data-dir' $DataDir '--upstream' $Mem0Upstream
 if ($LASTEXITCODE -ne 0) { throw "smoke gate failed (run_conformance --group install)" }
 
-# 9. install-state.json (DESIGN §17 step 10: version, timestamp, params, resolved
-#    interpreter). The resolved path is only known after render, so record it here.
-$stateParams = @{} + $params
-$stateParams['hook_python_resolved'] = [string]$render.hook_python_resolved
-$stateFile = Write-JsonFile $stateParams 'state-params'
-Invoke-AdapterJson @('-m','mem0_adapter.install','write-state','--data-dir',$DataDir,'--version','0.1.0','--params-file',$stateFile)
-Write-Host "Install complete. Data dir: $DataDir"
+Write-Host "Install complete. Harnesses: $($Harnesses -join ', '). Data dirs under $DataDirRoot"

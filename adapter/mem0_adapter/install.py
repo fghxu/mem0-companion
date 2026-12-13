@@ -84,6 +84,7 @@ def render_hooks(
     hook_python_mode: str = "auto",
     platform: str | None = None,
     warnings: list[str] | None = None,
+    data_dir: str = "",
 ) -> dict:
     """Render the hooks.json object for the chosen coverage (DESIGN §6.1).
 
@@ -105,7 +106,8 @@ def render_hooks(
         # F2: the harness identity is explicit in every command so telemetry and
         # configure_harness() agree even when the env override is absent. It never
         # derives a path — the dispatcher always passes data_dir_name from config.
-        cmd = f'{exe} "{dispatcher_path}" {action} --harness vscode-copilot'
+        data_flag = f' --plugin-data-dir "{data_dir}"' if data_dir else ""
+        cmd = f'{exe} "{dispatcher_path}" {action} --harness vscode-copilot{data_flag}'
         hooks[key] = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
     # Invariants asserted in code, not only in tests (DESIGN §6.1).
     assert len(hooks) == len(events)
@@ -208,6 +210,7 @@ def render_claude_hooks(
     hook_python_mode: str = "auto",
     platform: str | None = None,
     warnings: list[str] | None = None,
+    data_dir: str = "",
 ) -> dict:
     """Render the managed Claude Code hooks block (DESIGN §10.2/§10.3).
 
@@ -224,10 +227,11 @@ def render_claude_hooks(
         python_exe, mode=hook_python_mode, platform=platform, warnings=warnings
     )
     exe = hook_py if " " not in hook_py else f'"{hook_py}"'
+    data_flag = f' --plugin-data-dir "{data_dir}"' if data_dir else ""
     hooks: dict[str, Any] = {}
     for event in events:
         action, timeout = CLAUDE_EVENTS[event]
-        cmd = f'{exe} "{dispatcher_path}" {action} --harness claude-code'
+        cmd = f'{exe} "{dispatcher_path}" {action} --harness claude-code{data_flag}'
         hooks[event] = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
     return {
         CLAUDE_MARKER_KEY: {"managed_by": "mem0-companion", "version": 1,
@@ -278,12 +282,16 @@ def _codex_mcp_marker(name: str) -> str:
 def render_codex_notify(python_exe: str, dispatcher_path: str,
                         *, hook_python_mode: str = "auto",
                         platform: str | None = None,
-                        warnings: list[str] | None = None) -> list[str]:
+                        warnings: list[str] | None = None,
+                        data_dir: str = "") -> list[str]:
     """The Codex ``notify`` argv: python dispatcher.py notify --harness codex."""
     hook_py = platforms.hook_python(
         python_exe, mode=hook_python_mode, platform=platform, warnings=warnings
     )
-    return [hook_py, str(dispatcher_path), "notify", "--harness", "codex"]
+    argv = [hook_py, str(dispatcher_path), "notify", "--harness", "codex"]
+    if data_dir:
+        argv += ["--plugin-data-dir", str(data_dir)]
+    return argv
 
 
 def _toml_value(v: Any) -> str:
@@ -682,9 +690,13 @@ def write_install_state(data_dir: Path, *, version: str, params: dict) -> dict:
 
 
 def uninstall(*, hooks_file: Path, mcp_json: Path, server_name: str = "mem0-companion",
-              data_dir: Path | None = None, purge_data: bool = False) -> dict:
-    """Remove exactly what install wrote (DESIGN §17). Never touches the data dir
-    unless ``purge_data`` (which still requires an explicit confirmation upstream)."""
+              data_dir: Path | None = None, purge_data: bool = False,
+              settings: Path | None = None, config_toml: Path | None = None) -> dict:
+    """Remove exactly what install wrote (DESIGN §17/§10.5). Never touches the data
+    dir unless ``purge_data`` (which still requires an explicit confirmation
+    upstream). ``settings`` is the Claude Code settings.json managed-block target;
+    ``config_toml`` is the Codex notify/MCP target — a harness install passes at
+    most one of them alongside the vscode-form hooks/mcp pair."""
     result: dict[str, Any] = {"removed": [], "skipped": []}
 
     hooks_file = Path(hooks_file)
@@ -698,6 +710,38 @@ def uninstall(*, hooks_file: Path, mcp_json: Path, server_name: str = "mem0-comp
             result["removed"].append(str(hooks_file))
         else:
             result["skipped"].append({"path": str(hooks_file), "reason": "not-managed"})
+
+    if settings is not None:
+        settings = Path(settings)
+        if settings.is_file():
+            try:
+                data = json.loads(settings.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict) and CLAUDE_MARKER_KEY in data:
+                out = remove_claude_block(data)
+                settings.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+                result["removed"].append(str(settings))
+                result["status"] = "removed"
+            else:
+                result["skipped"].append({"path": str(settings), "reason": "not-managed"})
+                result["status"] = "skipped"
+        else:
+            result["status"] = "absent"
+    elif config_toml is not None:
+        config_toml = Path(config_toml)
+        if config_toml.is_file():
+            text = config_toml.read_text(encoding="utf-8-sig")
+            new = remove_codex_notify(text)
+            new = remove_codex_mcp_server(new, server_name)
+            config_toml.write_text(new, encoding="utf-8")
+            result["removed"].append(str(config_toml))
+            result["status"] = "removed"
+        else:
+            result["status"] = "absent"
+    else:
+        result["status"] = ("removed" if result["removed"]
+                            else ("skipped" if result["skipped"] else "noop"))
 
     r = unregister_mcp(mcp_json, server_name)
     result["mcp"] = r
@@ -818,7 +862,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--coverage", default="medium"); p.add_argument("--target", required=True)
     p.add_argument("--force", default="false")
     p.add_argument("--harness", default="vscode")
+    p.add_argument("--data-dir", default="", help="route hooks via --plugin-data-dir (per-harness data dirs)")
     p.add_argument("--hook-python", default="auto", choices=list(platforms.HOOK_PYTHON_MODES))
+
+    p = sub.add_parser("harness-targets")
+    p.add_argument("--harness", required=True); p.add_argument("--home", required=True)
+    p.add_argument("--appdata", required=True)
 
     p = sub.add_parser("remove-hooks")
     p.add_argument("--target", required=True); p.add_argument("--harness", required=True)
@@ -843,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("set-notify")
     p.add_argument("--config", required=True)
     p.add_argument("--python", required=True); p.add_argument("--dispatcher", required=True)
+    p.add_argument("--data-dir", default="")
     p.add_argument("--hook-python", default="auto", choices=list(platforms.HOOK_PYTHON_MODES))
 
     p = sub.add_parser("remove-notify")
@@ -870,6 +920,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hooks-file", required=True); p.add_argument("--mcp-json", required=True)
     p.add_argument("--name", default="mem0-companion")
     p.add_argument("--data-dir"); p.add_argument("--purge-data", default="false")
+    p.add_argument("--settings", help="Claude Code settings.json (managed-block removal)")
+    p.add_argument("--config-toml", help="Codex config.toml (notify/MCP removal)")
 
     args = ap.parse_args(argv)
 
@@ -902,7 +954,8 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     block = render_claude_hooks(
                         args.python, args.dispatcher, coverage=args.coverage,
-                        hook_python_mode=args.hook_python, warnings=warnings)
+                        hook_python_mode=args.hook_python, warnings=warnings,
+                        data_dir=args.data_dir)
                     merged = merge_claude_block(settings, block)
                     if target.is_file():
                         shutil.copy2(target, target.with_name(
@@ -919,6 +972,7 @@ def main(argv: list[str] | None = None) -> int:
             obj = render_hooks(
                 args.python, args.dispatcher, coverage=args.coverage,
                 hook_python_mode=args.hook_python, warnings=warnings,
+                data_dir=args.data_dir,
             )
             res = write_hooks_file(Path(args.target), obj, force=_bool(args.force))
             # Print the resolved interpreter so a support engineer can see it without
@@ -928,6 +982,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             if warnings:
                 res["warnings"] = warnings
+    elif args.cmd == "harness-targets":
+        res = {k: str(v) for k, v in harness_targets(
+            args.harness, home=Path(args.home), appdata=Path(args.appdata)).items()}
     elif args.cmd == "remove-hooks":
         target = Path(args.target)
         harness = HARNESS_TARGET_ALIASES.get(args.harness.lower(), args.harness.lower())
@@ -972,7 +1029,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path = Path(args.config)
         text = cfg_path.read_text(encoding="utf-8-sig") if cfg_path.is_file() else ""
         argv = render_codex_notify(args.python, args.dispatcher,
-                                   hook_python_mode=args.hook_python)
+                                   hook_python_mode=args.hook_python,
+                                   data_dir=args.data_dir)
         try:
             new_text = set_codex_notify(text, argv)
         except ValueError as exc:
@@ -1018,7 +1076,9 @@ def main(argv: list[str] | None = None) -> int:
         res = uninstall(hooks_file=Path(args.hooks_file), mcp_json=Path(args.mcp_json),
                         server_name=args.name,
                         data_dir=Path(args.data_dir) if args.data_dir else None,
-                        purge_data=_bool(args.purge_data))
+                        purge_data=_bool(args.purge_data),
+                        settings=Path(args.settings) if args.settings else None,
+                        config_toml=Path(args.config_toml) if args.config_toml else None)
     else:  # pragma: no cover
         ap.error("unknown command")
 
