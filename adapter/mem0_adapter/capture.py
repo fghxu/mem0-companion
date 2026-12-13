@@ -120,7 +120,7 @@ def resolve_transcript(cfg, session_id: str, hook_input: dict | None,
 def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -> dict[str, Any]:
     md: dict[str, Any] = {
         "source_agent": row.get("source_agent") or live_source_agent(cfg),
-        "host": parsed.host or "unknown",
+        "host": parsed.host or getattr(cfg, "host", "") or "unknown",
         "session_id": row["session_id"],
         "workspace_path": parsed.workspace_path,
         "project_id": getattr(repo, "project_id", None) if repo else None,
@@ -135,6 +135,7 @@ def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -
         "parser_version": row["parser_version"],
         "event_range": [int(event_range[0]), int(event_range[1])],
         "dirs": _directory_chain(getattr(repo, "directory", "") if repo else ""),
+        "provenance_quality": getattr(parsed, "provenance_quality", None) or "full",
     }
     # The registry row legitimately carries identity columns; they must not ride along
     # into metadata (TC-SEC-03), so the strip lives here rather than at each call site.

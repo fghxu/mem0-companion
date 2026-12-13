@@ -6,12 +6,15 @@ company-PC variants) = new module + registry row, no pipeline change (ADR-011).
 """
 from __future__ import annotations
 
-from . import copilot_events, local_chatsessions
+from . import claude_code_jsonl, codex_jsonl, copilot_events, local_chatsessions
 from ._types import ParseStats, ParsedSession, Record
 
 PARSERS = {
     copilot_events.PARSER_ID: copilot_events,
     local_chatsessions.PARSER_ID: local_chatsessions,
+    # Phase 1 registration; full parsing arrives with Phases 3/4.
+    claude_code_jsonl.PARSER_ID: claude_code_jsonl,
+    codex_jsonl.PARSER_ID: codex_jsonl,
 }
 
 BACKFILL_ONLY = {local_chatsessions.PARSER_ID}

@@ -90,7 +90,8 @@ def _running_is_fresh(session_id: str, repo_id: str) -> bool:
 
 
 def enqueue(payload: dict, reason: str, repo: Any, session_id: str,
-            *, delay_seconds: float = 0) -> Path | None:
+            *, delay_seconds: float = 0,
+            capture_context: dict | None = None) -> Path | None:
     """Write (at most) one handoff for this (cwd, session, reason) and launch it.
 
     Returns the handoff path when a worker was launched, else None (already
@@ -126,6 +127,10 @@ def enqueue(payload: dict, reason: str, repo: Any, session_id: str,
         "session_id": session_id,
         "repo_id": getattr(repo, "identity", "") or "",
     }
+    if capture_context:
+        # DESIGN §8: the worker reloads config independently, so the harness
+        # profile / parser / transcript / repo snapshot ride in the handoff.
+        handoff_payload["capture_context"] = capture_context
     if delay_seconds and delay_seconds > 0:
         # F5 idle path: the worker sleeps delay_seconds before flushing.
         handoff_payload["delay_seconds"] = float(delay_seconds)

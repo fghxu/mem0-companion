@@ -90,6 +90,10 @@ def main() -> int:
             if not handoff_path.exists():
                 return 0
         hook_input = payload.get("hook_input") or {}
+        # --- BEGIN LOCAL PATCH (mem0-companion): capture context travels with the job ---
+        if payload.get("capture_context"):
+            hook_input["_capture_context"] = payload["capture_context"]
+        # --- END LOCAL PATCH ---
         reason = str(payload.get("reason") or "checkpoint")
         wait_for_inflight = bool(payload.get("wait_for_inflight"))
         store = EvidenceStore()

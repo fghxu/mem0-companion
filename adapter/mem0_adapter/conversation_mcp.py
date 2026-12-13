@@ -28,6 +28,8 @@ for _p in (_HERE.parent,):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from mem0_adapter import reopen  # module-level so tests can substitute it
+
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "mem0-companion"
 SERVER_VERSION = "0.1.0"
@@ -52,6 +54,7 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "properties": {
                 "query": {"type": "string", "minLength": 1, "maxLength": 2000},
                 "project": {"type": "string"},
+                "machine": {"type": "string", "description": "Restrict to one machine; default is all machines."},
                 "date_from": {"type": "string", "description": "ISO date lower bound on session_start."},
                 "date_to": {"type": "string", "description": "ISO date upper bound on session_start."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
@@ -85,11 +88,34 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
+                "machine": {"type": "string", "description": "Restrict to one machine; default is all machines."},
                 "origin": {"type": "string", "enum": ["live", "backfill"]},
                 "date_from": {"type": "string"},
                 "date_to": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200},
             },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "memory_search",
+        "description": (
+            "Search Mem0 memories (the same recall the hooks use) with provenance and "
+            "reopen status attached to each hit. Scope defaults to the configured scope; "
+            "repo/dir scopes use the caller-provided cwd, never the server directory."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
+                "scope": {"type": "string", "enum": ["global", "mine", "repo", "dir"]},
+                "category": {"type": "string"},
+                "run_id": {"type": "string"},
+                "cwd": {"type": "string", "description": "Client workspace used for repo/dir scope."},
+            },
+            "required": ["query"],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
@@ -117,12 +143,13 @@ TOOL_DEFS: list[dict[str, Any]] = [
 
 def call_conversation_search(ctx, arguments: Any) -> dict[str, Any]:
     args = _as_object(arguments)
-    _reject_unknown(args, {"query", "project", "date_from", "date_to", "limit"})
+    _reject_unknown(args, {"query", "project", "machine", "date_from", "date_to", "limit"})
     query = _require_str(args, "query")
     limit = _optional_int(args, "limit", default=10, lo=1, hi=50)
     results = ctx.archive_index.search(
         query,
-        machine=ctx.machine_id,
+        # Reads default to ALL machines (TC-MCP-07); machine only narrows.
+        machine=_optional_str(args, "machine"),
         project=_optional_str(args, "project"),
         date_from=_optional_str(args, "date_from"),
         date_to=_optional_str(args, "date_to"),
@@ -148,7 +175,7 @@ def call_conversation_open(ctx, arguments: Any) -> dict[str, Any]:
 
 def call_conversation_list(ctx, arguments: Any) -> dict[str, Any]:
     args = _as_object(arguments)
-    _reject_unknown(args, {"project", "origin", "date_from", "date_to", "limit"})
+    _reject_unknown(args, {"project", "machine", "origin", "date_from", "date_to", "limit"})
     origin = _optional_str(args, "origin")
     if origin is not None and origin not in ("live", "backfill"):
         raise ToolInputError("origin must be 'live' or 'backfill'.")
@@ -157,7 +184,7 @@ def call_conversation_list(ctx, arguments: Any) -> dict[str, Any]:
     date_to = _optional_str(args, "date_to")
     project = _optional_str(args, "project")
 
-    rows = ctx.registry.list_sessions(machine=ctx.machine_id, origin=origin)
+    rows = ctx.registry.list_sessions(machine=_optional_str(args, "machine"), origin=origin)
     if project:
         rows = [r for r in rows if r.get("project_id") == project]
     if date_from:
@@ -166,6 +193,73 @@ def call_conversation_list(ctx, arguments: Any) -> dict[str, Any]:
         rows = [r for r in rows if (r.get("session_start") or "") <= date_to]
     rows = sorted(rows, key=lambda r: r.get("session_start") or "", reverse=True)[:limit]
     return {"count": len(rows), "sessions": [_session_row(r) for r in rows]}
+
+
+def _meta_workspace(params: Any) -> str | None:
+    """Client workspace from request params ``_meta`` (never the server cwd)."""
+    if not isinstance(params, dict):
+        return None
+    meta = params.get("_meta")
+    if not isinstance(meta, dict):
+        return None
+    turn = meta.get("x-codex-turn-metadata")
+    if isinstance(turn, dict):
+        workspaces = turn.get("workspaces")
+        if isinstance(workspaces, list) and workspaces:
+            first = str(workspaces[0] or "").strip()
+            return first or None
+    return None
+
+
+def call_memory_search(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
+    from mem0_adapter import local_swap
+
+    args = _as_object(arguments)
+    _reject_unknown(args, {"query", "top_k", "scope", "category", "run_id", "cwd"})
+    query = _require_str(args, "query")
+    top_k = _optional_int(args, "top_k", default=getattr(ctx.cfg, "top_k", 5), lo=1, hi=20)
+    scope = _optional_str(args, "scope") or getattr(ctx.cfg, "search_scope", "global")
+    run_id = _optional_str(args, "run_id")
+    category = _optional_str(args, "category")
+    # repo/dir narrowing uses the CLIENT workspace; never the server cwd, and no
+    # fallback to it — without a cwd the scope degrades to global (TC-MCP-13).
+    cwd = _optional_str(args, "cwd") or _meta_workspace(params)
+    repo = ctx.repo_for(cwd) if cwd else None
+    if scope in ("repo", "dir") and repo is None:
+        # No client workspace -> narrowing is impossible; degrade, never guess.
+        scope = "global"
+    result = local_swap.local_search_memories(
+        None, repo, None, query,
+        top_k=top_k, category=category, scope=scope, run_id=run_id,
+        operation="mcp-memory-search", cfg=ctx.cfg,
+    )
+    memories = getattr(result, "memories", None) or []
+    return {"query": query, "count": len(memories),
+            "memories": [_memory_row(m, ctx) for m in memories]}
+
+
+def _memory_row(m: dict, ctx) -> dict[str, Any]:
+    """One memory in the MCP response: redacted text + provenance/reopen fields."""
+    import memory_core
+
+    meta = m.get("metadata") or {}
+    try:
+        status = reopen.status_for(meta, ctx.registry)
+    except Exception:  # noqa: BLE001 - reopen bookkeeping must never fail recall
+        status = {"reopenable": False, "reopen_reason": "no-archive"}
+    text = str(m.get("memory") or m.get("text") or "")
+    return {
+        "id": m.get("id"),
+        "text": memory_core.redact(text),
+        "score": m.get("score"),
+        "session_id": meta.get("session_id"),
+        "machine": meta.get("machine") or meta.get("machine_id"),
+        "host": meta.get("host"),
+        "workspace": meta.get("workspace_path"),
+        "project": meta.get("project_id"),
+        "session_start": meta.get("session_start"),
+        **status,
+    }
 
 
 def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
@@ -188,7 +282,7 @@ def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
     if ctx.registry.is_dup_marked(memory_id):
         # A dup-marked memory still has a row, but it is superseded (S713).
         raise ToolInputError(f"Memory {memory_id!r} is marked as a duplicate.")
-    return {
+    out = {
         "memory_id": memory_id,
         "session_id": row["session_id"],
         "machine": row["machine_id"],
@@ -206,6 +300,20 @@ def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
         "event_range": [row.get("event_range_start"), row.get("event_range_end")],
         "sync_state": row.get("sync_state"),
     }
+    # Reopen fields ride alongside the provenance row; the row's own archive_path
+    # is authoritative (status_for only checks reopen-readiness, not existence).
+    status = reopen.status_for({
+        "host": row.get("host"),
+        "source_harness": row.get("host"),
+        "session_id": row["session_id"],
+        "machine": row["machine_id"],
+        "archive_path": row.get("archive_path"),
+        "provenance_quality": row.get("provenance_quality") or "full",
+    }, ctx.registry)
+    for key in ("source_harness", "provenance_quality", "reopenable",
+                "reopen_command", "reopen_reason"):
+        out[key] = status.get(key)
+    return out
 
 
 def _session_row(r: dict[str, Any]) -> dict[str, Any]:
@@ -249,6 +357,15 @@ class ConversationContext:
         # F10: audit sink; tests inject a collector instead of the file writer.
         self.audit = audit if audit is not None else mcp_audit
         self._initialized_logged = False
+
+    def repo_for(self, cwd: str):
+        """Resolve a client workspace to a repo context; None on any failure."""
+        import memory_core
+
+        try:
+            return memory_core.resolve_repo(cwd) or None
+        except Exception:  # noqa: BLE001 - a bad client path must not fail the call
+            return None
 
     def close(self) -> None:
         if self._own_registry:
@@ -307,13 +424,16 @@ def _tool_response(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
-def _dispatch(ctx: ConversationContext, name: str, arguments: Any) -> dict[str, Any]:
+def _dispatch(ctx: ConversationContext, name: str, arguments: Any,
+              params: Any = None) -> dict[str, Any]:
     if name == "conversation_search":
         return call_conversation_search(ctx, arguments)
     if name == "conversation_open":
         return call_conversation_open(ctx, arguments)
     if name == "conversation_list":
         return call_conversation_list(ctx, arguments)
+    if name == "memory_search":
+        return call_memory_search(ctx, arguments, params)
     if name == "memory_sources":
         return call_memory_sources(ctx, arguments)
     raise ToolInputError(f"Unknown tool: {name}")
@@ -356,7 +476,11 @@ def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | N
         failure: Exception | None = None
         payload: Any = None
         try:
-            payload = _dispatch(ctx, name, params.get("arguments"))
+            if name == "memory_search":
+                # _meta lives on params; keep _dispatch's 3-arg contract for callers.
+                payload = call_memory_search(ctx, params.get("arguments"), params)
+            else:
+                payload = _dispatch(ctx, name, params.get("arguments"))
             result = _tool_response(payload)
         except ToolInputError as exc:
             status, failure = "error", exc

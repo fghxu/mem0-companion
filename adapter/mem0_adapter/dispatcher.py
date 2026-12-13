@@ -262,7 +262,8 @@ def run(action: str, payload: dict, *, cfg, store=None,
             handoff.reconcile(store)
             if not store.has_unflushed_events(repo.identity, session_id):
                 return None
-            handoff.enqueue(payload, reason, repo, session_id)
+            handoff.enqueue(payload, reason, repo, session_id,
+                            capture_context=build_capture_context(cfg, payload, repo))
             return None
 
         return None
@@ -338,11 +339,64 @@ def _align_core_data_dir(cfg, harness: str = "") -> None:
         pass
 
 
+def build_capture_context(cfg, payload: dict, repo=None) -> dict:
+    """DESIGN §8: what the detached worker needs to capture with the right harness.
+
+    The worker reloads config independently, so the profile, parser, transcript
+    and repo snapshot are persisted in the handoff instead of being re-derived.
+    """
+    from mem0_adapter import harnesses
+
+    profile = harnesses.get(getattr(cfg, "harness", ""))
+    # Identity comes from cfg (main() aligned it to the profile; a config-set
+    # source_agent wins — S714). The profile only supplies parser/format defaults.
+    ctx: dict = {
+        "harness": profile.name,
+        "source_agent": getattr(cfg, "source_agent", "") or profile.source_agent,
+        "host": getattr(cfg, "host", "") or profile.host,
+        "parser": profile.parser,
+        "transcript_format": profile.transcript_format,
+        "provenance_quality": "full",
+    }
+    transcript = str(payload.get("transcript_path") or "")
+    if transcript:
+        ctx["transcript_path"] = transcript
+    if repo is not None:
+        ctx["repo_snapshot"] = {
+            "identity": getattr(repo, "identity", "") or "",
+            "root": getattr(repo, "root", "") or "",
+            "project_id": getattr(repo, "project_id", "") or "",
+            "app_id": getattr(repo, "app_id", "") or "",
+            "directory": getattr(repo, "directory", "") or "",
+        }
+    return ctx
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
 
     cfg = load_config_safe()
-    _align_core_data_dir(cfg, args.harness)
+    # DESIGN §8: the harness profile governs source_agent/host/parser only. It
+    # must never change user_id. --harness stays free-form (S213/S214: unknown
+    # names fall back to the vscode profile, never to a derived data dir).
+    from mem0_adapter import harnesses
+
+    profile = harnesses.detect({}, os.environ, args.harness)
+    cfg.harness = profile.name
+    # A config-set source_agent wins over the profile default (S714); the profile
+    # only fills it in when the operator left it unset. host follows the same rule.
+    from mem0_adapter.config import DEFAULTS as _CFG_DEFAULTS
+
+    raw = getattr(cfg, "_raw", {}) or {}
+    # "Configured" means the operator's value differs from the shipped default
+    # (the merged raw always carries a value, so presence alone is not enough).
+    configured_agent = str(raw.get("source_agent") or "") != str(_CFG_DEFAULTS["source_agent"])
+    configured_host = bool(str(raw.get("host") or "").strip())
+    if not configured_agent:
+        cfg.source_agent = profile.source_agent
+    if not (configured_agent or configured_host):
+        cfg.host = profile.host
+    _align_core_data_dir(cfg, profile.name)
 
     # pythonw gives us no console: diagnostics stay in files, and we record once that the
     # harness output was dropped on purpose (capture still runs).

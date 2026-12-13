@@ -101,6 +101,9 @@ def test_ond_06_trigger_output_uses_contract(cfg, monkeypatch):
         assert out and "additionalContext" in out
         ctx = out["additionalContext"]
         assert sid[:8] in ctx
-        assert f"copilot --resume {sid}" in ctx
+        # DESIGN §6.1: never fabricate a resume command without verified reopen
+        # evidence. This memory has no registry row, so the footer must say so.
+        assert "copilot --resume" not in ctx
+        assert "cannot be reopened" in ctx.lower()
     finally:
         store.close()

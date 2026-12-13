@@ -70,6 +70,24 @@ URL_NEUTRALIZATIONS: dict[str, list[tuple[str, str]]] = {
     ],
 }
 
+# Explicit literal patch for the vendored flush worker (DESIGN §8 capture_context):
+# the handoff's capture_context is copied onto hook_input before checkpoint_session.
+# Declared as an exact literal pair (like URL_NEUTRALIZATIONS) so upstream drift
+# fails loud instead of silently dropping the behavior.
+FLUSH_CAPTURE_CONTEXT_PATCH: list[tuple[str, str]] = [
+    (
+        '        hook_input = payload.get("hook_input") or {}\n'
+        '        reason = str(payload.get("reason") or "checkpoint")\n',
+        '        hook_input = payload.get("hook_input") or {}\n'
+        '        # --- BEGIN LOCAL PATCH (mem0-companion): capture context travels'
+        ' with the job ---\n'
+        '        if payload.get("capture_context"):\n'
+        '            hook_input["_capture_context"] = payload["capture_context"]\n'
+        '        # --- END LOCAL PATCH ---\n'
+        '        reason = str(payload.get("reason") or "checkpoint")\n',
+    ),
+]
+
 SWAP_PATCH = '''
 # --- BEGIN LOCAL-SWAP PATCH (mem0-companion; applied by scripts/sync_core.py; do not hand-edit) ---
 import sys as _ls_sys
@@ -164,6 +182,18 @@ def _apply_url_neutralizations(name: str, text: str) -> str:
     return text
 
 
+def _apply_flush_capture_context(text: str) -> str:
+    for old, new in FLUSH_CAPTURE_CONTEXT_PATCH:
+        if old not in text:
+            raise SystemExit(
+                "sync_core: expected literal not found in upstream flush_worker.py:"
+                f" {old!r}\nUpstream drifted — update FLUSH_CAPTURE_CONTEXT_PATCH"
+                " after review."
+            )
+        text = text.replace(old, new)
+    return text
+
+
 def _upstream_commit(upstream: Path) -> str:
     try:
         out = subprocess.run(
@@ -192,6 +222,8 @@ def build(upstream: Path, out_dir: Path) -> dict:
     for name in UPSTREAM_FILES:
         raw = (src_dir / name).read_text(encoding="utf-8")
         text = _apply_url_neutralizations(name, raw)
+        if name == "flush_worker.py":
+            text = _apply_flush_capture_context(text)
         if name == "memory_core.py":
             text = _strip_block(text, SWAP_BEGIN, SWAP_END).rstrip("\n") + "\n" + SWAP_PATCH
         elif name == "telemetry.py":
@@ -208,7 +240,8 @@ def build(upstream: Path, out_dir: Path) -> dict:
         "source_dir": str(src_dir),
         "commit": _upstream_commit(upstream),
         "files": manifest_files,
-        "patches": ["url-neutralize", "local-swap", "telemetry-disable"],
+        "patches": ["url-neutralize", "local-swap", "telemetry-disable",
+                    "flush-capture-context"],
     }
     (out_dir / ".sync-manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"

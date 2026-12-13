@@ -48,6 +48,39 @@ handoff/flush_worker/local_flush_session, `reopen.status_for`, `memory_search`/`
 (TC-ACT-01/02/03/05/06/07) still needs the live VS Code host run by the operator.
 
 ---
+
+## 2026-12-13 — Phase 1 (provenance/reopen + worker context) GREEN
+
+**Done:** `harnesses.py` (profiles for vscode/copilot-cli/claude-code/codex, `vscode-copilot`
+alias, `get()` fallback, `detect()` env order, `parser` property); `reopen.py`
+(`status_for`: recorded host + specific registry session row + on-disk archive, never
+fabricates a command/path); `scoping.command_verified`; `handoff.enqueue` persists
+`capture_context`; `sync_core` FLUSH_CAPTURE_CONTEXT_PATCH injects `hook_input["_capture_context"]`
+in the vendored `flush_worker` (regenerated, `--check` OK); `dispatcher` builds the capture
+context and applies the harness profile (config `source_agent` still wins — S714);
+`local_flush_session` applies the handoff identity + optional repo snapshot;
+`local_search_memories` attaches `reopen.status_for` per hit (registry errors degrade to
+`reopenable=False`); `recall.format_recall` rewritten per §6.1 (recorded host, workspace tail,
+three footer forms, never a fabricated resume command); `conversation_mcp` gains `memory_search`
+(`_meta` workspace from params, client cwd for repo/dir with global degrade, redacted text,
+reopen fields), `machine?` optional read filter (reads default to all machines), and reopen
+fields on `memory_sources`; `claude_code_jsonl`/`codex_jsonl` parser stubs registered;
+`capture.build_metadata` records `host`/`provenance_quality`. No migration, no `user_id` change.
+
+**Tests:** TC-HAR-*, TC-CTX-01…04, TC-REC-08/13, TC-MCP-08…13, conversation_mcp `machine?`
+all green. Legacy footer assertions in `test_trigger.py` (TC-OND-06) and
+`test_dispatcher_recall.py` (TC-DIS-03) updated to the §6.1 no-fabrication contract. Full unit
+suite green except the 11 Phase 2 `test_migrate` errors (module not yet written); integration
+green except the 4 Phase 3/4 `test_harness_live` parsers/viewer cases. Smoke S503/S506 are a
+pre-existing combined-run ordering flake (verified on the Phase 0 baseline worktree; pass in
+isolation and in the smoke-only run).
+
+**Next action:** Phase 2 `migrate.py` (build_inventory, classify_point from the scroll-record
+point id, rollback_operations, assert_capture_idle, apply_actions backup→set→verify→config-last)
+to green `test_migrate.py`; live migration stays optional and never touches the real identity
+without approval. TC-ACT-04 (reopen in the actual VS Code host) is ready to run.
+
+---
 **Updated:** 2026-12-08 (session 6 — ALL 14 BUILD STEPS COMPLETE + install.ps1 FIXED and RUN)
 **Current step:** 14 COMPLETE (mechanism) — stage-3 eval gate + package CLI (TC-BKF-10, TC-EVL-04) — full suite 288 passed, 1 skipped (the stage-3 gate — needs only `tests/eval/questions/full50.jsonl`; LLM is UP). ALL 8 conformance groups green (install/smoke/net/dedupe/fault/perf/mini/eval).
 **Next step:** NONE for the build plan. **`install.ps1` is fixed and has been RUN on this PC

@@ -67,7 +67,10 @@ def test_dis_03_first_prompt_emits_context(cfg, store):
     ctx = out["additionalContext"]
     assert "pnpm workspaces" in ctx
     assert sid[:8] in ctx                       # short session id on the line
-    assert f"copilot --resume {sid}" in ctx     # footer full resumable id
+    # DESIGN §6.1: no verified reopen evidence (no registry row) -> never fabricate
+    # a resume command; the footer states the record cannot be reopened.
+    assert "copilot --resume" not in ctx
+    assert "cannot be reopened" in ctx.lower()
 
 
 # ---------------------------------------------------------------- TC-DIS-05

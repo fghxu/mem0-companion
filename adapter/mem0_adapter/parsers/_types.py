@@ -40,4 +40,5 @@ class ParsedSession:
     new_offset: int = 0
     stats: ParseStats = field(default_factory=ParseStats)
     suspect: bool = False
+    provenance_quality: str = "full"  # "full" | "message-only" (DESIGN §8)
     harness_session_id: str | None = None   # id as stored by the harness (filename stem etc.)

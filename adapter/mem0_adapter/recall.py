@@ -264,6 +264,8 @@ def dedupe_same_session(memories: list[dict]) -> list[dict]:
 
 
 RECALL_HEADING = "Mem0 recalled memories from earlier work:"
+# Kept for import compatibility; the footer is now built per-memory by
+# format_recall (DESIGN §6.1) — never a fabricated copilot command.
 RESUME_FOOTER = "Reopen a source chat: copilot --resume {full_id}"
 
 
@@ -273,12 +275,44 @@ def _collapse(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
 
 
+def _workspace_tail(path) -> str:
+    text = str(path or "").strip()
+    if not text:
+        return "unknown"
+    parts = [p for p in text.replace("/", "\\").split("\\") if p]
+    tail = "\\".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
+    return f"…\\{tail}" if len(parts) > 2 else text
+
+
+def _reopen_field(m: dict, meta: dict, key: str):
+    """Reopen fields ride at the top level (producer attaches them); tolerate meta."""
+    if m.get(key) is not None:
+        return m.get(key)
+    return meta.get(key)
+
+
+def _recall_footer(full_id: str | None, command, archive, reason) -> str:
+    if command:
+        return f"Reopen a source chat: {command}"
+    if archive:
+        return f"Open the archived source: {archive}"
+    if full_id:
+        return f"Source chat cannot be reopened from this record ({reason or 'no verified reopen path'})."
+    return ""
+
+
 def format_recall(memories: list[dict], cfg) -> str:
-    """Render the §6.2 contract within ``max_context_chars`` (footer included)."""
+    """Render the §6.2 contract within ``max_context_chars`` (footer included).
+
+    The footer describes the memory that supplied ``full_id`` — never mix a
+    session id from one memory with another's host/command/archive, and never
+    fabricate a resume command (DESIGN §6.1).
+    """
     budget = min(max(getattr(cfg, "max_context_chars", 4000), 1000), 10000)
     if not memories:
         return ""
     full_id: str | None = None
+    footer_command = footer_archive = footer_reason = None
     body_lines: list[str] = []
     for m in memories:
         text = _collapse(m.get("memory") or m.get("text") or "")
@@ -288,19 +322,35 @@ def format_recall(memories: list[dict], cfg) -> str:
         sid = str(meta.get("session_id") or "")
         short = (sid[:8] + "…") if sid else "unknown"
         date = str(meta.get("session_start") or "")[:10] or "unknown"
-        project = str(meta.get("project_id") or "unknown")
-        entry = f"• {text}\n  [session {short} · {date} · project {project}]"
+        # Use the RECORDED source harness; never cfg.host.
+        host = str(meta.get("host") or meta.get("source_harness") or "unknown")
+        workspace = _workspace_tail(meta.get("workspace_path"))
+        project = str(meta.get("project_id") or meta.get("app_id") or "unknown")
+        entry = (f"• {text}\n"
+                 f"  [session {short} · {date} · {host} · {workspace} · project {project}]")
         tentative = "\n".join([RECALL_HEADING, *body_lines, entry])
-        footer = RESUME_FOOTER.format(full_id=full_id or sid or "unknown")
-        if len(tentative) + 1 + len(footer) > budget:
+        if full_id is None and sid:
+            footer = _recall_footer(
+                sid,
+                _reopen_field(m, meta, "reopen_command"),
+                _reopen_field(m, meta, "archive_path"),
+                _reopen_field(m, meta, "reopen_reason"),
+            )
+        else:
+            footer = _recall_footer(full_id, footer_command, footer_archive, footer_reason)
+        if len(tentative) + (1 + len(footer) if footer else 0) > budget:
             break
         body_lines.append(entry)
         if full_id is None and sid:
             full_id = sid
+            footer_command = _reopen_field(m, meta, "reopen_command")
+            footer_archive = _reopen_field(m, meta, "archive_path")
+            footer_reason = _reopen_field(m, meta, "reopen_reason")
     if not body_lines:
         return ""
-    footer = RESUME_FOOTER.format(full_id=full_id or "unknown")
-    return "\n".join([RECALL_HEADING, *body_lines]) + "\n" + footer
+    footer = _recall_footer(full_id, footer_command, footer_archive, footer_reason)
+    out = "\n".join([RECALL_HEADING, *body_lines])
+    return f"{out}\n{footer}" if footer else out
 
 
 # ----------------------------------------------------------------- Searcher

@@ -283,6 +283,40 @@ def _retrieve_hits(cfg, query: str, filters: dict, limit: int) -> list[dict]:
     return hits
 
 
+def _attach_reopen_status(cfg: Any, hits: list[dict]) -> list[dict]:
+    """Attach reopen.status_for fields to each hit (DESIGN §6.4).
+
+    The registry opens lazily and any failure degrades to reopenable=False —
+    recall must never fail over reopen bookkeeping.
+    """
+    from mem0_adapter import reopen
+
+    registry = None
+    try:
+        from mem0_adapter.provenance import open_registry
+
+        registry = open_registry(cfg)
+    except Exception as exc:  # noqa: BLE001 - degrade, never raise
+        _log(f"reopen registry unavailable: {exc}")
+    try:
+        for m in hits:
+            try:
+                status = reopen.status_for(m.get("metadata") or {}, registry)
+            except Exception as exc:  # noqa: BLE001 - per-hit degrade
+                _log(f"reopen status failed: {exc}")
+                status = {"source_harness": "unknown", "provenance_quality": "none",
+                          "reopenable": False, "reopen_command": None,
+                          "archive_path": None, "reopen_reason": "no-archive"}
+            m.update(status)
+    finally:
+        if registry is not None:
+            try:
+                registry.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return hits
+
+
 def local_search_memories(
     store: Any,
     repo: Any,
@@ -321,6 +355,7 @@ def local_search_memories(
         # (§12.1). Both return the same memory-dict shape; over-fetch, then rank
         # (§5.5) -> same-session dedup -> take top_k.
         hits = _retrieve_hits(cfg, query, filters, result_limit * 3)
+        hits = _attach_reopen_status(cfg, hits)
         # v1 never writes categories -> category searches return empty (SPEC §8.6 gap).
         if category:
             hits = [m for m in hits
@@ -360,6 +395,49 @@ def local_search_memories(
 # ---------------------------------------------------------------- §5.3 flush
 
 
+def _repo_from_capture_context(snapshot: Any) -> Any:
+    """Rebuild a RepoContext from the handoff snapshot (DESIGN §8 step 3).
+
+    Returns None when the snapshot is incomplete — the caller then falls back
+    to ``store.repo_for_session`` (the worker's own cwd resolution).
+    """
+    import memory_core
+
+    if not isinstance(snapshot, dict):
+        return None
+    identity = str(snapshot.get("identity") or "")
+    root = str(snapshot.get("root") or "")
+    project_id = str(snapshot.get("project_id") or "")
+    if not (identity and root and project_id):
+        return None
+    return memory_core.RepoContext(
+        cwd=root, root=root, identity=identity,
+        app_id=str(snapshot.get("app_id") or ""), branch="", head_sha="",
+        project_id=project_id, directory=str(snapshot.get("directory") or ""),
+    )
+
+
+def _apply_capture_context(store: Any, hook_input: dict, cfg: Any,
+                           session_id: str) -> Any:
+    """Apply the handoff's capture_context; returns the repo to flush with.
+
+    The worker's config may predate the hook; the handoff is authoritative for
+    harness identity (never for user_id — DESIGN §8). We deliberately do NOT
+    pre-create the registry row here: ``capture.capture_session`` owns row
+    creation (title, session_start, parser) and must see ``row is None`` to
+    populate it. Only the identity fields and an optional repo snapshot are
+    applied; capture_session then records them via ``live_source_agent(cfg)``.
+    """
+    ctx = hook_input.get("_capture_context") or {}
+    if not isinstance(ctx, dict) or not ctx:
+        return None
+    if ctx.get("source_agent"):
+        cfg.source_agent = str(ctx["source_agent"])
+    if ctx.get("host"):
+        cfg.host = str(ctx["host"])
+    return _repo_from_capture_context(ctx.get("repo_snapshot"))
+
+
 def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any = None) -> dict:
     import memory_core
     from mem0_adapter import capture
@@ -370,7 +448,13 @@ def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any =
         # Must stay byte-exact: flush_worker intercepts this pair to discard the
         # handoff terminally (and the repro harness greps for "no-session-id").
         return {"status": "error", "reason": "no-session-id"}
-    repo = store.repo_for_session(session_id, hook_input.get("cwd"))
+    if cfg is None:
+        from mem0_adapter import config as _config
+
+        cfg = _config.load_config_safe()
+    repo = _apply_capture_context(store, hook_input, cfg, session_id)
+    if repo is None:
+        repo = store.repo_for_session(session_id, hook_input.get("cwd"))
     prepared = store.prepare_flush(repo, session_id, reason)
     if prepared is None:
         return {
@@ -385,10 +469,6 @@ def local_flush_session(store: Any, hook_input: dict, reason: str, *, cfg: Any =
         }
     packet_id, _events = prepared
 
-    if cfg is None:
-        from mem0_adapter import config as _config
-
-        cfg = _config.load_config_safe()
     result = capture.capture_session(
         session_id, reason="flush:" + reason, cfg=cfg, repo=repo, store=store,
         hook_input=hook_input,

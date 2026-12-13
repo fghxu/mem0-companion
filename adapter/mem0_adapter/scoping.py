@@ -89,6 +89,14 @@ def build_search_filters(
     return filters
 
 
+def command_verified(host: str | None) -> bool:
+    """True when the recorded host's resume command is verified on this machine.
+
+    Phase 1 verifies only Copilot; Claude Code / Codex join after V-03 / V-04.
+    """
+    return _value(host).lower() in VERIFIED_RESUME_HOSTS
+
+
 def resume_command(
     host: str | None, session_id: str | None, *, verified_only: bool = True
 ) -> str | None:

@@ -2,7 +2,7 @@
   "commit": "cae3d8cda89437863e047a311688d7f44cceef60",
   "files": {
     "_harness_id.py": "1be2c85e370ed7e770a75a6377d6d2814d0e0494a4cd177b9140e2c576292b54",
-    "flush_worker.py": "f28f757ae9de5d9f37d6454d4dc4af6934c0d53c39fb03bd879125c671dfe4f8",
+    "flush_worker.py": "03ce43ca866a9d94383b93bbf7054ad7f0503de4e5951667b30f7910d0305eea",
     "hook_runner.py": "8791a8641d2a1ad34cdacaf58f6a5b55db4b3a2dda324f2fd0117457f54f7bf3",
     "mcp_server.py": "1125d3f2756c8bc4937b03b859bf94420bc2ac2c2c569784951351672203920c",
     "memory_cli.py": "daf7e4d31b9ef3a92d934d2c4a75c3cabbcf300a95c30bb3e009f8bf22ade38c",
@@ -12,7 +12,8 @@
   "patches": [
     "url-neutralize",
     "local-swap",
-    "telemetry-disable"
+    "telemetry-disable",
+    "flush-capture-context"
   ],
   "source_dir": "C:\\git\\github\\mem0-oss\\integrations\\agent-plugin-core\\python",
   "upstream": "C:\\git\\github\\mem0-oss"
