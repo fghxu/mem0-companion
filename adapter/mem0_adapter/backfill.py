@@ -1,11 +1,13 @@
 """Backfill driver (DESIGN §15, ADR-011).
 
-Imports a machine's *existing* Copilot conversations into the adapter's archive +
-registry + memory store, in chronological order, tagged ``origin=backfill``. Three
+Imports a machine's *existing* conversations into the adapter's archive +
+registry + memory store, in chronological order, tagged ``origin=backfill``. Five
 sources share one algorithm:
 
   --source sessions       ~/.copilot/session-state/<sid>/events.jsonl   (copilot-events)
   --source chatsessions   workspaceStorage/<hash>/chatSessions/<id>.jsonl (local-chatsessions)
+  --source claude         ~/.claude/projects/<slug>/<id>.jsonl           (claude-code-jsonl)
+  --source codex          ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl   (codex-jsonl)
   --source bundle --path D  <path>/manifest.json + verbatim transcript copies
 
 Algorithm: discover -> dedup by composite key (skip if already in registry; ``--resume``
@@ -45,12 +47,33 @@ def _now_iso() -> str:
 # ----------------------------------------------------------------- discovery roots
 
 
+SOURCES = ("sessions", "chatsessions", "bundle", "claude", "codex")
+
+# Registry source_agent per parser (backfill rows keep the parser-derived identity).
+_SOURCE_AGENT_BY_PARSER = {
+    "copilot-events": "copilot-harness",
+    "local-chatsessions": "local-harness",
+    "claude-code-jsonl": "claude-code",
+    "codex-jsonl": "codex",
+}
+
+
 def sessions_root() -> Path:
     return Path.home() / ".copilot" / "session-state"
 
 
 def chatsessions_root() -> Path:
     return Path.home() / "AppData" / "Roaming" / "Code" / "User" / "workspaceStorage"
+
+
+def claude_root() -> Path:
+    """Verified V-08: Claude Code transcripts live in ~/.claude/projects/<slug>/*.jsonl."""
+    return Path.home() / ".claude" / "projects"
+
+
+def codex_root() -> Path:
+    """Verified V-08: Codex rollouts live in ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl."""
+    return Path.home() / ".codex" / "sessions"
 
 
 # ----------------------------------------------------------------- cheap start peek
@@ -92,6 +115,29 @@ def _peek_start_chats(file_path: Path) -> str | None:
                     continue
                 if obj.get("kind") == 0 and isinstance(obj.get("v"), dict):
                     return _epoch_ms_to_iso(obj["v"].get("creationDate"))
+    except OSError:
+        return None
+    return None
+
+
+def _peek_start_jsonl(file_path: Path) -> str | None:
+    """Read a bounded prefix for the first line carrying a ``timestamp``.
+
+    Works for both Claude Code transcripts (first ``user``/``assistant`` line) and
+    Codex rollouts (``session_meta`` line), which is all discovery needs for sorting.
+    """
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(20):
+                line = fh.readline()
+                if not line:
+                    break
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("timestamp"):
+                    return str(obj["timestamp"])
     except OSError:
         return None
     return None
@@ -144,9 +190,61 @@ def discover(cfg, source: str, *, path: str | None = None,
         if not path:
             raise ValueError("backfill: --source bundle requires --path")
         items = _discover_bundle(Path(path), machine)
+    elif source == "claude":
+        root = Path(roots.get("claude_root") or claude_root())
+        if not root.is_dir():
+            return []
+        for f in sorted(root.glob("*/*.jsonl")):
+            items.append({
+                "session_id": f.stem,
+                "parser": "claude-code-jsonl",
+                "parse_target": str(f),
+                "transcript_path": str(f),
+                "workspace_path": None,
+                "session_start": _peek_start_jsonl(f),
+                "machine_id": machine_id,
+                "source": "claude",
+            })
+    elif source == "codex":
+        root = Path(roots.get("codex_root") or codex_root())
+        if not root.is_dir():
+            return []
+        for f in sorted(root.glob("*/*/*/rollout-*.jsonl")):
+            items.append({
+                "session_id": _peek_codex_session_id(f),
+                "parser": "codex-jsonl",
+                "parse_target": str(f),
+                "transcript_path": str(f),
+                "workspace_path": None,
+                "session_start": _peek_start_jsonl(f),
+                "machine_id": machine_id,
+                "source": "codex",
+            })
     else:
         raise ValueError(f"backfill: unknown source {source!r}")
     return items
+
+
+def _peek_codex_session_id(file_path: Path) -> str:
+    """Codex rollout ids live in the first ``session_meta``/``id`` line, not the
+    filename (``rollout-<date>-<uuid>.jsonl``). Fall back to the stem."""
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(20):
+                line = fh.readline()
+                if not line:
+                    break
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    sid = obj.get("session_id") or obj.get("id")
+                    if sid:
+                        return str(sid)
+    except OSError:
+        pass
+    return file_path.stem
 
 
 def _discover_bundle(bundle_dir: Path, machine_override: str | None) -> list[dict]:
@@ -164,10 +262,11 @@ def _discover_bundle(bundle_dir: Path, machine_override: str | None) -> list[dic
             continue
         f = bundle_dir / rel
         parser = s.get("parser") or DEFAULT_PARSER
+        # copilot-events parses a directory; every other parser takes the file.
         items.append({
             "session_id": s["session_id"],
             "parser": parser,
-            "parse_target": str(f if parser == "local-chatsessions" else f.parent),
+            "parse_target": str(f.parent if parser == DEFAULT_PARSER else f),
             "transcript_path": str(f),
             "workspace_path": s.get("workspace_path"),
             "session_start": s.get("session_start"),
@@ -216,7 +315,7 @@ def backfill_session(cfg, item: dict, *, mem, searcher, registry, infer: bool = 
 
     row = registry.upsert_session(machine, sid, {
         "origin": "backfill",
-        "source_agent": "copilot-harness" if item["parser"] == DEFAULT_PARSER else "local-harness",
+        "source_agent": _SOURCE_AGENT_BY_PARSER.get(item["parser"], "local-harness"),
         "host": parsed.host,
         "parser": parsed.parser,
         "parser_version": parsed.parser_version,
@@ -368,8 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     from mem0_adapter.config import load_config
 
     ap = argparse.ArgumentParser(prog="mem0_adapter backfill")
-    ap.add_argument("--source", required=True,
-                    choices=["sessions", "chatsessions", "bundle"])
+    ap.add_argument("--source", required=True, choices=list(SOURCES))
     ap.add_argument("--path")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--dry-run", action="store_true")

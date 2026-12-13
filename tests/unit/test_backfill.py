@@ -285,3 +285,104 @@ def test_bkf_09_bundle_import(cfg, tmp_path):
         assert reg.get_session(cfg.machine_id, "s1") is None
     finally:
         reg.close()
+
+
+# ---------------------------------------------------------------- TC-BKF-11/12 claude + codex sources
+
+
+def _claude_file(root: Path, slug: str, sid: str, start: str) -> Path:
+    d = root / slug
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{sid}.jsonl"
+    lines = [
+        {"type": "user", "sessionId": sid, "cwd": "C:/proj/x", "timestamp": start,
+         "uuid": f"{sid}-u1", "message": {"role": "user", "content": f"claude q {sid}"}},
+        {"type": "assistant", "sessionId": sid, "timestamp": start,
+         "uuid": f"{sid}-a1", "message": {"role": "assistant",
+                                          "content": [{"type": "text",
+                                                       "text": f"claude a {sid}"}]}},
+    ]
+    f.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    return f
+
+
+def _codex_file(root: Path, sid: str, start: str) -> Path:
+    d = root / "2026" / "01" / "15"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"rollout-2026-01-15-{sid}.jsonl"
+    lines = [
+        {"type": "session_meta", "session_id": sid, "timestamp": start, "cwd": "C:/proj/y"},
+        {"type": "response_item", "timestamp": start,
+         "payload": {"type": "message", "role": "user", "content": f"codex q {sid}"}},
+        {"type": "response_item", "timestamp": start,
+         "payload": {"type": "message", "role": "assistant", "content": f"codex a {sid}"}},
+    ]
+    f.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    return f
+
+
+def test_bkf_11_discover_claude(cfg, tmp_path):
+    root = tmp_path / "projects"
+    _claude_file(root, "C--proj-x", "c-sess-1", "2026-01-01T00:00:00Z")
+    _claude_file(root, "C--proj-y", "c-sess-2", "2026-02-01T00:00:00Z")
+    (root / "not-a-dir.txt").write_text("x", encoding="utf-8")
+    items = backfill.discover(cfg, "claude", roots={"claude_root": str(root)})
+    assert {it["session_id"] for it in items} == {"c-sess-1", "c-sess-2"}
+    assert all(it["parser"] == "claude-code-jsonl" for it in items)
+    assert all(it["session_start"] for it in items)
+
+
+def test_bkf_12_discover_codex(cfg, tmp_path):
+    root = tmp_path / "sessions"
+    _codex_file(root, "x-sess-1", "2026-01-01T00:00:00Z")
+    _codex_file(root, "x-sess-2", "2026-02-01T00:00:00Z")
+    items = backfill.discover(cfg, "codex", roots={"codex_root": str(root)})
+    assert {it["session_id"] for it in items} == {"x-sess-1", "x-sess-2"}
+    assert all(it["parser"] == "codex-jsonl" for it in items)
+    assert all(it["session_start"] for it in items)
+
+
+def test_bkf_13_claude_import_provenance(cfg, tmp_path):
+    root = tmp_path / "projects"
+    _claude_file(root, "C--proj-x", "c-sess-1", "2026-01-01T00:00:00Z")
+    reg = open_registry(cfg)
+    try:
+        mem = FakeMem()
+        r = backfill.run_backfill(cfg, source="claude", mem=mem, searcher=FakeSearcher(),
+                                  registry=reg, roots={"claude_root": str(root)})
+        assert r["processed"] == 1
+        row = reg.get_session(cfg.machine_id, "c-sess-1")
+        assert row["origin"] == "backfill"
+        assert row["host"] == "claude-code"
+        assert row["source_agent"] == "claude-code"
+        assert row["parser"] == "claude-code-jsonl"
+    finally:
+        reg.close()
+
+
+def test_bkf_14_codex_import_provenance(cfg, tmp_path):
+    root = tmp_path / "sessions"
+    _codex_file(root, "x-sess-1", "2026-01-01T00:00:00Z")
+    reg = open_registry(cfg)
+    try:
+        mem = FakeMem()
+        r = backfill.run_backfill(cfg, source="codex", mem=mem, searcher=FakeSearcher(),
+                                  registry=reg, roots={"codex_root": str(root)})
+        assert r["processed"] == 1
+        row = reg.get_session(cfg.machine_id, "x-sess-1")
+        assert row["origin"] == "backfill"
+        assert row["host"] == "codex"
+        assert row["source_agent"] == "codex"
+        assert row["parser"] == "codex-jsonl"
+    finally:
+        reg.close()
+
+
+def test_bkf_15_cli_source_choices():
+    # --source must accept the new harness sources (installer/manual flow).
+    import pytest as _pytest
+
+    assert set(backfill.SOURCES) == {"sessions", "chatsessions", "bundle",
+                                     "claude", "codex"}
+    with _pytest.raises(SystemExit):
+        backfill.main(["--source", "nope"])
