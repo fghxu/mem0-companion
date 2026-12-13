@@ -997,7 +997,9 @@ def test_TC_PYW_29_render_hooks_uses_the_gui_interpreter(tmp_path):
         warnings=warnings,
     )
     hooks = obj["hooks"]
-    assert set(hooks) == {"sessionStart", "userPromptSubmitted", "agentStop", "preCompact"}
+    # PI-3.9 added sessionEnd to medium coverage.
+    assert set(hooks) == {"sessionStart", "userPromptSubmitted", "agentStop",
+                          "preCompact", "sessionEnd"}
     expected_exe = str(base / "pythonw.exe")
     for key, entries in hooks.items():
         cmd = entries[0]["hooks"][0]["command"]

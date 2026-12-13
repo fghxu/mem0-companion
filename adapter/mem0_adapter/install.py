@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -35,13 +36,16 @@ TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "hooks" / "hooks.json.t
 COVERAGE_EVENTS: dict[str, list[tuple[str, str, int]]] = {
     "minimum": [
         ("sessionStart", "session-start", 6),
-        ("agentStop", "stop", 3),
+        ("agentStop", "stop", 6),
     ],
+    # PI-3.9: medium gains sessionEnd, and the stop/end hooks get 6 s for the
+    # synchronous archive+index pass (they were 3 s and could not finish it).
     "medium": [
         ("sessionStart", "session-start", 6),
         ("userPromptSubmitted", "user-prompt", 6),
-        ("agentStop", "stop", 3),
+        ("agentStop", "stop", 6),
         ("preCompact", "flush --reason pre-compact", 3),
+        ("sessionEnd", "session-end", 6),
     ],
     "full": [
         ("sessionStart", "session-start", 6),
@@ -49,9 +53,9 @@ COVERAGE_EVENTS: dict[str, list[tuple[str, str, int]]] = {
         ("postToolUse", "post-tool-use", 3),
         ("subagentStart", "subagent-start", 3),
         ("subagentStop", "subagent-stop", 3),
-        ("agentStop", "stop", 3),
+        ("agentStop", "stop", 6),
         ("preCompact", "flush --reason pre-compact", 3),
-        ("sessionEnd", "session-end", 3),
+        ("sessionEnd", "session-end", 6),
     ],
 }
 
@@ -189,8 +193,9 @@ CLAUDE_MARKER_KEY = "_mem0_companion"
 # Claude Code binary (UserPromptSubmit/Stop/SessionEnd/PostToolUse/PreCompact).
 CLAUDE_EVENTS: dict[str, tuple[str, int]] = {
     "UserPromptSubmit": ("user-prompt", 6),
-    "Stop": ("stop", 3),
-    "SessionEnd": ("session-end", 3),
+    # PI-3.9: 6 s for the synchronous archive/index pass on stop/session-end.
+    "Stop": ("stop", 6),
+    "SessionEnd": ("session-end", 6),
     "PostToolUse": ("post-tool-use", 3),
     "PreCompact": ("flush --reason pre-compact", 3),
 }
@@ -534,6 +539,188 @@ def register_mcp(mcp_json_path: Path, server_name: str, server_entry: dict,
     mcp_json_path.parent.mkdir(parents=True, exist_ok=True)
     mcp_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return {"status": "added" if changed else "unchanged", "path": str(mcp_json_path)}
+
+
+# ----------------------------------------------------------------- MCP surface (PI-1)
+
+# Every MCP config file the host might read, in priority order (G-5). The
+# installer used to write only %APPDATA%\Code\User\mcp.json while the live tools
+# came from ~/.copilot/mcp-config.json.
+MCP_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "vscode": (".copilot/mcp-config.json", "Code/User/mcp.json"),
+    "copilot-cli": (".copilot/mcp-config.json",),
+}
+
+# The only mem0-local tools that may stay enabled: reads and edits, never a
+# create or a search (D-PI-01 — a second writer bypasses provenance).
+LOCAL_CRUD_ALLOWLIST = ["list_memories", "update_memory", "delete_memory"]
+
+LOCAL_SERVER_NAME = "mem0-local"
+
+
+@dataclass
+class MCPResolution:
+    harness: str
+    candidates: list[Path]
+    effective: list[Path]
+    reason: str
+
+
+def _candidate_path(rel: str, *, home: Path, appdata: Path) -> Path:
+    base = appdata if rel.startswith("Code/") else home
+    return base.joinpath(*rel.split("/"))
+
+
+def resolve_mcp_configs(
+    harness: str,
+    *,
+    home: Path,
+    appdata: Path,
+    server_name: str = "mem0-companion",
+    exists=None,
+) -> MCPResolution:
+    """Which MCP config file(s) to write (PI-1.6).
+
+    (a) every existing candidate that already contains our server, else
+    (b) every existing candidate, else (c) the harness default. ``effective``
+    never contains a path that does not exist — except in the default case, where
+    the file is the one we are about to create.
+    """
+    key = str(harness or "").strip().lower()
+    key = HARNESS_TARGET_ALIASES.get(key, key)
+    if key not in MCP_CANDIDATES:
+        raise ValueError(f"unknown harness {harness!r}; "
+                         f"expected one of {sorted(MCP_CANDIDATES)}")
+    home, appdata = Path(home), Path(appdata)
+    probe = exists or Path.exists
+    candidates = [_candidate_path(rel, home=home, appdata=appdata)
+                  for rel in MCP_CANDIDATES[key]]
+    present = [p for p in candidates if probe(p)]
+    with_server = [p for p in present if _file_has_server(p, server_name)]
+    if with_server:
+        return MCPResolution(key, candidates, with_server, "existing-server")
+    if present:
+        return MCPResolution(key, candidates, present, "existing-file")
+    default = harness_targets(key, home=home, appdata=appdata)["mcp"]
+    return MCPResolution(key, candidates, [default], "default")
+
+
+def _file_has_server(path: Path, server_name: str) -> bool:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    servers = data.get(_servers_key(data))
+    return isinstance(servers, dict) and server_name in servers
+
+
+def apply_memory_surface(
+    path: Path,
+    server_entry: dict,
+    *,
+    server_name: str = "mem0-companion",
+    disable_local: str = "allowlist",
+    keep_local: bool = False,
+    backup: bool = True,
+) -> dict:
+    """Register the companion and neutralise ``mem0-local`` in one file (PI-1.2–1.5).
+
+    Every other server and every other key is left untouched, and the operation is
+    idempotent, so a re-install never duplicates or drifts.
+    """
+    path = Path(path)
+    if disable_local not in ("allowlist", "remove", "keep"):
+        raise ValueError(f"unknown disable_local {disable_local!r}; "
+                         "expected 'allowlist', 'remove' or 'keep'")
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except ValueError as exc:
+            return {"status": "error", "reason": f"mcp.json unparseable: {exc}"}
+        if not isinstance(data, dict):
+            return {"status": "error", "reason": "mcp.json is not an object"}
+    else:
+        data = {}
+    key = _servers_key(data)
+    servers = data.setdefault(key, {})
+    if not isinstance(servers, dict):
+        return {"status": "error", "reason": f"{key} is not an object"}
+
+    backups: list[str] = []
+    if keep_local or disable_local == "keep":
+        disabled_local = "kept"
+    elif LOCAL_SERVER_NAME not in servers:
+        disabled_local = "absent"
+    elif disable_local == "remove":
+        if backup and path.is_file():
+            bak = path.with_suffix(path.suffix + f".bak-{_utc_stamp()}")
+            shutil.copy2(path, bak)
+            backups.append(str(bak))
+        servers.pop(LOCAL_SERVER_NAME, None)
+        disabled_local = "removed"
+    else:
+        servers[LOCAL_SERVER_NAME] = {**servers[LOCAL_SERVER_NAME],
+                                      "tools": list(LOCAL_CRUD_ALLOWLIST)}
+        disabled_local = "allowlisted"
+
+    before = servers.get(server_name)
+    status = "unchanged" if before == server_entry else ("updated" if before else "added")
+    if status == "unchanged" and disabled_local in ("absent", "kept"):
+        return {"status": status, "path": str(path),
+                "disabled_local": disabled_local, "backups": backups}
+    servers[server_name] = server_entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return {"status": status, "path": str(path),
+            "disabled_local": disabled_local, "backups": backups}
+
+
+def restore_memory_surface(
+    path: Path,
+    *,
+    server_name: str = "mem0-companion",
+) -> dict:
+    """Uninstall half of :func:`apply_memory_surface` (PI-1.5).
+
+    Removes only our entry, and re-enables ``mem0-local``'s write tools only when
+    they are exactly the allowlist we wrote — a user's own tool list is never
+    guessed at. ``mem0-local`` itself is never deleted, and a removal is never
+    undone (the backup path is named in the install report instead).
+    """
+    path = Path(path)
+    if not path.is_file():
+        return {"status": "absent", "path": str(path), "restored_local_tools": False}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        return {"status": "error", "reason": f"mcp.json unparseable: {exc}"}
+    if not isinstance(data, dict):
+        return {"status": "error", "reason": "mcp.json is not an object"}
+    servers = data.get(_servers_key(data))
+    if not isinstance(servers, dict):
+        return {"status": "absent", "path": str(path), "restored_local_tools": False}
+
+    changed = servers.pop(server_name, None) is not None
+    local = servers.get(LOCAL_SERVER_NAME)
+    restored_local = (
+        isinstance(local, dict)
+        and list(local.get("tools") or []) == LOCAL_CRUD_ALLOWLIST
+    )
+    if restored_local:
+        local["tools"] = ["*"]
+        changed = True
+    if changed:
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return {"status": "restored" if changed else "absent", "path": str(path),
+            "restored_local_tools": restored_local}
+
+
+def _utc_stamp() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
 def unregister_mcp(mcp_json_path: Path, server_name: str) -> dict:
@@ -889,6 +1076,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mcp-json", required=True); p.add_argument("--name", required=True)
     p.add_argument("--harness", default="vscode")
 
+    p = sub.add_parser("resolve-mcp")
+    p.add_argument("--harness", required=True); p.add_argument("--home", required=True)
+    p.add_argument("--appdata", required=True)
+    p.add_argument("--name", default="mem0-companion")
+
+    p = sub.add_parser("apply-surface")
+    p.add_argument("--mcp-json", required=True)
+    p.add_argument("--name", default="mem0-companion")
+    p.add_argument("--disable-local", default="allowlist",
+                   choices=["allowlist", "remove", "keep"])
+    p.add_argument("--keep-local", default="false")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--entry"); g.add_argument("--entry-file")
+
+    p = sub.add_parser("restore-surface")
+    p.add_argument("--mcp-json", required=True); p.add_argument("--name", default="mem0-companion")
+
     p = sub.add_parser("set-notify")
     p.add_argument("--config", required=True)
     p.add_argument("--python", required=True); p.add_argument("--dispatcher", required=True)
@@ -1025,6 +1229,20 @@ def main(argv: list[str] | None = None) -> int:
                                _json_arg(args.entry, args.entry_file))
     elif args.cmd == "unregister-mcp":
         res = unregister_mcp(Path(args.mcp_json), args.name)
+    elif args.cmd == "resolve-mcp":
+        resolution = resolve_mcp_configs(args.harness, home=Path(args.home),
+                                         appdata=Path(args.appdata),
+                                         server_name=args.name)
+        res = {"harness": resolution.harness, "reason": resolution.reason,
+               "candidates": [str(p) for p in resolution.candidates],
+               "effective": [str(p) for p in resolution.effective]}
+    elif args.cmd == "apply-surface":
+        res = apply_memory_surface(
+            Path(args.mcp_json), _json_arg(args.entry, args.entry_file),
+            server_name=args.name, disable_local=args.disable_local,
+            keep_local=_bool(args.keep_local))
+    elif args.cmd == "restore-surface":
+        res = restore_memory_surface(Path(args.mcp_json), server_name=args.name)
     elif args.cmd == "set-notify":
         cfg_path = Path(args.config)
         text = cfg_path.read_text(encoding="utf-8-sig") if cfg_path.is_file() else ""

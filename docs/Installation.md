@@ -227,10 +227,32 @@ timestamped backup of the config file. A `repo`/`dir`/`mine` value marked
 `user_id` is never touched. Without this switch the installer never changes
 `search_scope`.
 
+### -SingleSurface
+
+`allowlist` (default), `remove`, or `keep`. Provenance integrity makes
+`mem0-companion` the **only** agent-facing memory surface, because a second writer
+creates memories with no session provenance. The policy is applied to every
+effective MCP file in the same edit that registers `mem0-companion`:
+
+| Value | Effect on `mem0-local` |
+|---|---|
+| `allowlist` | Its `tools` become `list_memories`, `update_memory`, `delete_memory` — reads and edits stay, create and search go. Every other key and server is untouched, and the operation is idempotent. |
+| `remove` | The entry is deleted. The file is backed up to `<path>.bak-<UTC>` and the backup path is printed. |
+| `keep` | Nothing; `mem0-local` stays fully enabled. Only for debugging. |
+
+`mem0-local` is never deleted by `allowlist`/`keep`, and uninstall only re-enables
+its write tools when they are exactly the allowlist we wrote.
+
 ### -McpJson
 
-Which MCP config file to register `mem0-companion` in. Default:
-`%APPDATA%\Code\User\mcp.json` (**VS Code**). For the **Copilot CLI**, pass its file:
+Which MCP config file to register `mem0-companion` in. **Leave empty to resolve the
+effective file(s)** (PI-1.6): every candidate that already contains
+`mem0-companion`, otherwise every candidate that exists, otherwise the harness
+default. For **VS Code** the candidates are
+`%USERPROFILE%\.copilot\mcp-config.json` and `%APPDATA%\Code\User\mcp.json`; for the
+**Copilot CLI** only the first applies. The resolved paths and the reason
+(`existing-server` / `existing-file` / `default`) are printed, and **every**
+effective file is written. Pass it only to override the resolution:
 
 ```powershell
 .\scripts\install.ps1 -McpJson "$env:USERPROFILE\.copilot\mcp-config.json"
@@ -246,10 +268,12 @@ not exist**, so a machine that has never configured an MCP server works without 
 Which Copilot hook events to wire: `full`, `medium` (default), or `minimum`. Rendered
 from `adapter\hooks\hooks.json.template` into
 `%USERPROFILE%\.copilot\hooks\mem0-adapter.json` — **exactly one camelCase key per event**
-(`sessionStart`, `userPromptSubmitted`, `agentStop`, `preCompact`, plus the `full` extras).
+(`sessionStart`, `userPromptSubmitted`, `agentStop`, `preCompact`, `sessionEnd`, plus the `full` extras).
 Registering the PascalCase spelling as well makes the harness fire every event **twice**, which is
-why it is never rendered: 2 keys for `minimum`, 4 for `medium`, 8 for `full`. The dispatcher still
-*tolerates* PascalCase payloads (older transcripts, fixtures) but never registers them.
+why it is never rendered: 2 keys for `minimum`, 5 for `medium`, 8 for `full`. `medium` includes
+`sessionEnd` and the `agentStop`/`sessionEnd` hooks get a 6 s timeout so the synchronous
+archive + index pass can finish (PI-3.9). The dispatcher still *tolerates* PascalCase payloads
+(older transcripts, fixtures) but never registers them.
 
 ### -HookPython
 

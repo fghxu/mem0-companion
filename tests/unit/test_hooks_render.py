@@ -25,12 +25,14 @@ from mem0_adapter import install
 DISPATCHER = r"C:\git\mem0-companion\adapter\mem0_adapter\dispatcher.py"
 PY = r"C:\py\python.exe"
 
-MEDIUM_KEYS = {"sessionStart", "userPromptSubmitted", "agentStop", "preCompact"}
+# PI-3.9: medium gained sessionEnd so the archive/index sync runs even when the
+# idle flush timer never fires.
+MEDIUM_KEYS = {"sessionStart", "userPromptSubmitted", "agentStop", "preCompact",
+               "sessionEnd"}
 FULL_KEYS = MEDIUM_KEYS | {
     "postToolUse",
     "subagentStart",
     "subagentStop",
-    "sessionEnd",
 }
 MINIMUM_KEYS = {"sessionStart", "agentStop"}
 PASCAL_KEYS = {
@@ -54,10 +56,10 @@ def commands(obj: dict) -> dict[str, str]:
 # ------------------------------------------------------------------ TC-HST-01
 
 
-def test_hst_01_medium_renders_exactly_four_camel_keys():
+def test_hst_01_medium_renders_exactly_five_camel_keys():
     obj = install.render_hooks(PY, DISPATCHER, coverage="medium")
     assert set(obj["hooks"]) == MEDIUM_KEYS
-    assert len(obj["hooks"]) == 4
+    assert len(obj["hooks"]) == 5
 
 
 # ------------------------------------------------------------------ TC-HST-02
@@ -92,8 +94,10 @@ def test_hst_03_minimum_two_keys_full_eight():
 @pytest.mark.parametrize(
     "coverage,expected",
     [
-        ("minimum", {"sessionStart": 6, "agentStop": 3}),
-        ("medium", {"sessionStart": 6, "userPromptSubmitted": 6, "agentStop": 3, "preCompact": 3}),
+        # PI-3.9: agentStop gets 6 s for the synchronous archive/index pass.
+        ("minimum", {"sessionStart": 6, "agentStop": 6}),
+        ("medium", {"sessionStart": 6, "userPromptSubmitted": 6, "agentStop": 6,
+                    "preCompact": 3, "sessionEnd": 6}),
     ],
 )
 def test_hst_04_timeouts_and_actions(coverage, expected):

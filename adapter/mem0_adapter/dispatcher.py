@@ -185,6 +185,28 @@ def _handle_user_prompt(store, payload, cfg, search_fn, *, dialect: str = "copil
     return recall_output(memories, cfg, dialect=dialect)
 
 
+# ----------------------------------------------------------------- archive sync
+
+
+def _sync_archive_guarded(cfg, store, payload: dict, repo, session_id: str) -> None:
+    """Copy transcript bytes + re-index, swallowing every failure (PI-3.8).
+
+    A hook must still exit 0 when the archive sync fails; the flush worker will
+    retry the same append later because the archive cursor never moved.
+    """
+    if session_id == "unknown-session":
+        return
+    try:
+        from mem0_adapter import archive_sync
+
+        archive_sync.sync_archive_and_index(
+            cfg, session_id=session_id, hook_input=payload,
+            store=store, repo=repo,
+        )
+    except Exception as exc:  # noqa: BLE001 - containment, never break the agent
+        _log_failure(cfg, exc)
+
+
 # ----------------------------------------------------------------- routing
 
 
@@ -238,6 +260,9 @@ def run(action: str, payload: dict, *, cfg, store=None,
 
         if action == "stop":
             repo, sid = hook_runner.default_record_stop(store, payload)
+            # PI-3.1: the archive/index pass runs before scheduling and before any
+            # LLM work, so the source is searchable the moment the turn ends.
+            _sync_archive_guarded(cfg, store, payload, repo, sid)
             # F5: adapter scheduling — provider validity, not the legacy cloud
             # api_key(); same ordering and kill switch as the vendored core.
             autoschedule.schedule_after_stop(cfg, store, payload, repo, sid)
@@ -259,6 +284,11 @@ def run(action: str, payload: dict, *, cfg, store=None,
             if reason == "session-end":
                 hook_runner.default_record_stop(store, payload)
             repo = store.repo_for_session(session_id, payload.get("cwd"))
+            if reason == "session-end":
+                # PI-3.1: the last chance to archive a session whose idle timer
+                # never fired. Runs before the unflushed-events short-circuit,
+                # which is about evidence, not transcript bytes.
+                _sync_archive_guarded(cfg, store, payload, repo, session_id)
             handoff.reconcile(store)
             if not store.has_unflushed_events(repo.identity, session_id):
                 return None

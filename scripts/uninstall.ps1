@@ -40,6 +40,24 @@ function Resolve-HarnessTargets($h) {
     return ($out | ConvertFrom-Json)
 }
 
+function Resolve-McpConfigs($h) {
+    # V-PI-08: uninstall must clean every file the install could have written, not
+    # only the harness default. Resolving only harness-targets left
+    # ~/.copilot/mcp-config.json modified on a machine where that is the live file.
+    $cmdArgs = @('-m','mem0_adapter.install','resolve-mcp','--harness',$h,
+                 '--home',$env:USERPROFILE,'--appdata',$env:APPDATA,
+                 '--name','mem0-companion')
+    $out = (& $VenvPy @cmdArgs) | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "adapter command failed: $($cmdArgs -join ' ')" }
+    return ($out | ConvertFrom-Json)
+}
+
+function Invoke-AdapterJson($cmdArgs) {
+    $out = (& $VenvPy @cmdArgs) | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "adapter command failed: $($cmdArgs -join ' ')" }
+    return ($out | ConvertFrom-Json)
+}
+
 if ($WhatIf) { Write-Host "[WhatIf] would remove hooks/MCP entries for: $($Harnesses -join ', '); bridge task"; exit 0 }
 
 $absent = Join-Path $env:TEMP 'mem0-adapter-absent.json'
@@ -53,11 +71,31 @@ $seenMcp = @{}
 foreach ($h in $Harnesses) {
     $t = Resolve-HarnessTargets $h
     $dd = Get-HarnessDataDir $h
+
+    # 1. Memory surface: remove our entry and re-enable mem0-local's tools only
+    #    when they are exactly the allowlist we wrote (PI-1.5). vscode/copilot-cli
+    #    share the candidate set, so clean each file once.
+    if ($h -in @('vscode','copilot-cli')) {
+        $files = if ($McpJson) { @($McpJson) } else { @((Resolve-McpConfigs $h).effective) }
+        foreach ($f in $files) {
+            $key = [string]$f
+            if ($seenMcp.ContainsKey($key)) { continue }
+            $seenMcp[$key] = $true
+            $r = Invoke-AdapterJson @('-m','mem0_adapter.install','restore-surface',
+                                      '--mcp-json',$key,'--name','mem0-companion')
+            Write-Host "MCP surface [$h] ${key}: $($r.status), mem0-local tools restored=$($r.restored_local_tools)"
+        }
+    }
+
+    # 2. Hooks, Claude block, Codex notify, and the data-dir bookkeeping. The MCP
+    #    entry is already gone from step 1 for JSON hosts, so pass the scratch file.
     $cmdArgs = @('-m','mem0_adapter.install','uninstall','--name','mem0-companion',
                  '--data-dir',$dd,'--purge-data',([string][bool]$PurgeData))
     if ($t.hooks) { $cmdArgs += @('--hooks-file', [string]$t.hooks) }
     else          { $cmdArgs += @('--hooks-file', $absent) }
-    if ($t.mcp -and -not $seenMcp.ContainsKey([string]$t.mcp)) {
+    if ($h -in @('vscode','copilot-cli')) {
+        $cmdArgs += @('--mcp-json', $absent)
+    } elseif ($t.mcp -and -not $seenMcp.ContainsKey([string]$t.mcp)) {
         $cmdArgs += @('--mcp-json', [string]$t.mcp)
         $seenMcp[[string]$t.mcp] = $true
     } else {

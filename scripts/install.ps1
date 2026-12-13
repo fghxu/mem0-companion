@@ -42,6 +42,11 @@ param(
     # "global", with a timestamped backup. User-marked scopes and user_id are never
     # touched. Without this switch the installer never changes search_scope.
     [switch]$UpgradeScope,
+    # Single memory surface policy for the second memory server (PI-1). 'allowlist'
+    # (default) keeps mem0-local's read/edit tools but removes its create/search
+    # tools; 'remove' deletes the mem0-local entry (backed up); 'keep' leaves it
+    # fully enabled. mem0-local is never deleted by 'allowlist' or 'keep'.
+    [ValidateSet('allowlist','remove','keep')][string]$SingleSurface = 'allowlist',
     [switch]$RegisterTask,
     [switch]$Force,
     [switch]$WhatIf
@@ -100,6 +105,14 @@ function Resolve-HarnessTargets($h) {
     # Single source of truth for per-harness paths: install.py harness-targets.
     return Invoke-AdapterJson @('-m','mem0_adapter.install','harness-targets',
         '--harness',$h,'--home',$env:USERPROFILE,'--appdata',$env:APPDATA)
+}
+
+function Resolve-McpConfigs($h) {
+    # Which MCP file(s) the host actually reads (G-5 / PI-1.6). harness-targets
+    # alone can name a file the running host never loads.
+    return Invoke-AdapterJson @('-m','mem0_adapter.install','resolve-mcp',
+        '--harness',$h,'--home',$env:USERPROFILE,'--appdata',$env:APPDATA,
+        '--name','mem0-companion')
 }
 
 Write-Host "== Mem0 Companion install (harness=$Harness) =="
@@ -192,6 +205,25 @@ if ($McpJson) {
     }
 }
 
+# Effective MCP file(s) per harness (PI-1.6). vscode/copilot-cli resolve every
+# candidate the host might read and we write each one; other harnesses keep their
+# single target (.claude.json / config.toml).
+$McpFiles = @{}
+foreach ($h in $Harnesses) {
+    if ($h -in @('vscode','copilot-cli')) {
+        if ($McpJson) { $McpFiles[$h] = @($McpJson) }
+        else {
+            $r = Resolve-McpConfigs $h
+            Write-Host "[$h] MCP config reason=$($r.reason): $($r.effective -join ', ')"
+            $McpFiles[$h] = @($r.effective)
+        }
+    } elseif ($Targets[$h].PSObject.Properties.Name -contains 'mcp' -and $Targets[$h].mcp) {
+        $McpFiles[$h] = @([string]$Targets[$h].mcp)
+    } else {
+        $McpFiles[$h] = @()
+    }
+}
+
 if ($WhatIf) {
     # Print the concrete targets, not just the step names, so the dry run doubles as a
     # check that -DataDir/-McpJson point where the operator thinks they do (TC-INS-09).
@@ -202,7 +234,7 @@ if ($WhatIf) {
         if ($t.hooks)    { Write-Host "[WhatIf] [$h] would render hooks      -> $([string]$t.hooks) (coverage=$HookCoverage, hook-python=$HookPython)" }
         if ($t.settings) { Write-Host "[WhatIf] [$h] would merge hooks block -> $([string]$t.settings)" }
         if ($t.config)   { Write-Host "[WhatIf] [$h] would set notify + MCP  -> $([string]$t.config)" }
-        if ($t.mcp)      { Write-Host "[WhatIf] [$h] would register MCP      -> $([string]$t.mcp) (server mem0-companion)" }
+        if ($McpFiles[$h]) { Write-Host "[WhatIf] [$h] would register MCP      -> $($McpFiles[$h] -join ', ') (server mem0-companion, -SingleSurface $SingleSurface)" }
     }
     if ($UpgradeScope) { Write-Host "[WhatIf] would apply -UpgradeScope (legacy repo -> global, backup first)" }
     if ($RegisterTask) { Write-Host "[WhatIf] would register task      -> mem0-adapter-bridge (logon, Limited)" }
@@ -258,10 +290,16 @@ foreach ($h in $Harnesses) {
     }
     if ($ResolvedPy) { Write-Host "Hook interpreter: $ResolvedPy" }
 
-    # 6. Register MCP server (idempotent, with backup) — JSON hosts only; codex uses
-    #    the [mcp_servers] table written above.
-    if ($t.mcp) {
-        Invoke-AdapterJson @('-m','mem0_adapter.install','register-mcp','--mcp-json',[string]$t.mcp,'--name','mem0-companion','--harness',$h,'--entry-file',$entryFile) | Out-Null
+    # 6. Register the companion as the ONLY memory surface (PI-1.2–1.5) in every
+    #    effective MCP file. JSON hosts only; codex uses the [mcp_servers] table
+    #    written above. apply-surface is idempotent and neutralises mem0-local.
+    foreach ($mcpFile in $McpFiles[$h]) {
+        $surface = Invoke-AdapterJson @('-m','mem0_adapter.install','apply-surface','--mcp-json',[string]$mcpFile,'--name','mem0-companion','--disable-local',$SingleSurface,'--entry-file',$entryFile)
+        Write-Host "MCP surface [$h] ${mcpFile}: $($surface.status), mem0-local=$($surface.disabled_local)"
+        if ($surface.disabled_local -eq 'removed') {
+            Write-Host "  mem0-local removed; backup: $($surface.backups -join ', ')"
+            Write-Host "  WARNING: memory_list/update/delete now come from mem0-companion only."
+        }
     }
 
     # 6b. Optional scope upgrade (DESIGN §3 policy; never touches user_id).
