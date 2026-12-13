@@ -2,6 +2,26 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
+## 2026-12-13 — Phase 5 (installer/backfill/docs) GREEN — release code-complete
+
+**Done:** harness-aware `install.py` verbs + dispatcher `notify` action (`1598be5`);
+`install.ps1`/`uninstall.ps1` `-Harness`/`-HooksFile`/`-UpgradeScope` + uninstall
+settings/config-toml seams + `harness-targets` + `--plugin-data-dir` data-dir routing
+(`3618ec2`); `backfill --source claude|codex` with parser-derived source_agent
+(`e392342`); User-Manual capability matrix + TEST-PLAN TC-BKF-11…15 (`0cefd29`).
+V-01/V-02/V-08 verified from installed hosts; V-03/V-04 stay OPEN (claude/codex resume
+unverified — not in `scoping.VERIFIED_RESUME_HOSTS`). No migration, no `user_id` change.
+
+**Tests:** full unit + integration + smoke + fault + perf + net-audit + eval gates green
+(`sync_core --check` OK). Known flakes only: `test_two_writers_no_interleaving`
+(timing; 4/4 pass in isolation), S503/S506 combined-run ordering.
+
+**Next action:** operator manual steps — TC-ACT-01/02/03/05/06/07 + TC-ACT-04 in the live
+VS Code host, TC-HAR-09/10 via `install.ps1 -Harness claude-code` / `-Harness codex`
+(then `-UpgradeScope` if the legacy `repo` default should be upgraded).
+
+---
+
 ## 2026-12-12 — Direction change: universal memory (next work)
 
 **Authority for the next work:** `docs\UNIVERSAL-MEMORY-SPEC.md` +
