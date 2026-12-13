@@ -1,6 +1,6 @@
 # Mem0 VS Code Copilot Adapter — TDD Test Plan
 
-Companion to [SPEC.md](./SPEC.md) and [DESIGN.md](./DESIGN.md). **197 test cases** across 23 categories.
+Companion to [SPEC.md](./SPEC.md) and [DESIGN.md](./DESIGN.md). **202 test cases** across 23 categories.
 Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `smoke` (end-to-end via fake hook payloads) · `fault` · `perf` · `eval` · `install` · `security`.
 
 > **2026-12-12 — Universal-memory update (revision 3 after reviews).** The
@@ -11,6 +11,17 @@ Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `
 > the default-scope test**. The identity rule now means the configured
 > `user_id` in Phase 0 (the optional Phase 2 target is `default`); tests still
 > use scratch identities so they never write to the real identity.
+>
+> **2026-12-13 — Phase 5 addendum (harness install/backfill).** New cases:
+> **TC-BKF-11…15** (§18) cover `backfill --source claude|codex` discovery, import
+> provenance, and CLI choices. Harness-aware install/uninstall is covered by
+> `tests/unit/test_install_harnesses.py` (Claude settings-block merge/removal,
+> Codex notify/MCP TOML policy incl. foreign-notify refusal, `harness-targets`,
+> data-dir routing, duplicate-engine detection, scope-upgrade policy) plus the
+> dispatcher `notify` action and `--plugin-data-dir` tests
+> (`tests/unit/test_dispatcher.py::test_dis_15/16/17`). The real-script driver
+> gates (TC-INS-06/07/09) now lint the `-Harness`/`-HooksFile`/`-UpgradeScope`
+> parameters and run `install.ps1 -WhatIf` end to end.
 >
 > **2026-12-12 revision 3 (latest review).** The Phase 0 gate is scope-only:
 > **TC-UNI-01…14** plus **TC-ACT-01/02/03/05/06/07**. **TC-ACT-04** (reopen
@@ -293,6 +304,11 @@ Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `
 | TC-BKF-08 | Failure isolation | fault | One corrupt session → skipped + recorded; run completes others |
 | TC-BKF-09 | Bundle import | integration | Fixture bundle w/ manifest.json → sessions imported under bundle's machine_id, composite keys distinct |
 | TC-BKF-10 | --dry-run | smoke | Lists sessions, adds nothing (LLM call count 0) |
+| TC-BKF-11 | Discovery claude | unit | `--source claude` lists `~/.claude/projects/<slug>/*.jsonl` (fixture root), parser `claude-code-jsonl`, start peeked |
+| TC-BKF-12 | Discovery codex | unit | `--source codex` lists `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, parser `codex-jsonl`, session id peeked from first line |
+| TC-BKF-13 | Claude import provenance | unit | Registry row: `host=claude-code`, `source_agent=claude-code`, `origin=backfill` |
+| TC-BKF-14 | Codex import provenance | unit | Registry row: `host=codex`, `source_agent=codex`, `origin=backfill` |
+| TC-BKF-15 | CLI source choices | unit | `--source` accepts `claude`/`codex`, rejects unknown values |
 
 ## 19. Fault drills — TC-FLT-*
 
@@ -360,4 +376,4 @@ Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `
 | Stage 2 — mini-eval | + TC-EVL-01..03, TC-DDP-01, TC-REC-01..10 |
 | Stage 3 — full eval | + TC-BKF-* (33+144 run), TC-EVL-04..06, TC-DDP-* |
 
-**Count: 197 cases.** Every case is written test-first (TDD workflow rules §0); integration cases run against the real local stack in scratch scopes only.
+**Count: 202 cases** (197 + TC-BKF-11…15). Every case is written test-first (TDD workflow rules §0); integration cases run against the real local stack in scratch scopes only.

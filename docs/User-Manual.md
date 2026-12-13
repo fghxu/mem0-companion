@@ -1,13 +1,28 @@
 # Mem0 VS Code Copilot Adapter — User & Support Manual
 
-> **2026-12-12 — Universal-memory update in progress (revision 3 after reviews).**
-> Phase 0 changes **scope only**: default `search_scope="global"` with the
-> configured `user_id`; no memory rewrite and no `user_id` change. Project and
-> workspace are ranking + provenance. Identity unification to `default` is an
-> optional Phase 2, not a prerequisite. Authoritative documents:
-> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md),
+> **2026-12-13 — Universal-memory release (revision 3 after reviews).**
+> Scope default is `search_scope="global"` with the configured `user_id`; no memory
+> rewrite and no `user_id` change. Project and workspace are ranking + provenance.
+> Identity unification to `default` is an optional Phase 2 (`migrate.py`), never a
+> prerequisite. Capture + recall now cover **four hosts** — VS Code, Copilot CLI,
+> Claude Code, and Codex — via `install.ps1 -Harness` (§3.1). Authoritative
+> documents: [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md),
 > [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md), and the
 > [review response](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md).
+
+### Capability matrix (per host)
+
+| Host | Automatic capture | MCP recall | Backfill | Reopen |
+|---|---|---|---|---|
+| **VS Code Copilot** | ✅ hooks (`agentStop`/`preCompact`) | ✅ `mcp.json` | ✅ `--source sessions` / `chatsessions` | ✅ verified `copilot --resume <id>` |
+| **Copilot CLI** | ✅ same hooks file | ✅ `mcp-config.json` | ✅ same roots | ✅ verified `copilot --resume <id>` |
+| **Claude Code** | ✅ `settings.json` hooks (full transcript) | ✅ `.claude.json` | ✅ `--source claude` | ⚠️ command offered, **unverified** (`claude --resume <id>`) |
+| **Codex** | ⚠️ `notify` — **message-only** (the turn's two messages, not the transcript) | ✅ `config.toml` `[mcp_servers]` | ✅ `--source codex` | ⚠️ command offered, **unverified** (`codex resume <id>`) |
+
+"Unverified" reopen means `conversation_open` still returns the archive Markdown (the
+guaranteed path) and names the recorded host + command, but the adapter has not
+confirmed the host actually resumes that id — see §4.3 and the TEST-PLAN TC-HAR-09/10
+checklist.
 
 *Written 2026-12-08. For end users first, then a support/admin reference. If you only
 want the dependency answer, jump to [§9](#9-does-it-depend-on-the-mem0-code-do-i-need-the-repo-on-the-target-pc).*
@@ -80,6 +95,29 @@ Re-running `install.ps1` is safe and idempotent: the hooks file is only overwrit
 kept), and `config.json` is **merged** — keys you added by hand (`stack_topology`, a tuned
 `top_k`) survive an upgrade.
 
+### 3.1 Installing for Claude Code / Codex
+
+Same installer, different harness (full parameter reference:
+[Installation.md](./Installation.md)):
+
+```powershell
+.\scripts\install.ps1 -Harness claude-code    # hooks block in ~/.claude/settings.json
+.\scripts\install.ps1 -Harness codex          # notify + mcp_servers in ~/.codex/config.toml
+.\scripts\install.ps1 -Harness all            # every host at once
+```
+
+Each harness gets its own data dir (`%USERPROFILE%\.mem0\claude-code-plugin`,
+`codex-plugin`) and its own `config.json`, so scopes/top-k can differ per host while the
+`user_id` stays the same — memories are shared across hosts by identity, not per host.
+Preflight probes `claude --version` / `codex --version`; a missing binary skips that
+harness unless `-Force`. Foreign hooks/servers are never touched, and a second mem0
+capture engine registered for the same host produces a duplicate-engine warning.
+`uninstall.ps1 -Harness <name>` removes exactly what that install wrote.
+
+Codex capture is **message-only** by design: Codex's `notify` hook delivers just the
+turn's user prompt + final assistant message, so Codex sessions are archived with
+`provenance_quality="message-only"` and never claim full-transcript fidelity.
+
 **Installing on a different PC?** Read
 [Installation.md → Installing on a second machine](./Installation.md#installing-on-a-second-machine)
 first. Four things differ per machine — the stack path (`-Mem0Install`), the memory factory
@@ -115,6 +153,12 @@ Ask the agent to use the `mem0-companion` tools, or use them from any MCP client
 `conversation_open` is the **guaranteed** reopen path — it renders from the archive, so it
 works even when VS Code's own session store has been pruned.
 
+Reopen status is honest per host (§1 capability matrix): for `vscode`/`copilot-cli` the
+`copilot --resume <id>` command is verified; for `claude-code`/`codex` the tool reports
+the recorded host and the command shape (`claude --resume <id>`, `codex resume <id>`)
+marked **unverified** — it never fabricates a command or a path for a session the
+registry doesn't have.
+
 ### 4.4 Importing your history (backfill)
 To teach the adapter about sessions that predate the install:
 
@@ -127,9 +171,20 @@ $Py = "C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe"
 # then actually run (the CLI refuses to write without --yes)
 & $Py -m mem0_adapter backfill --source sessions --yes
 ```
-`--source` is one of `sessions` (current Copilot session-state), `chatsessions` (older
-`workspaceStorage/*/chatSessions`), or `bundle` (an exported bundle). `--limit N` caps the
-run; it resumes from its checkpoint by default (`--no-resume` to start over).
+`--source` is one of:
+
+| Source | Root scanned | Parser / identity |
+|---|---|---|
+| `sessions` | `%USERPROFILE%\.copilot\session-state` | `copilot-events` / `copilot-harness` |
+| `chatsessions` | `%APPDATA%\Code\User\workspaceStorage\*\chatSessions` | `local-chatsessions` / `local-harness` |
+| `claude` | `%USERPROFILE%\.claude\projects\<slug>\*.jsonl` | `claude-code-jsonl` / `claude-code` |
+| `codex` | `%USERPROFILE%\.codex\sessions\YYYY\MM\DD\rollout-*.jsonl` | `codex-jsonl` / `codex` |
+| `bundle` | `--path D` (manifest + verbatim transcripts) | per manifest, imported under the **source** machine id |
+
+`--limit N` caps the run; it resumes from its checkpoint by default (`--no-resume` to
+start over). Sessions are imported oldest-first so the store sees history in order, and
+each row keeps its harness identity (`host`, `source_agent`) — backfill never changes
+`user_id`.
 
 ### 4.5 A reusable prompt button (optional)
 Drop this in `%APPDATA%\Code\User\prompts\recall.prompt.md`:
@@ -145,10 +200,10 @@ Drop this in `%APPDATA%\Code\User\prompts\recall.prompt.md`:
 |---|---|
 | Product code | `C:\git\mem0-companion\adapter\` |
 | Installers | `C:\git\mem0-companion\scripts\install.ps1`, `uninstall.ps1` |
-| **Adapter config** | **`%USERPROFILE%\.mem0\vscode-copilot-plugin\config.json`** |
-| All state/data | `%USERPROFILE%\.mem0\vscode-copilot-plugin\` |
-| Hooks wiring | `%USERPROFILE%\.copilot\hooks\mem0-adapter.json` |
-| MCP registration | `%APPDATA%\Code\User\mcp.json` |
+| **Adapter config** | **`%USERPROFILE%\.mem0\vscode-copilot-plugin\config.json`** (Claude Code: `claude-code-plugin\`, Codex: `codex-plugin\`) |
+| All state/data | `%USERPROFILE%\.mem0\vscode-copilot-plugin\` (one dir per harness, same layout) |
+| Hooks wiring | `%USERPROFILE%\.copilot\hooks\mem0-adapter.json` (Claude Code: managed block in `~\.claude\settings.json`; Codex: `notify` in `~\.codex\config.toml`) |
+| MCP registration | `%APPDATA%\Code\User\mcp.json` (Claude Code: `~\.claude.json`; Codex: `[mcp_servers.*]` in `~\.codex\config.toml`) |
 | Stack config (not ours) | `C:\git\ad-hoc\mem0-install\config.json` |
 
 ---
@@ -177,7 +232,9 @@ never dropped. A corrupt file falls back to defaults rather than crashing a hook
 | `user_id` | OS username, lower-cased | memory identity scope. **Never** chosen by the model |
 | `hook_coverage` | `medium` | `minimum` (sessionStart+agentStop) / `medium` (+userPromptSubmitted, preCompact) / `full` (+PostToolUse, subagents, sessionEnd) |
 | `copilot_memory` | `enabled` | master switch for the adapter's memory behaviour |
-| `search_scope` | `repo` | `repo` (this project + yours) / `dir` / `mine` (everything of yours) |
+| `search_scope` | `global` | `global` (everything of yours — the default) / `repo` (this project + yours) / `dir` (this workspace folder) / `mine` (deprecated alias of `global`). `repo`/`dir` degrade to `global` when the project or directory can't be resolved |
+| `search_scope_source` | `default` | `default` or `user`. A `"repo"` written by an old installer (no source key) is preserved and warned about; `install.ps1 -UpgradeScope` upgrades exactly those. Never set this by hand unless you mean it |
+| `host` | `vscode` | written by the installer per harness (`vscode`/`copilot-cli`/`claude-code`/`codex`); shown by `conversation_open` reopen status |
 | `top_k` | `5` | how many memories are injected |
 | `max_context_chars` | `4000` | cap on injected recall text |
 | `min_query_chars` | `20` | prompts shorter than this don't trigger a search |
