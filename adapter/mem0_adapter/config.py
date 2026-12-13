@@ -123,6 +123,17 @@ DEFAULTS: dict[str, Any] = {
     },
     "backfill": {"batch_size": 1, "llm_concurrency": 1},
     "eval": {"question_files": ["mini.jsonl", "full-50.jsonl"]},
+    # PI-2 (PROVENANCE-INTEGRITY-DESIGN §9): session correlation for MCP writes.
+    # Max age of an evidence-store session still considered "active".
+    "memory_session_window_seconds": 900,
+    # Two cwd matches inside this window make the match ambiguous (confidence low).
+    "memory_ambiguity_seconds": 5,
+    # Prefix of the synthetic session id used when no evidence session is active.
+    "memory_manual_session_prefix": "manual-",
+    # PI-3: master switch for the synchronous stop-time archive/index sync.
+    "archive_sync_enabled": True,
+    # Above this archive size the sync skips the full FTS re-index (indexed=false).
+    "archive_sync_index_max_bytes": 33554432,
     "machine_id": "",  # resolved from the registry `machines` row on first use
     # Harness identity stamped on live-captured sessions (F7, S714). Backfill keeps
     # the parser-derived value; this key only governs the live capture path.
@@ -321,9 +332,21 @@ def _validate(raw: Mapping[str, Any]) -> None:
             raise ConfigError(f"config: {key} must be a boolean")
     if not str(raw.get("mcp_log_dir") or "").strip():
         raise ConfigError("config: mcp_log_dir must be a non-empty path")
-    for key in ("warm_bridge", "bridge_fallback"):
+    for key in ("warm_bridge", "bridge_fallback", "archive_sync_enabled"):
         if not isinstance(raw.get(key), bool):
             raise ConfigError(f"config: {key}={raw.get(key)!r} is invalid; expected a boolean")
+    # PI-2/PI-3 knobs (PROVENANCE-INTEGRITY-DESIGN §9).
+    window = raw.get("memory_session_window_seconds")
+    if isinstance(window, bool) or not isinstance(window, int) or window < 60:
+        raise ConfigError(
+            "config: memory_session_window_seconds must be an integer >= 60"
+        )
+    for key in ("memory_ambiguity_seconds", "archive_sync_index_max_bytes"):
+        val = raw.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ConfigError(f"config: {key}={val!r} is invalid; expected a non-negative integer")
+    if not str(raw.get("memory_manual_session_prefix") or "").strip():
+        raise ConfigError("config: memory_manual_session_prefix must be a non-empty string")
     _validate_llm(raw.get("llm"))
 
 
