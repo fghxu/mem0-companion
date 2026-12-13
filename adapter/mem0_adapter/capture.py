@@ -91,6 +91,20 @@ def live_source_agent(cfg) -> str:
     return str(getattr(cfg, "source_agent", "") or "").strip() or "vscode-copilot"
 
 
+def resolve_host(cfg, parsed) -> str:
+    """Host recorded for a captured session.
+
+    A parser that can sniff the host (e.g. codex) wins, but ``"unknown"`` is a
+    placeholder meaning "the parser could not tell", not a fact — so it must not
+    shadow the real host from config. Falling back to ``cfg.host`` keeps reopen
+    able to offer a verified resume command for freshly captured sessions.
+    """
+    parsed_host = str(getattr(parsed, "host", "") or "").strip()
+    if parsed_host and parsed_host != "unknown":
+        return parsed_host
+    return str(getattr(cfg, "host", "") or "").strip() or "unknown"
+
+
 # ----------------------------------------------------------------- transcript location
 
 
@@ -120,7 +134,7 @@ def resolve_transcript(cfg, session_id: str, hook_input: dict | None,
 def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -> dict[str, Any]:
     md: dict[str, Any] = {
         "source_agent": row.get("source_agent") or live_source_agent(cfg),
-        "host": parsed.host or getattr(cfg, "host", "") or "unknown",
+        "host": resolve_host(cfg, parsed),
         "session_id": row["session_id"],
         "workspace_path": parsed.workspace_path,
         "project_id": getattr(repo, "project_id", None) if repo else None,
@@ -263,7 +277,7 @@ def capture_session(
                 {
                     "origin": origin,
                     "source_agent": live_source_agent(cfg),
-                    "host": parsed.host,
+                    "host": resolve_host(cfg, parsed),
                     "parser": parsed.parser,
                     "parser_version": parsed.parser_version,
                     "workspace_path": parsed.workspace_path,
@@ -454,7 +468,7 @@ def _capture_message_only(cfg, registry, row, session_id, reason, repo, store,
             {
                 "origin": "live",
                 "source_agent": live_source_agent(cfg),
-                "host": parsed.host,
+                "host": resolve_host(cfg, parsed),
                 "parser": parsed.parser,
                 "parser_version": parsed.parser_version,
                 "workspace_path": parsed.workspace_path,

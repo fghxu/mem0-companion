@@ -13,6 +13,17 @@ from typing import Any
 from mem0_adapter import scoping
 
 
+def _archive_exists(archive_path: str) -> bool:
+    """True when the stored archive is a real file, or a capture directory that
+    actually holds an events transcript. Live capture stores archive_path as a
+    directory (archive/<machine>/<session>/events.jsonl), so a bare directory
+    check is not enough — require the transcript inside it."""
+    path = Path(archive_path)
+    if path.is_file():
+        return True
+    return path.is_dir() and (path / "events.jsonl").is_file()
+
+
 def status_for(meta: dict, registry: Any = None) -> dict[str, Any]:
     """Return {source_harness, provenance_quality, reopenable, reopen_command,
     archive_path, reopen_reason} for one memory payload."""
@@ -27,7 +38,7 @@ def status_for(meta: dict, registry: Any = None) -> dict[str, Any]:
         if (registry and session_id) else None
     )
     archive_path = (session or {}).get("archive_path") if session else None
-    if archive_path and not Path(archive_path).is_file():
+    if archive_path and not _archive_exists(archive_path):
         archive_path = None
     # A verified host is not enough: require a specific session row as evidence
     # that the session exists before offering a resume command.

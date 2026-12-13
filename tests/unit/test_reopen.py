@@ -130,6 +130,54 @@ def test_reopen_08_provenance_quality_defaults_are_explicit(reopen):
     assert without_session["provenance_quality"] == "none"
 
 
+def test_reopen_10_archive_directory_with_events_is_reopenable(reopen, tmp_path):
+    # Live capture stores archive_path as a DIRECTORY (archive/<machine>/<sid>/)
+    # holding events.jsonl — the real shape from capture_session, not a file.
+    archive = tmp_path / "e1b187d0"
+    archive.mkdir()
+    (archive / "events.jsonl").write_text("{}", encoding="utf-8")
+    (archive / "meta.json").write_text("{}", encoding="utf-8")
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(archive),
+        }
+    })
+    status = reopen.status_for(_meta(), registry)
+    assert status["reopenable"] is True
+    assert status["archive_path"] == str(archive)
+    assert status["reopen_command"] == "copilot --resume sess-1"
+
+
+def test_reopen_11_empty_archive_directory_is_not_reopenable(reopen, tmp_path):
+    archive = tmp_path / "empty-sess"
+    archive.mkdir()
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(archive),
+        }
+    })
+    status = reopen.status_for(_meta(), registry)
+    # An empty capture directory is not an archive, so no path is returned.
+    # The verified host + session row can still offer a resume command.
+    assert status["archive_path"] is None
+
+
+def test_reopen_12_empty_archive_directory_unknown_host_not_reopenable(reopen, tmp_path):
+    archive = tmp_path / "empty-sess-2"
+    archive.mkdir()
+    registry = Registry({
+        ("machine-1", "sess-1"): {
+            "session_id": "sess-1",
+            "archive_path": str(archive),
+        }
+    })
+    status = reopen.status_for(_meta(host="unknown"), registry)
+    assert status["reopenable"] is False
+    assert status["archive_path"] is None
+
+
 def test_reopen_09_message_only_archive_is_labelled_partial(reopen, tmp_path):
     archive = tmp_path / "messages.jsonl"
     archive.write_text("{}", encoding="utf-8")

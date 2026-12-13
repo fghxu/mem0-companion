@@ -137,6 +137,44 @@ def test_build_metadata_uses_parsed_host_and_provenance_quality():
     assert metadata["provenance_quality"] == "message-only"
 
 
+def test_unknown_parsed_host_falls_back_to_config_host():
+    # The live VS Code parser reports host="unknown" (it cannot sniff the host
+    # from the event stream). "unknown" is a placeholder, not a fact, so it
+    # must not shadow the real host from config — otherwise reopen can never
+    # offer a verified resume command for freshly captured VS Code sessions.
+    from mem0_adapter import capture
+
+    cfg = SimpleNamespace(
+        machine_id="machine-1",
+        source_agent="vscode-copilot",
+        host="vscode",
+    )
+    repo = SimpleNamespace(
+        project_id="proj-1",
+        root="C:/git/demo",
+        identity="https://github.com/example/demo",
+        branch="main",
+        head_sha="abc123",
+        directory="",
+    )
+    row = {
+        "session_id": "vscode-sess-1",
+        "origin": "live",
+        "parser_version": "1",
+        "source_agent": "vscode-copilot",
+    }
+    parsed = SimpleNamespace(
+        host="unknown",
+        workspace_path=None,
+        session_start="2026-12-13T03:12:00Z",
+        provenance_quality="full",
+    )
+
+    metadata = capture.build_metadata(cfg, repo, row, parsed, (0, 1))
+
+    assert metadata["host"] == "vscode"
+
+
 def test_parser_registry_exposes_claude_and_codex_formats():
     from mem0_adapter import parsers
 
