@@ -544,3 +544,118 @@ PS> .\.venv\Scripts\python.exe -m pytest tests\unit\test_install_driver_contract
 | `pre-tool-hook.json`, `mcp.json` | byte-identical (SHA256 verified) |
 
 **Nothing was pushed to origin and nothing was committed** — per your instruction the commit is yours.
+
+---
+
+## L. 2026-12-11 — Qdrant Web UI (`/dashboard`) enabled from `bin\static`
+
+Request: serve the bundled Qdrant Web UI the user placed at
+`C:\git\ad-hoc\mem0-install\bin\static\index.html`.
+
+### L.1 Diagnosis (measured, not inferred)
+
+| Step | Command | Response |
+|---|---|---|
+| L1 | `Invoke-WebRequest http://127.0.0.1:6333/dashboard` | `404 Not Found` (before the change) |
+| L2 | `Invoke-RestMethod http://127.0.0.1:6333/` | `{"title":"qdrant - vector search engine","version":"1.20.3",...}` |
+| L3 | `Get-ScheduledTask QdrantServer` → `Actions[0]` | `Execute=C:\git\ad-hoc\mem0-install\bin\qdrant.exe`, `Arguments=--config-path "C:\git\ad-hoc\mem0-install\config\config.yaml"`, `WorkingDirectory=C:\git\ad-hoc\mem0-install` |
+| L4 | read `config/config.yaml` | only `log_level` + absolute `storage.storage_path` / `snapshots_path` — **no `service:` section** |
+
+Cause, from the Qdrant 1.20.3 source (`src/actix/web_ui.rs`):
+
+```rust
+const DEFAULT_STATIC_DIR: &str = "./static";
+pub const WEB_UI_PATH: &str = "/dashboard";
+let web_ui_enabled = settings.service.enable_static_content.unwrap_or(true);
+let static_folder = settings.service.static_content_dir.clone()
+    .unwrap_or_else(|| DEFAULT_STATIC_DIR.to_string());
+if !static_folder_path.exists() || !static_folder_path.is_dir() {
+    log::warn!("Static content folder for Web UI '{}' does not exist", ...);  // -> no route -> 404
+```
+
+`static_content_dir` defaults to `./static`, **relative to the process working directory**
+(`C:\git\ad-hoc\mem0-install`), but the UI lives in `bin\static`. Qdrant logged the warning and
+registered no `/dashboard` route, hence the 404. Field names confirmed in `src/settings.rs`
+(`service.static_content_dir: Option<String>`, `service.enable_static_content: Option<bool>`).
+
+### L.2 Data-safety pre-flight (per the 2026-12-10 incident rules)
+
+| Step | Command | Response |
+|---|---|---|
+| L5 | `(Invoke-RestMethod http://127.0.0.1:6333/collections/mem0).result.points_count` | **11** (before) |
+| L6 | `POST http://127.0.0.1:6333/collections/mem0/snapshots` | `mem0-1452784817225243-2026-12-12-04-31-16-0.snapshot` (1090 MB) |
+| L7 | `Copy-Item config.yaml config.yaml.bak-2026-12-11` | 165 B backup written |
+
+Nothing under `…\data\qdrant-server`, the segment files or the snapshot folder was touched except
+by Qdrant itself while writing the requested snapshot.
+
+### L.3 Change applied
+
+`C:\git\ad-hoc\mem0-install\config\config.yaml` (165 B → 478 B, UTF-8 no BOM, LF):
+
+```yaml
+log_level: INFO
+service:
+  # Serve the bundled Qdrant Web UI at http://127.0.0.1:6333/dashboard.
+  # static_content_dir is relative to the process working directory unless it is
+  # absolute, so pin it to the folder that actually holds the UI.
+  enable_static_content: true
+  static_content_dir: C:/git/ad-hoc/mem0-install/bin/static
+storage:
+  storage_path: C:/git/ad-hoc/mem0-install/data/qdrant-server
+  snapshots_path: C:/git/ad-hoc/mem0-install/data/qdrant-server/snapshots
+```
+
+`storage.*` is byte-identical to before — only the `service:` block is new. No task change was
+needed: the task already passes `--config-path` to this file, so the setting survives reboots.
+
+### L.4 Restart (through the QdrantServer task, never a bare `Start-Process`)
+
+The live process at the time was **not** task-owned: `Get-CimInstance Win32_Process` showed
+`PID 13804`, `ParentProcessId 12000 = WindowsTerminal.exe` (terminal-launched), while the task sat in
+`Ready` with `LastTaskResult 101`. So it was stopped by PID, then the task was used to start:
+
+| Step | Command | Response |
+|---|---|---|
+| L8 | `Stop-Process -Id 13804 -Force` | process gone, port 6333 no longer answering |
+| L9 | `Start-ScheduledTask -TaskName QdrantServer` | task `Running`, `LastTaskResult 267009` (`0x00041301` = still running) |
+| L10 | `Get-CimInstance Win32_Process -Filter "Name='qdrant.exe'"` | `PID 33468`, parent `svchost.exe` (Task Scheduler), `--config-path "C:\git\ad-hoc\mem0-install\config\config.yaml"` |
+| L11 | `Invoke-RestMethod http://127.0.0.1:6333/healthz` | up immediately |
+
+This also repaired the orphan: the store is now served by a task-owned process again.
+
+### L.5 Verification
+
+| Step | Command | Response |
+|---|---|---|
+| L12 | `(Invoke-RestMethod …/collections/mem0).result.points_count` | **11** (after — unchanged) |
+| L13 | `Invoke-WebRequest http://127.0.0.1:6333/dashboard` | `200`, `text/html; charset=utf-8`, `1790` B (= size of `bin\static\index.html`) |
+| L14 | `…/dashboard/` and `…/dashboard/index.html` | `200`, same body |
+| L15 | `…/dashboard/assets/index-B1URyTuE.js` | `200 text/javascript` |
+| L16 | `…/dashboard/assets/index-BG9q9yEd.css` | `200 text/css` |
+| L17 | `…/dashboard/favicon.ico` | `200 image/x-icon` |
+| L18 | `…/dashboard/manifest.json` | `200 application/json` |
+| L19 | `…/dashboard/assets/graph_layout_wasm_bg-BtPUwXsN.wasm` | `200 application/wasm` |
+| L20 | `Invoke-RestMethod …/collections` | `mem0`, `mem0_entities`, `mem0migrations` |
+| L21 | browser → `http://127.0.0.1:6333/dashboard#/collections` | renders; `mem0` shown **GREEN / 11 points**, `Qdrant v1.20.3` |
+
+`index.html` references its assets absolutely as `/dashboard/…`, which matches the
+`web::scope("/dashboard")` mount, so no path rewriting is needed.
+
+**Known benign 404:** the UI requests `/dashboard/cloud/data.json` (a Qdrant Cloud promo tile). That
+file is not part of the self-hosted build and is absent from the `qdrant-web-ui` repo's `public/`
+folder — one console 404, no functional impact.
+
+### L.6 Rollback
+
+```powershell
+Copy-Item C:\git\ad-hoc\mem0-install\config\config.yaml.bak-2026-12-11 `
+          C:\git\ad-hoc\mem0-install\config\config.yaml -Force
+Get-CimInstance Win32_Process -Filter "Name='qdrant.exe'" | Select-Object ProcessId
+Stop-Process -Id <PID from above> -Force
+Start-ScheduledTask -TaskName QdrantServer
+```
+
+Rollback only removes the `/dashboard` route; it cannot lose data, because `storage.*` is untouched
+by this change. Snapshot available if recovery is ever needed:
+`mem0-1452784817225243-2026-12-12-04-31-16-0.snapshot`.

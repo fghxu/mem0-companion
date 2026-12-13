@@ -10,9 +10,17 @@ You are the implementing agent for the **Mem0 VS Code Copilot Adapter**. All pro
 
 | Doc | Role | When to read |
 |---|---|---|
+| `docs\UNIVERSAL-MEMORY-SPEC.md` | **current authority** for identity, scope, recall, MCP, migration, and harness requirements (2026-12-12) | **first**, before any scoping/recall work |
+| `docs\UNIVERSAL-MEMORY-DESIGN.md` | **current authority** for the implementation: `scoping.py`, filters, migration tool, harness adapters, install, change map | with the spec, then per phase |
 | `docs\SPEC.md` | requirements, hard constraints, verified env facts (§5), acceptance gates (§7), decision log (§10) | §5 when you need endpoints/schemas; §7 at the end; an ADR only if tempted to deviate — then don't |
 | `docs\DESIGN.md` | architecture + detailed designs, contracts, schemas | **only the sections named for your current step** (map below) |
-| `docs\TEST-PLAN.md` | 197 TC-* cases + TDD workflow rules | §0 once (first session); then only the current step's category |
+| `docs\TEST-PLAN.md` | 197 TC-* cases + TDD workflow rules; new TC-UNI/TC-MIG/TC-HAR/TC-MCP cases live in the universal spec | §0 once (first session); then only the current step's category |
+
+> **2026-12-12 — direction change.** The universal-memory requirement (single-user
+> `user_id="default"`, global recall by default, project/workspace as ranking +
+> provenance, Codex and Claude Code in scope) **supersedes the scoping clauses of
+> SPEC ADR-009 and DESIGN §5.4/§6.2/§12.1/§14**. Read the two universal-memory
+> documents first. This is a new user decision, not a re-open of the old interview.
 
 If you find a genuine contradiction between docs and reality: append a dated note to the affected doc section and report it. Never rewrite the docs; never improvise a redesign.
 
@@ -21,7 +29,7 @@ If you find a genuine contradiction between docs and reality: append a dated not
 1. **TDD red→green, strictly** (TEST-PLAN §0): failing test first, minimal implementation second, commit per green. A step is done only when its TC-* category is green.
 2. **Never modify tracked files in the upstream fork** `C:\git\github\mem0-oss` — reads, `git log`, and `git checkout` of existing commits are fine; no commits, no edits, ever. Upstream code enters our repo only via `scripts\sync_core.py` (DESIGN §4), which defaults to the fork. Do not use the old clone `C:\git\github\mem0`.
 3. **No cloud, ever.** No non-loopback host in code or tests; `MEM0_TELEMETRY` forced off; TC-NET-* is a gate (static URL audit + network-block round-trip).
-4. **Never pollute real data.** Integration tests use scratch scopes only (`user_id=smoke-test-<run>` or throwaway collection `mem0_test_<run>`), cleaned in teardown. The real `frank` scope and the `mem0-local` MCP registration are read-only.
+4. **Never pollute real data.** Integration tests use scratch scopes only (`user_id=smoke-test-<run>` or throwaway collection `mem0_test_<run>`), cleaned in teardown. The real `default` scope (post-migration; formerly `frank`) and the `mem0-local` MCP registration are read-only.
 5. **Runtime** = `C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe` (Python 3.11, mem0ai 2.2.1, fastembed). Stack endpoints already running: Qdrant `127.0.0.1:6333`, LLM `127.0.0.1:3030/v1` (4-concurrent cap).
 6. **Verify before you claim** — SPEC §9 items V1–V10. Record each result **once** in `PROGRESS.md`; never re-verify; never claim unverified behavior.
 7. **Windows discipline.** PowerShell mangles multi-line and heavily-quoted one-liners — put anything non-trivial in a `.ps1`/`.py` file and run the file.
@@ -40,6 +48,13 @@ If you find a genuine contradiction between docs and reality: append a dated not
 - **Pace:** aim to complete one build step per session (steps 3, 5, and 11 may each take two).
 
 ## Build order & reading map (DESIGN §20)
+
+> **2026-12-12 — current work.** The next development is the universal-memory
+> release, whose build order is
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §12 (P0 identity +
+> scope, P1 migration, P2 recall/MCP, P3 Claude Code, P4 Codex, P5 docs).
+> The table below is the completed historical build order and remains useful for
+> context.
 
 | Step | Build | Read (targeted) | Gate tests |
 |---|---|---|---|

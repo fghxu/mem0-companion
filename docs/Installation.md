@@ -6,6 +6,15 @@ hook file, the data dir + config, the MCP registration, an optional bridge task,
 smoke gate. `scripts\uninstall.ps1` removes exactly what install wrote and never touches
 your data dir unless you pass `-PurgeData`.
 
+> **2026-12-12 — universal-memory upgrade in progress.** The installer will gain
+> `-Harness vscode|copilot-cli|claude-code|codex|all` and a migration step. Until
+> that ships, follow
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §13 (migration
+> runbook) and §10 (per-harness files). Do not upgrade a machine without
+> normalizing `config.json` to `user_id="default"` / `search_scope="global"` —
+> the installer preserves existing keys, so an old `"frank"`/`"repo"` config would
+> stay workspace-scoped.
+
 **Local by default:** Qdrant at `127.0.0.1:6333` and the LLM at `127.0.0.1:3030/v1`.
 There is **no cloud Mem0 and no telemetry, ever** (enforced by static and runtime audits).
 The one optional remote dependency is the **extraction LLM**: on a company PC it may point at an

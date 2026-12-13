@@ -9,6 +9,16 @@
 | **Companion docs** | [DESIGN.md](./DESIGN.md) · [TEST-PLAN.md](./TEST-PLAN.md) · [Installation.md](./Installation.md) |
 | **Source inputs** | Interview (this doc §10) · `D:\downloads\agent_memory_system_requirements.md` · live machine verification (§5) · mem0 monorepo inspection (the fork `C:\git\github\mem0-oss`, `fghxu/mem0`) |
 
+> **2026-12-12 — Universal-memory supersede note.** The user has replaced the
+> original project-scoped read policy with a universal-memory requirement: one
+> single-user identity (`user_id = "default"`), global recall by default, and
+> project/workspace as ranking + provenance only. The authoritative requirements
+> and design are now [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) and
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md). The scoping clauses
+> of **§3.2, §6 (`user_id` / `search_scope`), ADR-009, and §8.1 (Codex/Claude Code
+> are now in scope)** are superseded. The rest of this document remains valid
+> historical context.
+
 ---
 
 ## 1. Purpose & scope
@@ -58,6 +68,11 @@ The adapter targets the **Copilot agent harness** — the same engine and sessio
 - The worker survives VS Code/CLI exit; interrupted work is recovered (stale-handoff recovery, bounded retries).
 
 ### 3.2 Automatic recall (no manual "search")
+
+> **2026-12-12 — superseded.** "Project-scoped first" is replaced by **global
+> recall by default**; project identity only boosts ranking. See
+> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §3–§4.
+
 - On the **first prompt** of a session (≥ 20 chars), the adapter queries the local Mem0 (project-scoped first) and injects up to `top_k` memories as `additionalContext` into the model prompt — once per session, plus later prompts only when they match the on-demand trigger phrases.
 - Recall output **must surface the session ID** of each memory's source conversation and a `copilot --resume <id>` hint.
 - If the stack is unavailable, recall degrades silently and never blocks the chat.
@@ -166,10 +181,10 @@ Precedence: built-in defaults → `config.json` → environment (`PLUGIN_OPTION_
   "dedupe": 0,                         // 0-100 aggressiveness             (ADR-007)
   "dedupe_similarity_threshold": null, // null = derive from `dedupe` band
 
-  "user_id": "",                       // default: OS username lowercased (frank)
+  "user_id": "",                       // superseded 2026-12-12: default is "default"
   "top_k": 5,
   "max_context_chars": 4000,
-  "search_scope": "repo",              // repo | dir | mine (metadata approximations)
+  "search_scope": "repo",              // superseded 2026-12-12: default is "global"
   "min_query_chars": 20,
 
   "on_demand_recall": {
@@ -204,11 +219,21 @@ hook payload matrix (both dialects), recall injection lands, capture round-trip 
 
 **Stage 3 — Full eval (blocking, includes backfill):** 177 backfilled sessions (33 Copilot + 144 Local) + **50 diverse questions** (user decision: 50, not 100). Targets from the source requirements doc, honestly scaled: Recall@5 ≥ 85%, session-ID accuracy ≥ 95%, provenance present in answers, project filtering correct, duplicate rate reported in every `dedupe` mode, model-comparison matrix produced (same questions, `.env` model swap; optional benchmark-only cloud reference under an explicit flag the user controls).
 
+> **2026-12-12 — revised target.** "Project filtering correct" is replaced by
+> "**same-project ranking correct, no project filtering by default**" (the
+> universal-memory direction). See
+> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §3 and §10; the eval must
+> include a cross-workspace question whose answer comes from another project.
+
 ---
 
 ## 8. Out of scope / future work (marked by decision)
 
 1. **Port the local-swap (cloud removal) to the Codex and Claude Code adapters** — same vendored-core pattern; explicitly requested to be recorded in the spec/design docs (2026-12-07). Home for this work: a dedicated branch in the user's fork (`C:\git\github\mem0-oss`, `fghxu/mem0`), kept mergeable with upstream `main` — never on `main` itself.
+   > **2026-12-12 — promoted into scope.** Codex and Claude Code capture/recall are
+   > now part of the universal-memory release. See
+   > [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §8 and the harness
+   > phases in [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §12.
 2. **"Dreaming" project** — semantic consolidation (cluster near-duplicates, merge, tombstone superseded, mark stale/contradicted) and supersession handling; mem0ai 2.2.1 has no UPDATE/DELETE events, so this is our own scheduled pipeline (never assumed to exist in OSS).
 3. **Company-PC bulk import** (phase 2 proper) — import-bundle manifest contract is frozen in phase 1 (ADR-011); the thousands of sessions arrive later through it.
 4. **Local-harness live capture** — Local storage is parsed for backfill; live Local-harness hooks are a phase-2 addition (alias spellings already wired).
@@ -360,6 +385,13 @@ Each entry: context → options with value/downside → decision → consequence
 ---
 
 ### ADR-009 — Identity & project scoping
+
+> **2026-12-12 — superseded.** The single-user product uses one canonical
+> identity, `user_id = "default"`, and global recall by default. `repo`/`dir`
+> become optional narrowing; `mine` is a deprecated alias of `global`. Legacy
+> `app_id`/`agent_id` records are migrated to `user_id = "default"`. The decision
+> below is retained as history; the authoritative decision is
+> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §2 (D-01…D-09).
 
 **Context.** Upstream: two lanes (personal `user_id`, project `agent_id` from git remote hash, `app_id`, `run_id`, scopes repo/dir/mine). The platform splits extracted facts server-side; **OSS has no such split** — one `add()` with both IDs does user-style extraction; emulating the split costs 2× LLM calls per flush against the 4-concurrent cap. All existing local data is `user_id=frank`.
 

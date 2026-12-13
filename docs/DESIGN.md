@@ -3,6 +3,13 @@
 Companion to [SPEC.md](./SPEC.md) (requirements + decision log) and [TEST-PLAN.md](./TEST-PLAN.md) (TDD cases).
 **Goal of this document:** a coding agent can implement the adapter from this document alone, without asking further questions. Where a fact was verified on the machine, it is stated as fact; where it must be verified on day 1, it is listed in SPEC §9 (V1–V10) and repeated here as a `VERIFY:` note.
 
+> **2026-12-12 — Universal-memory supersede note.** The authoritative design for
+> identity, scope, recall output, MCP tools, migration, and the Codex/Claude Code
+> harnesses is now [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md)
+> (requirements: [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md)).
+> The scoping details in **§5.4, §6.2, §12.1, and §14** are superseded; the rest
+> of this document remains valid architecture history.
+
 Conventions: `~` = `C:\Users\Frank`. Python = the mem0-install venv interpreter unless stated otherwise. All paths in code are derived from config, never hardcoded.
 
 ---
@@ -278,6 +285,13 @@ Rules:
 - The EvidenceStore `events` (hook signals) still mark what was *signaled*; the transcript cursor marks what was *extracted*. Both are recorded; only the cursor gates extraction.
 
 ### 5.4 `local_search_memories(store, repo, session_id, query, *, top_k=None, category=None, scope=None, run_id=None, operation="search", timeout=5) -> MemorySearchResult`
+
+> **2026-12-12 — superseded.** The default is now `scope=global`
+> (`filters={"user_id": "default"}`). `repo`/`dir` are opt-in narrowing and match
+> `project_id` or legacy `app_id`/`agent_id`. `mine` is a deprecated alias of
+> `global`. The pseudocode below is retained as history; use
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §2–§4.
+
 Keeps the upstream signature and bookkeeping; the body:
 
 ```python
@@ -371,6 +385,13 @@ Wrap: hook_runner.entry_point / run() (vendored orchestration), stdout captured,
 ```
 
 Recall output contract (printed on stdout, Copilot-harness top-level form; Local-harness form handled by dialect sniffing — `VERIFY: V2/V9`):
+
+> **2026-12-12 — superseded.** Each line now also includes the harness/host and
+> the workspace tail; the footer is harness-aware (`copilot --resume`,
+> `claude --resume`, `codex resume`) and falls back to the archive/MCP path when
+> the host is unknown. See
+> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §7.
+
 ```json
 { "additionalContext": "Mem0 recalled memories from earlier work:\n• <fact>\n  [session 2ad09bbf-… · 2026-12-03 · project pretoolhook]\n• <fact2>\n…\nReopen a source chat: copilot --resume <full-session-id>" }
 ```
@@ -541,6 +562,11 @@ CREATE TABLE sync_log(               -- append-only diagnostics
 
 ### 12.1 Cold path (`recall.py`, `warm_bridge=false`)
 Minimal imports only: `fastembed` (dense encoder + BM25 sparse, same models as the stack), `urllib.request` (Qdrant REST `POST /collections/mem0/points/search` with hybrid prefetch — **mirror `mem0`'s query shape**: dense vector + sparse BM25 vector, filter, `limit`, `score_threshold`), `sqlite3` (evidence store for injected-marking). Never import `mem0`. Steps:
+
+> **2026-12-12 — superseded.** The default filter is `{"user_id": "default"}`;
+> project metadata is not part of the default query. See
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §2/§6.
+
 ```text
 embed(query) → qdrant hybrid search (filters: user_id=frank [+ project metadata])
 → drop threshold < 0.1 → rank (§5.5) → dedupe same-session repeats (keep best per session)
@@ -576,6 +602,13 @@ Duplicate-rate metric (all modes): after each flush, `dup_rate = marked_or_merge
 ---
 
 ## 14. Conversation & memory MCP server (`conversation_mcp.py`)
+
+> **2026-12-12 — superseded/extended.** This server becomes the canonical memory
+> surface for every harness. It gains `memory_search` (server-side identity,
+> `scope=global` default) and `memory_add`; `conversation_search`/`list` accept
+> `machine` (default all machines); every result carries `resume_command`. See
+> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §4.5 and
+> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §7.
 
 Registered in VS Code `mcp.json` as **`mem0-companion`** (alongside the untouched `mem0-local`). stdio MCP (mcp SDK ≥1.9,<2 — same pin as `mem0_mcp.py`). Identity: `user_id` defaults server-side to the machine user (config), never a model-chosen param (same rule as mem0-local).
 

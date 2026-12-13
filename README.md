@@ -3,6 +3,7 @@
 Automatic capture + recall of Copilot sessions into a **local-only** Mem0 stack.
 
 - **End-user + support guide: [docs/User-Manual.md](docs/User-Manual.md)**
+- **Universal memory (current direction): [docs/UNIVERSAL-MEMORY-SPEC.md](docs/UNIVERSAL-MEMORY-SPEC.md) · [docs/UNIVERSAL-MEMORY-DESIGN.md](docs/UNIVERSAL-MEMORY-DESIGN.md)**
 - Install / uninstall: [docs/Installation.md](docs/Installation.md)
 - Requirements & decisions: [docs/SPEC.md](docs/SPEC.md)
 - Architecture: [docs/DESIGN.md](docs/DESIGN.md)

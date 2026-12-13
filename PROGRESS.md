@@ -2,6 +2,24 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
+## 2026-12-12 — Direction change: universal memory (next work)
+
+**Authority for the next work:** `docs\UNIVERSAL-MEMORY-SPEC.md` +
+`docs\UNIVERSAL-MEMORY-DESIGN.md`. They supersede SPEC ADR-009 scoping and
+DESIGN §5.4/§6.2/§12.1/§14.
+
+**What changed:** single-user identity is now `user_id="default"`; default search
+scope is `global`; project/workspace is ranking + provenance only; `repo`/`dir`
+are opt-in narrowing; `mine` is a deprecated alias. Existing companion and
+official-plugin records are migrated to `user_id="default"` (agent-only records
+are included). Codex and Claude Code are now in scope.
+
+**Next action:** implement P0 (identity + scope) exactly as
+`UNIVERSAL-MEMORY-DESIGN.md` §12 says — `scoping.py`, config defaults, local-swap
+filter builder, sync_core patch, TC-UNI-*. Do **not** apply the migration to real
+data without the user; dry-run first.
+
+---
 **Updated:** 2026-12-08 (session 6 — ALL 14 BUILD STEPS COMPLETE + install.ps1 FIXED and RUN)
 **Current step:** 14 COMPLETE (mechanism) — stage-3 eval gate + package CLI (TC-BKF-10, TC-EVL-04) — full suite 288 passed, 1 skipped (the stage-3 gate — needs only `tests/eval/questions/full50.jsonl`; LLM is UP). ALL 8 conformance groups green (install/smoke/net/dedupe/fault/perf/mini/eval).
 **Next step:** NONE for the build plan. **`install.ps1` is fixed and has been RUN on this PC

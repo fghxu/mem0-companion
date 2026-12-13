@@ -3,13 +3,21 @@
 Companion to [SPEC.md](./SPEC.md) and [DESIGN.md](./DESIGN.md). **197 test cases** across 23 categories.
 Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `smoke` (end-to-end via fake hook payloads) · `fault` · `perf` · `eval` · `install` · `security`.
 
+> **2026-12-12 — Universal-memory update.** The authoritative new cases are
+> **TC-UNI-01…10, TC-MIG-01…08, TC-HAR-01…08, TC-MCP-08…11** in
+> [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §11. `TC-SWP-08` remains
+> valid as an explicit `scope=repo` narrowing test; **TC-UNI-06 supersedes it as
+> the default-scope test**. The identity rule now means the canonical
+> `user_id="default"`; tests still use scratch identities so they never write to
+> the real default scope.
+
 ## TDD workflow rules (binding for the implementing agent)
 
 1. **Red before green:** write the failing test first; the commit that makes it green contains the implementation. No test is written after its implementation.
 2. **Never pollute real data:** all integration/eval tests write to a **scratch scope** (`user_id=smoke-test-<run>` or a throwaway Qdrant collection on port 6333 named `mem0_test_<run>`) and delete it in teardown. The real `frank` collection is read-only in tests (except read-only assertions).
 3. **Fixtures:** synthetic transcripts/payloads live in `tests/fixtures/` (hand-built minimal samples derived from the *shapes* verified in SPEC §5; anonymized). Real-session smoke tests that need ground truth use the 33-session corpus **read-only** via the backfill `--dry-run` parser path.
 4. **No network:** tests never reach non-loopback hosts; TC-NET-* actively enforce this.
-5. **Identity rule (the "alex" lesson):** any test involving model-driven writes asserts the user scope is the enforced machine user, never a name inferred from conversation content.
+5. **Identity rule (the "alex" lesson):** any test involving model-driven writes asserts the user scope is the canonical `default` identity (or a scratch identity in tests), never a name inferred from conversation content.
 
 ---
 
