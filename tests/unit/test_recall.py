@@ -33,7 +33,7 @@ def _mem(mid, *, score=0.5, session_id="sess-aaaa1111", project="projX",
     return {
         "id": mid, "memory": memory, "score": score, "created_at": created_at,
         "metadata": {"session_id": session_id, "project_id": project,
-                     "session_start": session_start},
+                     "session_start": session_start, "host": "vscode"},
     }
 
 
@@ -114,6 +114,8 @@ def test_rec_08_output_contract(cfg):
     sid = "2ad09bbf-1234-5678-9abc-def012345678"
     memories = [_mem("m1", session_id=sid, project="pretoolhook",
                      session_start="2026-12-03T10:00:00Z", memory="Use pnpm workspaces.")]
+    memories[0]["reopenable"] = True
+    memories[0]["reopen_command"] = f"copilot --resume {sid}"
     ctx = recall.format_recall(memories, cfg)
     assert "[session 2ad09bbf" in ctx            # short 8-hex session id
     assert "· 2026-12-03 ·" in ctx               # date
@@ -168,3 +170,15 @@ def test_rec_12_local_dialect_output_form(cfg):
     assert local["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
     assert "additionalContext" in local["hookSpecificOutput"]
     assert local["hookSpecificOutput"]["additionalContext"] == copilot["additionalContext"]
+
+
+def test_rec_13_recorded_host_does_not_fabricate_a_reopen_command(cfg):
+    sid = "2ad09bbf-1234-5678-9abc-def012345678"
+    memories = [_mem("m1", session_id=sid, project="p", memory="fact")]
+    memories[0]["metadata"]["host"] = "claude-code"
+    memories[0]["reopenable"] = False
+    memories[0]["reopen_reason"] = "unverified-command"
+
+    ctx = recall.format_recall(memories, cfg)
+    assert "copilot --resume" not in ctx
+    assert "cannot be reopened" in ctx.lower()

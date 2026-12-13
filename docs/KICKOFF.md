@@ -16,14 +16,16 @@ You are the implementing agent for the **Mem0 VS Code Copilot Adapter**. All pro
 | `docs\DESIGN.md` | architecture + detailed designs, contracts, schemas | **only the sections named for your current step** (map below) |
 | `docs\TEST-PLAN.md` | 197 TC-* cases + TDD workflow rules; new TC-UNI/TC-MIG/TC-HAR/TC-MCP cases live in the universal spec | §0 once (first session); then only the current step's category |
 
-> **2026-12-12 — direction change (revision 2 after review).** Phase 0 is the
+> **2026-12-12 — direction change (revision 3 after review).** Phase 0 is the
 > **Copilot scope fix**: default `scope=global`, configured `user_id`, no payload
-> rewrite, no `config.json` `user_id` rewrite. Project/workspace is ranking +
-> provenance. Identity unification to `default` is an optional Phase 2, not a
-> prerequisite. Codex and Claude Code are later phases with actual-host tests.
+> rewrite, no `config.json` `user_id` rewrite. `repo`/`dir` remain opt-in and
+> narrow by `project_id` only. Project/workspace is ranking + provenance.
+> Identity unification to `default` is an optional Phase 2, not a prerequisite.
+> Reopen evidence is Phase 1; `-UpgradeScope` is a Phase 5 installer convenience.
+> Codex and Claude Code are later phases with actual-host tests.
 > See [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md),
 > [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md), the
-> [review](./20261212_224638-review.md), and the
+> [reviews](./DESIGN-REVIEWS-2026-12-12.md), and the
 > [review response](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md). This is a new user
 > decision, not a re-open of the old interview.
 

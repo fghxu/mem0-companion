@@ -8,16 +8,26 @@
 `docs\UNIVERSAL-MEMORY-DESIGN.md`. They supersede SPEC ADR-009 scoping and
 DESIGN §5.4/§6.2/§12.1/§14.
 
-**What changed:** single-user identity is now `user_id="default"`; default search
-scope is `global`; project/workspace is ranking + provenance only; `repo`/`dir`
-are opt-in narrowing; `mine` is a deprecated alias. Existing companion and
-official-plugin records are migrated to `user_id="default"` (agent-only records
-are included). Codex and Claude Code are now in scope.
+**What changed (revision 3 after the latest review):** Phase 0 is a **scope
+fix only** — default `scope=global`, configured `user_id`, no payload rewrite,
+no config `user_id` rewrite. `repo`/`dir` remain opt-in and narrow by
+`project_id` only; `app_id`/`agent_id` are provenance. Project/workspace is
+ranking + provenance. Identity unification to `default` is an optional Phase 2
+(approval-gated, config-last). Reopen evidence is Phase 1; `-UpgradeScope` is a
+Phase 5 installer convenience. Codex and Claude Code are later phases with
+actual-host tests.
 
-**Next action:** implement P0 (identity + scope) exactly as
-`UNIVERSAL-MEMORY-DESIGN.md` §12 says — `scoping.py`, config defaults, local-swap
-filter builder, sync_core patch, TC-UNI-*. Do **not** apply the migration to real
-data without the user; dry-run first.
+**TDD state:** the new test files are intentionally red. They live in
+`tests/unit/test_scoping.py`, `test_reopen.py`, `test_capture_context.py`,
+`test_mcp_universal.py`, `test_harnesses.py`, and `test_migrate.py`, with
+fixtures under `tests/fixtures/` and the manual checklist under
+`tests/acceptance/`.
+
+**Next action:** implement Phase 0 exactly as `UNIVERSAL-MEMORY-DESIGN.md` §12
+says — `scoping.py`, config `search_scope=global`, local-swap filter builder,
+sync_core scope patch, TC-UNI-01…14. Do **not** run any identity migration; it
+is not a prerequisite. Then run the Phase 0 actual-host checklist
+(TC-ACT-01/02/03/05/06/07); reopen checks are Phase 1 (TC-ACT-04).
 
 ---
 **Updated:** 2026-12-08 (session 6 — ALL 14 BUILD STEPS COMPLETE + install.ps1 FIXED and RUN)

@@ -173,6 +173,38 @@ def test_cap_12_real_scope_untouched(stack):
     assert all(m.get("user_id") == "frank" for m in before)
 
 
+# ---------------------------------------------------------------- TC-UNI-06 global scope
+
+def test_uni_06_global_scope_returns_all_projects(stack, scope, tmp_path):
+    _add(stack, scope, "Project A uses Redis for caching.",
+         metadata={"project_id": "projA", "origin": "live"})
+    _add(stack, scope, "Project B uses Kafka for events.",
+         metadata={"project_id": "projB", "origin": "live"})
+    cfg = load_config(data_dir=tmp_path / "cfg", env={"MEM0_USER_ID": scope})
+    res = swp.local_search_memories(
+        None, _repo("projA"), None, "caching messaging",
+        top_k=10, scope="global", cfg=cfg,
+    )
+    projects = {m.get("metadata", {}).get("project_id") for m in res.memories}
+    assert {"projA", "projB"} <= projects
+
+
+# ---------------------------------------------------------------- TC-UNI-12 folderless
+
+def test_uni_12_folderless_chat_fact_is_recallable_globally(stack, scope, tmp_path):
+    _add(stack, scope, "Folderless chat fact about the release train.",
+         metadata={"project_id": None, "workspace_path": None, "origin": "live",
+                   "session_id": "folderless-session"})
+    cfg = load_config(data_dir=tmp_path / "cfg", env={"MEM0_USER_ID": scope})
+    res = swp.local_search_memories(
+        None, None, None, "release train", top_k=10, scope="global", cfg=cfg,
+    )
+    assert res.memories
+    assert any("release train" in (m.get("memory") or "") for m in res.memories)
+    assert all((m.get("metadata") or {}).get("project_id") in (None, "")
+               for m in res.memories if "release train" in (m.get("memory") or ""))
+
+
 # ---------------------------------------------------------------- TC-CAP-01 live round-trip (LLM-gated)
 
 

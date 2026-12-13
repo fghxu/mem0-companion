@@ -44,11 +44,27 @@ class _Repo:
         self.directory = directory
 
 
-def test_filters_repo_scope_uses_top_level_metadata_field():
-    # OSS mem0 rejects {"metadata": {...}} nesting and {"AND": [...]} without a
-    # top-level entity id; the correct shape is a flat dict with user_id + project_id.
+def _has(filters: dict, key: str, value=None) -> bool:
+    if key in filters and (value is None or filters[key] == value):
+        return True
+    for operator in ("AND", "OR"):
+        for part in filters.get(operator, []) or []:
+            if isinstance(part, dict) and _has(part, key, value):
+                return True
+    return False
+
+
+def test_filters_repo_scope_uses_project_id_only():
     f = swp._build_search_filters("frank", _Repo("projX"), scope="repo", run_id=None)
-    assert f == {"user_id": "frank", "project_id": "projX"}
+    assert _has(f, "user_id", "frank")
+    assert _has(f, "project_id", "projX")
+    assert not _has(f, "app_id")
+    assert not _has(f, "agent_id")
+
+
+def test_filters_global_scope_is_user_only():
+    f = swp._build_search_filters("frank", _Repo("projX"), scope="global", run_id=None)
+    assert f == {"user_id": "frank"}
 
 
 def test_filters_mine_scope_is_user_only():
@@ -59,14 +75,19 @@ def test_filters_mine_scope_is_user_only():
 def test_filters_dir_scope_adds_dirs_contains():
     f = swp._build_search_filters("frank", _Repo("projX", directory="src/app"),
                                   scope="dir", run_id=None)
-    assert f["user_id"] == "frank"
-    assert f["project_id"] == "projX"
-    assert f["dirs"] == {"contains": "src/app"}
+    assert _has(f, "user_id", "frank")
+    assert _has(f, "project_id", "projX")
+    assert _has(f, "dirs", {"contains": "src/app"})
 
 
 def test_filters_run_id_added():
     f = swp._build_search_filters("frank", _Repo("projX"), scope="mine", run_id="sess-9")
     assert f == {"user_id": "frank", "run_id": "sess-9"}
+
+
+def test_filters_invalid_identity_is_rejected():
+    with pytest.raises(ValueError):
+        swp._build_search_filters("", _Repo("projX"), scope="global", run_id=None)
 
 
 # ---------------------------------------------------------------- §5.5 ranking

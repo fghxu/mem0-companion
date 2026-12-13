@@ -2,7 +2,7 @@
 
 Companion to [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md). This document is written so a coding agent can implement the change without re-deriving the design. It names the files, functions, filter shapes, migration steps, and tests.
 
-**Status:** revision 2, 2026-12-12, after the [design review](./20261212_224638-review.md). The scope fix and identity migration are now separate; see [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md). Supersedes the scoping parts of [DESIGN.md](./DESIGN.md) §5.4, §6.2, §12.1, §14 and [SPEC.md](./SPEC.md) ADR-009.
+**Status:** revision 3, 2026-12-12, after the [two design reviews](./DESIGN-REVIEWS-2026-12-12.md). The scope fix and identity migration are separate; see [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md). Supersedes the scoping parts of [DESIGN.md](./DESIGN.md) §5.4, §6.2, §12.1, §14 and [SPEC.md](./SPEC.md) ADR-009.
 
 ---
 
@@ -103,13 +103,16 @@ def build_search_filters(
     """Build the mem0 OSS filter for one search.
 
     - global/mine: {"user_id": <user>} (+ optional run_id)
-    - repo: AND(user_id, OR(project_id, app_id, agent_id))
+    - repo: AND(user_id, project_id)
     - dir:  repo + dirs contains the relative directory
 
     The shape is top-level keys, never {"metadata": {...}} (mem0 OSS flattens
     caller metadata onto the payload and matches it as a top-level key).
     """
-    user = _value(user) or USER_ID_DEFAULT  # Phase 0 callers pass cfg.user_id; this fallback is Phase 2-only
+    user = _value(user)
+    if not user:
+        # Never invent an identity or fall back to the Phase 2 target.
+        raise ValueError("invalid user identity; refusing to fall back to a default")
     filters: dict[str, Any] = {"user_id": user}
     if run_id:
         filters["run_id"] = _value(run_id)
@@ -118,39 +121,20 @@ def build_search_filters(
     if scope == "global":
         return filters
 
-    branches: list[dict[str, Any]] = []
     project = _value(getattr(repo, "project_id", ""))
-    app_id = _value(getattr(repo, "app_id", ""))
-    if project:
-        branches.append({"project_id": project})
-    if app_id:
-        branches.append({"app_id": app_id})
-    for agent_id in _legacy_agent_ids(repo):
-        if agent_id not in {project, app_id}:
-            branches.append({"agent_id": agent_id})
-
-    if not branches:
+    if not project:
         # Unknown workspace: universal recall beats an empty result.
         return filters
 
-    repo_filter = branches[0] if len(branches) == 1 else {"OR": branches}
-    filters = {"AND": [filters, repo_filter]}
+    # project_id only. app_id can collide across Git hosts with the same
+    # owner/name, so it is provenance, not a narrowing key.
+    filters = {"AND": [filters, {"project_id": project}]}
 
     if scope == "dir":
         directory = _value(getattr(repo, "directory", ""))
         if directory:
             filters = {"AND": [filters, {"dirs": {"contains": directory}}]}
     return filters
-
-
-def _legacy_agent_ids(repo: Any) -> list[str]:
-    """Legacy official-plugin shared-lane ids, if the repo context exposes them."""
-    values: list[str] = []
-    for value in getattr(repo, "agent_ids", []) or []:
-        value = _value(value)
-        if value and value not in values:
-            values.append(value)
-    return values
 
 
 def resume_command(host: str | None, session_id: str | None, *, verified_only: bool = True) -> str | None:
@@ -180,33 +164,30 @@ def create_core_search_filters():
     return _search_filters
 ```
 
-### 2.1 Why the repo branch includes `app_id`
+### 2.1 Why repo narrowing uses `project_id` only
 
-The official mem0-oss plugin's project lane writes `agent_id` and `app_id`, no `user_id`. If the optional Phase 2 migration is approved for such a record, it adds the target identity, so global recall works without touching `agent_id`. The `repo` narrowing path still wants to match the legacy project lane; `app_id` is the stable repository key, so it is enough. `agent_id` is a fallback for records where `app_id` is absent. Do not add a wildcard `agent_id` branch; that would match every project.
+The official mem0-oss plugin's project lane writes `agent_id` and `app_id`, no `user_id`. It is tempting to add `app_id` to the `repo` filter, but `app_id` is often the repository name and can collide across Git hosts with the same owner/name. That would return another repository's memories. Keep `repo`/`dir` on the current `project_id`/directory filter. `app_id`/`agent_id` remain provenance; an agent-only record is not matched by Phase 0 and is only adopted by an approved optional Phase 2 migration.
 
 ### 2.2 Filter examples
 
 ```python
-# global
-{"user_id": "default"}
+# global (the configured identity, not a hard-coded "default")
+{"user_id": "frank"}
 
 # global + explicit session
-{"user_id": "default", "run_id": "0f3c…"}
+{"user_id": "frank", "run_id": "0f3c…"}
 
-# repo (companion record or legacy official record)
+# repo (current project only)
 {"AND": [
-  {"user_id": "default"},
-  {"OR": [
-    {"project_id": "fghxu-mem0-companion-768374ac67"},
-    {"app_id": "mem0-companion"}
-  ]}
+  {"user_id": "frank"},
+  {"project_id": "fghxu-mem0-companion-768374ac67"}
 ]}
 
 # dir
 {"AND": [
   {"AND": [
-    {"user_id": "default"},
-    {"OR": [{"project_id": "…"}, {"app_id": "…"}]}
+    {"user_id": "frank"},
+    {"project_id": "…"}
   ]},
   {"dirs": {"contains": "adapter/mem0_adapter"}}
 ]}
@@ -218,7 +199,7 @@ The official mem0-oss plugin's project lane writes `agent_id` and `app_id`, no `
 
 ## 3. Config changes (`adapter/mem0_adapter/config.py`)
 
-| Key | Old | Phase 0 (revision 2) |
+| Key | Old | Phase 0 (revision 3) |
 |---|---|---|
 | `user_id` | `""` → OS username | **Unchanged**: OS username. `default` is optional Phase 2 only. |
 | `search_scope` | `"repo"` | `"global"` |
@@ -237,8 +218,8 @@ Implementation notes:
   - Existing config with `search_scope` absent: use `global`.
   - Existing config with `search_scope_source="user"`: preserve the user's choice.
   - Existing config with `"dir"`/`"mine"`: preserve it.
-  - Existing config with `"repo"` and no source: treat it as a legacy installer default. **Do not silently replace it.** Print the one-line switch; change it only when the user passes `-UpgradeScope` (backup first) or edits `config.json` manually.
-  - This satisfies the review's “don't replace an intentional repo/dir setting” while giving existing machines an explicit one-flag upgrade.
+  - Existing config with `"repo"` and no source: treat it as a legacy installer default. **Do not silently replace it.** Set `search_scope_source="user"` and warn so a later installer does not reinterpret it. Print the one-line switch; in Phase 0 change it only by editing `config.json` manually with a backup. `-UpgradeScope` is a Phase 5 installer convenience and must not be a Phase 0 dependency.
+  - This satisfies the review's “don't replace an intentional repo/dir setting”; the Phase 5 installer can add the explicit one-flag upgrade.
 - `Config.host`:
   ```python
   self.host = str(raw.get("host") or "").strip() or _host_for_source_agent(self.source_agent)
@@ -371,27 +352,44 @@ Rules:
 ### 6.4 Shared reopen status (`adapter/mem0_adapter/reopen.py`)
 
 ```python
+from pathlib import Path
+
 def status_for(meta: dict, registry=None) -> dict:
     """Return {source_harness, provenance_quality, reopenable, reopen_command,
     archive_path, reopen_reason} for one memory payload."""
     host = str(meta.get("host") or meta.get("source_harness") or "unknown")
     session_id = meta.get("session_id")
-    session = registry.get_session(meta.get("machine"), session_id) if (registry and session_id) else None
+    quality = meta.get("provenance_quality") or (
+        "metadata-only" if session_id else "none"
+    )
+    session = (
+        registry.get_session(meta.get("machine"), session_id)
+        if (registry and session_id) else None
+    )
     archive_path = (session or {}).get("archive_path") if session else None
-    command = (scoping.resume_command(host, session_id)
-               if scoping.command_verified(host) else None)
-    if command or archive_path:
-        reason = None
-    elif not session_id:
+    if archive_path and not Path(archive_path).is_file():
+        archive_path = None
+    # A verified host is not enough: require a specific session row as evidence
+    # that the session exists before offering a resume command.
+    command = (
+        scoping.resume_command(host, session_id)
+        if (session and scoping.command_verified(host)) else None
+    )
+    if not session_id:
         reason = "no-session-id"
-    elif not archive_path:
-        reason = "no-archive" if host == "unknown" else "unverified-command"
-    else:
+    elif not session:
+        reason = "no-archive"
+    elif archive_path and quality == "message-only":
+        reason = "partial-archive"
+    elif command or archive_path:
         reason = None
+    elif host == "unknown":
+        reason = "no-archive"
+    else:
+        reason = "unverified-command"
     return {
         "source_harness": host,
-        "provenance_quality": meta.get("provenance_quality")
-                              or ("metadata-only" if session_id else "none"),
+        "provenance_quality": quality,
         "reopenable": bool(command or archive_path),
         "reopen_command": command,
         "archive_path": archive_path,
@@ -415,7 +413,7 @@ Keep the existing weights:
 final = 0.65 * vector_score + 0.25 * recency + 0.10 * same_project
 ```
 
-`same_project` uses `project_id` or `app_id` equality with the current repo. No filter is applied for `global`. This is the "project-aware, not project-gated" behavior. If cross-project noise is measured in the eval, tune the weight later; do not reintroduce a default filter.
+`same_project` uses `project_id` equality with the current repo. No filter is applied for `global`. This is the "project-aware, not project-gated" behavior. If cross-project noise is measured in the eval, tune the weight later; do not reintroduce a default filter.
 
 ### 6.3 Tests
 
@@ -458,14 +456,14 @@ final = 0.65 * vector_score + 0.25 * recency + 0.10 * same_project
 
 - Default `scope` is `ctx.cfg.search_scope` (`global`).
 - `run_id` is optional and **only** narrows to one session; omit it for universal recall. The tool description must say so.
-- `cwd` is optional; the server also checks `_meta.x-codex-turn-metadata.workspaces` and `os.getcwd()` when `scope` is `repo`/`dir`.
+- `cwd` is optional and must come from the client. The server also checks `params["_meta"]["x-codex-turn-metadata"]["workspaces"]`. It never uses the server's `os.getcwd()` for `repo`/`dir`; without a client workspace the request degrades to `global` with a warning.
 - No `user_id` property. Unknown properties are rejected.
 - Thread the whole MCP `params` into `_dispatch` (not just `arguments`) so `memory_search` can read `params["_meta"]`; `arguments` is `params.get("arguments")`. Keep the existing `_reject_unknown` on the arguments object.
 
 ### 7.3 `memory_search` implementation
 
 ```python
-def call_memory_search(ctx, arguments):
+def call_memory_search(ctx, arguments, params=None):
     args = _as_object(arguments)
     _reject_unknown(args, {"query", "top_k", "scope", "category", "run_id", "cwd"})
     query = _require_str(args, "query")
@@ -473,7 +471,11 @@ def call_memory_search(ctx, arguments):
     top_k = _optional_int(args, "top_k", default=ctx.cfg.top_k, lo=1, hi=20)
     category = _optional_str(args, "category")
     run_id = _optional_str(args, "run_id")
-    cwd = _optional_str(args, "cwd") or _meta_workspace(args) or os.getcwd()
+    cwd = _optional_str(args, "cwd") or _meta_workspace(params or {})
+    if scope in ("repo", "dir") and not cwd:
+        # Never narrow on the server's working directory: the MCP server may be
+        # launched from anywhere. Degrade to universal recall instead.
+        scope = "global"
     repo = ctx.repo_for(cwd) if scope in ("repo", "dir") else None
 
     from mem0_adapter import local_swap
@@ -495,11 +497,13 @@ def call_memory_search(ctx, arguments):
 
 ```python
 def _memory_row(m, ctx):
+    import memory_core
+
     meta = m.get("metadata") or {}
     status = reopen.status_for(meta, ctx.registry)
     return {
         "id": m.get("id"),
-        "text": m.get("memory") or m.get("text") or "",
+        "text": memory_core.redact(m.get("memory") or m.get("text") or ""),
         "score": m.get("score"),
         "session_id": meta.get("session_id"),
         "machine": meta.get("machine"),
@@ -511,7 +515,14 @@ def _memory_row(m, ctx):
     }
 ```
 
-`ConversationContext.repo_for(cwd)` returns `memory_core.resolve_repo(cwd)` or `None`; never raises. `reopen.status_for` queries the registry's `get_session(machine, session_id)` and returns `archive_path` only if the record/file exists. `command_verified(host)` returns true only for hosts whose resume command has been verified in the installed version (Phase 0: `vscode`, `copilot-cli`; Claude Code/Codex until V-03/V-04). This is the separation between “recallable” and “reopenable.”
+`ConversationContext.repo_for(cwd)` returns `memory_core.resolve_repo(cwd)` or `None`; never raises. `reopen.status_for` queries the registry's `get_session(machine, session_id)` and returns `archive_path` only if the specific file exists. A verified command requires a specific session id and a verified host; a supported host alone is not enough. `command_verified(host)` returns true only for hosts whose resume command has been verified in the installed version (Phase 0: `vscode`, `copilot-cli`; Claude Code/Codex until V-03/V-04). This is the separation between “recallable” and “reopenable.” `_meta_workspace` reads request `params`, never tool arguments, and `_dispatch` must pass the full `params`:
+
+```python
+def _dispatch(ctx, name, arguments, params=None):
+    if name == "memory_search":
+        return call_memory_search(ctx, arguments, params)
+    # existing tools keep their current signature
+```
 
 ### 7.4 `memory_add` (optional)
 
@@ -588,8 +599,11 @@ PROFILES = {
                             "normalized-v1"),
 }
 
+HARNESS_ALIASES = {"vscode-copilot": "vscode"}
+
 def get(name: str | None) -> HarnessProfile:
-    return PROFILES.get((name or "").strip().lower(), PROFILES["vscode"])
+    key = (name or "").strip().lower()
+    return PROFILES.get(HARNESS_ALIASES.get(key, key), PROFILES["vscode"])
 
 def detect(payload: dict, env: dict[str, str], explicit: str = "") -> HarnessProfile:
     if explicit:
@@ -609,7 +623,7 @@ def detect(payload: dict, env: dict[str, str], explicit: str = "") -> HarnessPro
 
 ### 8.1 Dispatcher changes (`adapter/mem0_adapter/dispatcher.py`)
 
-- `_parse_args`: add `--harness` choices (`vscode`, `copilot-cli`, `claude-code`, `codex`); keep `""` as auto.
+- `_parse_args`: add `--harness` choices (`vscode`, `vscode-copilot`, `copilot-cli`, `claude-code`, `codex`); keep `""` as auto. `vscode-copilot` is an alias of `vscode`; existing installed hooks must keep working.
 - `main`:
   ```python
   profile = harnesses.detect({}, os.environ, args.harness)
@@ -633,7 +647,7 @@ def detect(payload: dict, env: dict[str, str], explicit: str = "") -> HarnessPro
 | VS Code/Copilot CLI | existing `parsers.copilot_events` | `events.jsonl` | unchanged |
 | Local-harness backfill | existing `parsers.local_chatsessions` | `chatSessions/*.jsonl` | unchanged |
 | Claude Code | new `parsers/claude_code.py` | hook `transcript_path` | port `integrations/claude-code-plugin/adapters/claude/transcript.py`; follow the active branch by `uuid`/`parentUuid`; extract user/assistant text + tool results; apply the existing redaction. |
-| Codex | new `parsers/codex.py` | **nullable `transcript_path`**; when present parse/archive it, when absent use `last_assistant_message` + user prompts | **message-only fallback**: `provenance_quality="message-only"`, `messages.jsonl`, no full-transcript claim. Do not depend on `transcript_messages`. |
+| Codex | new `parsers/codex.py` | **nullable `transcript_path`**; when present parse/archive it, when absent use `last_assistant_message` + user prompts | **message-only fallback**: `codex.parse_message_only(payload)` returns a `ParsedSession` with `provenance_quality="message-only"`; `messages.jsonl`, no full-transcript claim. Do not depend on `transcript_messages`. |
 
 `capture.capture_session` selects the parser from `capture_context["parser"]` (falling back to `row["parser"]`/`cfg.source_agent`). Each parser sets `ParsedTranscript.host` to its profile host (`vscode`, `copilot-cli`, `claude-code`, `codex`); `build_metadata` uses `parsed.host`, not `cfg.host`, for the recorded source. The normalized message format passed to `mem0.add` is the existing `[{role, content}]` list, so the extraction pipeline does not change.
 
@@ -778,11 +792,25 @@ Use stdlib `urllib.request` (same as `recall.py`), no `mem0` import:
 ### 9.4 Classification and approval
 
 ```python
+from dataclasses import dataclass
+
 TEST_SCOPES = ("smoke-test-", "test-", "install-check", "alex", "conc")
 
-def classify(payload, *, approved_ids, include_test_scopes):
-    pid = payload.get("id")
-    if pid not in approved_ids:
+@dataclass
+class Action:
+    point_id: str
+    old: dict
+    new: dict
+
+def classify_point(point, *, approved_ids, include_test_scopes):
+    """Classify one Qdrant scroll record.
+
+    ``point`` is the record wrapper: {"id": "<qdrant point id>", "payload": {...}}.
+    The point id must come from the record, never from payload["id"].
+    """
+    pid = str(point.get("id") or "")
+    payload = point.get("payload") or {}
+    if not pid or pid not in approved_ids:
         return None                       # not approved; do not touch
     user = str(payload.get("user_id") or "")
     agent = str(payload.get("agent_id") or "")
@@ -795,15 +823,43 @@ def classify(payload, *, approved_ids, include_test_scopes):
         return None
     # The approval list is the gate; ownership evidence is shown in the inventory,
     # not used to silently include or exclude an approved record.
-    return Action(old={"user_id": user, "user_id_present": "user_id" in payload,
-                       "agent_id": agent, "app_id": app})
+    old = {
+        "user_id": user,
+        "user_id_present": "user_id" in payload,
+        "agent_id": agent,
+        "app_id": app,
+        "migrated_from_present": "migrated_from" in payload,
+        "migrated_from": payload.get("migrated_from"),
+    }
+    return Action(
+        point_id=pid,
+        old=old,
+        new={"user_id": TARGET_USER_ID,
+             "migrated_from": {"user_id": user, "agent_id": agent, "app_id": app}},
+    )
 ```
 
 `inventory_out` lists every candidate with
-`{point_id, old_identity, user_id_present, evidence, proposed: "approve"|"skip", reason}`.
+`{point_id, old_identity, user_id_present, migrated_from_present, evidence, proposed: "approve"|"skip", reason}`.
+The `point_id` comes from the Qdrant scroll record, not `payload.id`.
 The user edits/approves it; the tool never migrates an unapproved record.
-`user_id_present` is required so rollback can restore an **absent** `user_id`
-exactly (delete the key, do not write an empty string).
+`user_id_present` and `migrated_from_present` are required so rollback can
+restore an **absent** field exactly (delete the key, do not write an empty
+string) and can restore a pre-existing `migrated_from` object instead of
+always deleting it.
+
+Pure seams used by the unit tests (implement these before the CLI):
+
+```python
+def build_inventory(points, *, approved_ids, include_test_scopes=False) -> list[dict]
+def classify_point(point, *, approved_ids, include_test_scopes=False) -> Action | None
+def rollback_operations(actions) -> list[dict]   # {point_id, set: {...}, delete: [...]}
+def assert_capture_idle(*, capture_active, force=False) -> None
+def apply_actions(actions, *, backup, set_payload, verify, write_config) -> None
+```
+
+`apply_actions` must call `backup` first, then `set_payload` for every action,
+then `verify`, and only then `write_config`.
 
 ### 9.5 Verify
 
@@ -816,11 +872,14 @@ exactly (delete the key, do not write an empty string).
 
 - Rehearse first on the copy: apply → verify → rollback → verify original,
   including a record whose `user_id` was originally **absent**.
-- Real rollback:
+- Real rollback, only for points that the apply step actually changed:
   - `user_id_present == true` → `set_payload` the original `user_id`;
   - `user_id_present == false` → `delete_payload` the `user_id` key (do **not**
     write an empty string; that would not restore absence exactly);
-  - remove `migrated_from` via `POST /collections/{c}/points/payload/delete`
+  - `migrated_from_present == true` → `set_payload` the original
+    `migrated_from` object;
+  - `migrated_from_present == false` → delete the `migrated_from` key via
+    `POST /collections/{c}/points/payload/delete`
     `{"keys": ["migrated_from"], "points": [...]}`.
 - Restore `config.json` from its backup.
 - Idempotent.
@@ -863,8 +922,11 @@ patch a separately installed official plugin.
 -Harness vscode|copilot-cli|claude-code|codex|all   # default: vscode
 -McpJson <path>                                     # per-harness override
 -HooksFile <path>                                   # per-harness override
--UpgradeScope                                       # legacy "repo" -> "global", backup first
+-UpgradeScope                                       # Phase 5 convenience: legacy "repo" -> "global", backup first
 ```
+
+Phase 0 does not require this flag. Until the installer ships, the runbook uses
+a manual `config.json` edit with a backup.
 
 `install.py` gains `--harness` on `render-write`, `register-mcp`, `uninstall`.
 
@@ -893,7 +955,7 @@ The hook command for every harness is the same dispatcher with `--harness <name>
 - Detect the selected harness binary (`claude --version`, `codex --version`); missing → warning, skip that harness unless `-Force`.
 - Detect duplicate capture engines (official mem0 plugin) and warn.
 - Record the effective `user_id` and `MEM0_USER_ID` in the install report; **do not change them**. Phase 0 is identity-neutral.
-- Apply the scope upgrade policy from §3: new configs get `global`; legacy installer-default `repo` upgrades with a backup; explicit `dir`/`mine`/user-marked values are preserved.
+- Apply the scope upgrade policy from §3: new configs get `global`; legacy installer-default `repo` upgrades with a backup; explicit `dir`/`mine`/user-marked values are preserved. This installer step is Phase 5; Phase 0 uses the manual edit in §13.1.
 - Print the optional Phase 2 migration status; do not run it.
 
 ### 10.5 Uninstall
@@ -931,21 +993,24 @@ The hook command for every harness is the same dispatcher with `--harness <name>
 | `adapter/mem0_adapter/install.py` | harness-aware hooks/MCP/managed blocks; scope upgrade policy | Phase 5 |
 | `scripts/install.ps1`, `scripts/uninstall.ps1` | `-Harness`, per-harness files | Phase 5 |
 | `tests/unit/test_config.py` | defaults/enum/scope-source tests | Phase 0 |
-| `tests/unit/test_scoping.py` | **new** — TC-UNI-01…12 | Phase 0 |
-| `tests/integration/test_swap_live.py` | TC-UNI-06/10/12 | Phase 0 |
+| `tests/unit/test_scoping.py` | **new** — TC-UNI-01…14 | Phase 0 |
+| `tests/integration/test_swap_live.py` | TC-UNI-06/12 | Phase 0 |
+| `tests/unit/test_capture_context.py` | **new** — TC-CTX-01…05 | Phase 1 |
 | `tests/unit/test_handoff.py` | TC-CTX-01/04 | Phase 1 |
 | `tests/unit/test_dispatcher.py` | TC-CTX-02/03 | Phase 1 |
-| `tests/unit/test_recall.py` | TC-REOPEN-01…05 | Phase 1 |
-| `tests/unit/test_conversation_mcp.py` | TC-MCP-08…12 | Phase 1 |
-| `tests/unit/test_migrate.py` | **new** — TC-MIG-01/04/05/06/08/09/10 | Phase 2 |
-| `tests/integration/test_migrate_live.py` | **new** — TC-MIG-02/03/07/11 | Phase 2 |
-| `tests/unit/test_harnesses.py` | **new** — TC-HAR-01/04/05/08 | Phase 3 |
+| `tests/unit/test_reopen.py` | **new** — TC-REOPEN-01…06 | Phase 1 |
+| `tests/unit/test_recall.py` | reopen formatter cases | Phase 1 |
+| `tests/unit/test_mcp_universal.py` | **new** — TC-MCP-08…13 | Phase 1 |
+| `tests/unit/test_conversation_mcp.py` | `machine?`, existing MCP regression | Phase 1 |
+| `tests/unit/test_migrate.py` | **new** — TC-MIG-01/04/06/08/09/12/13/14 | Phase 2 |
+| `tests/integration/test_migrate_live.py` | **new** — TC-MIG-02/03/05/07/11 | Phase 2 |
+| `tests/unit/test_harnesses.py` | **new** — TC-HAR-01/03/04/08/11 | Phase 1/3 |
 | `tests/integration/test_harness_live.py` | **new** — TC-HAR-02/06/07 | Phase 3/4 |
 | `tests/fixtures/hooks/claude_code_*.json` | **new** | Phase 3 |
 | `tests/fixtures/hooks/codex_*.json` | **new** | Phase 4 |
 | `tests/fixtures/transcripts/claude_code_sample.jsonl` | **new** | Phase 3 |
 | `tests/fixtures/migration/legacy_points.json` | **new** | Phase 2 |
-| `tests/acceptance/*` | **new** — TC-ACT-01…06, TC-HAR-09/10 | Phase 5 |
+| `tests/acceptance/*` | **new** — TC-ACT-01/02/03/05/06/07 (Phase 0), TC-ACT-04 (Phase 1), TC-HAR-09/10 (Phase 3/4) | Phases 0–4 |
 | `docs/User-Manual.md` | update defaults/scope/reopen in Phase 5 | Phase 5 |
 | `docs/TEST-PLAN.md` | add TC-UNI/TC-CTX/TC-REOPEN/TC-MIG/TC-HAR/TC-ACT | Phase 0/5 |
 
@@ -957,13 +1022,13 @@ Do **not** edit `adapter/core/*` by hand. Regenerate with `python scripts/sync_c
 
 ### Phase 0 — Copilot scope fix (ship first, no migration)
 
-1. Add `tests/unit/test_scoping.py` with TC-UNI-01…12. Run red.
+1. Add `tests/unit/test_scoping.py` with TC-UNI-01…14. Run red.
 2. Add `scoping.py`.
 3. Update `config.py`: `search_scope="global"`, enum, `search_scope_source`, `host`; **leave `user_id` untouched**.
 4. Update `local_swap._build_search_filters` / `local_search_memories`.
 5. Extend the `sync_core.py` patch block for scopes only; regenerate `adapter/core`; run `sync_core --check`.
-6. Add TC-UNI-06/10/12 integration tests on a scratch identity.
-7. Run the actual-host acceptance checklist TC-ACT-01…06 in VS Code/Copilot CLI.
+6. Add TC-UNI-06/12 integration tests on a scratch identity. TC-UNI-10 remains a documented Phase 0 limitation until the optional Phase 2 migration.
+7. Run the actual-host acceptance checklist TC-ACT-01/02/03/05/06/07 in VS Code/Copilot CLI. TC-ACT-04 (reopen evidence) is Phase 1.
 
 Exit gate: a fact in project A is recalled from project B with the configured identity and **no migration**; explicit `repo` still narrows; a folderless chat captures and recalls.
 
@@ -974,8 +1039,9 @@ Exit gate: a fact in project A is recalled from project B with the configured id
 3. Add TC-CTX-01…05 tests, including a retry with a changed config.
 4. Update `format_recall` to use the recorded source harness and reopen status.
 5. Add `memory_search`/`memory_add` and the reopen fields to `conversation_mcp.py`.
-6. Add TC-REOPEN-01…05 and TC-MCP-08…12.
+6. Add TC-REOPEN-01…06 and TC-MCP-08…13.
 7. Verify the MCP handshake/tools list with the installed stack venv.
+8. Run TC-ACT-04: reopen the source or return an explicit cannot-reopen reason.
 
 Exit gate: `memory_search` returns a fact from another project with `source_harness`, `provenance_quality`, `reopenable`, and no fabricated command/archive.
 
@@ -1021,23 +1087,41 @@ Exit gate: an approved agent-only record becomes visible to the target identity;
 1. Install the new code. Do NOT run any identity migration.
 2. Confirm config.json:
      "search_scope": "global",
-     "search_scope_source": "default",
+     "search_scope_source": "default",   # use "user" after a manual edit
      "user_id": "<unchanged configured identity>"
    If the old config says "search_scope": "repo" and has no source marker,
-   run `.\scripts\install.ps1 -UpgradeScope` (backs up config.json) or edit it
-   manually. Do not let the installer silently replace a user-marked
-   "repo"/"dir" setting.
+   back up config.json and edit it manually. Do not let anything silently
+   replace a user-marked "repo"/"dir" setting. The `-UpgradeScope` installer
+   flag is a Phase 5 convenience and is not required for Phase 0.
 3. Reload VS Code / restart the CLI so the hooks and MCP pick up the change.
 4. Open a folderless chat, save a unique nonce fact.
 5. Open a different workspace; confirm first-prompt recall returns the nonce.
 6. In a later session, use a trigger phrase; confirm the same memory returns.
-7. Open memory_sources for the memory; confirm the session id and either a
-   verified reopen command or an explicit "cannot reopen" reason.
+7. Record the exact source memory ID and session ID returned by both recall
+   paths. The reopen status check (TC-ACT-04) is a Phase 1 step; do not gate
+   Phase 0 on it.
 8. Repeat in the other direction (save in workspace B, recall in the folderless chat).
 9. Confirm an explicit "repo"/"dir" config still narrows when requested.
 ```
 
 No Qdrant snapshot is required for Phase 0 because no memory is rewritten.
+
+### 13.1a Phase 1 — reopen evidence
+
+```text
+1. Complete the Phase 0 scope checklist.
+2. Open memory_sources for a recalled memory.
+3. Confirm the session id and either:
+     - a verified resume command for the recorded host and that specific
+       session, or
+     - an existing archive path, or
+     - an explicit "cannot reopen" reason.
+4. If the archive path is stored but the file is missing, confirm the tool
+   says it cannot reopen; do not accept a fabricated path.
+5. Repeat for a memory recorded by a different harness (once Phase 3/4 ships).
+```
+
+`-UpgradeScope` is not part of this runbook; it is an installer convenience.
 
 ### 13.2 Phase 2 — optional identity migration (only if approved)
 
@@ -1081,7 +1165,8 @@ The identity migration is never a prerequisite for the Phase 0 scope fix, and
   - unapproved: any record not in the approval list
   - test: `user_id=smoke-test-x`
   - junk: no `data`
-- **Harness:** fake hook payloads/fixtures for unit/integration. **Actual-host acceptance is separate** (TC-ACT-01…06, TC-HAR-09/10): it uses the installed VS Code/Copilot/Claude Code/Codex hosts and is not replaced by fake payloads.
+- **Harness:** fake hook payloads/fixtures for unit/integration. **Actual-host acceptance is separate**: TC-ACT-01/02/03/05/06/07 in Phase 0, TC-ACT-04 in Phase 1, and TC-HAR-09/10 in Phase 3/4. It uses the installed VS Code/Copilot/Claude Code/Codex hosts and is not replaced by fake payloads.
+- **TDD scaffolds:** `tests/unit/test_scoping.py`, `test_reopen.py`, `test_capture_context.py`, `test_mcp_universal.py`, `test_harnesses.py`, and `test_migrate.py`; fixtures under `tests/fixtures/hooks/`, `tests/fixtures/transcripts/`, and `tests/fixtures/migration/`.
 - **MCP:** in-process `handle_request` calls with a fake/scratch `ConversationContext`.
 - **No-cloud:** existing TC-NET-* static/runtime audits stay in force.
 
@@ -1104,7 +1189,7 @@ Test IDs are defined in the spec §11. Keep the existing 197 cases green; TC-SWP
 | Two capture engines write different identities | Preflight detects official plugin hooks; recommend one engine; document the identity. |
 | Claude Code/Codex hook paths differ | V-01/V-02; plugin-bundle fallback; installer refuses to write an unverified path. |
 | Archive format divergence | `meta.format` + `provenance_quality` discriminator; generic normalized renderer. |
-| `mem0` OSS `OR` filter behavior differs | TC-UNI-04 runs the same filter through warm and cold paths; degrade to a flat `project_id` filter if the stack rejects `OR`. |
+| `mem0` OSS nested `AND` behavior differs | TC-UNI-04 runs the filter through warm and cold paths; degrade to a flat `{"user_id", "project_id"}` filter if the stack rejects nested `AND`. |
 
 ---
 
@@ -1123,7 +1208,7 @@ Test IDs are defined in the spec §11. Keep the existing 197 cases green; TC-SWP
 | V-09 | Worker config reload vs handoff context. | Persist `capture_context`; TC-CTX-04 retry test. |
 | V-10 | Ownership evidence for Phase 2. | Machine id + session id or explicit user approval; skip everything else. |
 | V-11 | `mem0-local` coexistence. | Make `mem0-companion` the canonical search surface; one capture engine per host. |
-| V-12 | Actual-host acceptance harness. | Manual checklist TC-ACT-01…06 with logs/screenshots; no fake-payload substitute. |
+| V-12 | Actual-host acceptance harness. | Manual checklist TC-ACT-01/02/03/05/06/07 (Phase 0), TC-ACT-04 (Phase 1), TC-HAR-09/10 (Phase 3/4); logs/screenshots, no fake-payload substitute. |
 
 ---
 
@@ -1135,7 +1220,8 @@ Test IDs are defined in the spec §11. Keep the existing 197 cases green; TC-SWP
 - A fact from project A is recalled from project B **without any migration**.
 - Explicit `repo`/`dir` settings still narrow; no intentional setting is replaced.
 - A folderless chat captures a fact and it is recalled from another workspace.
-- Actual-host acceptance TC-ACT-01…06 passes.
+- Both first-prompt and later-trigger recall expose the exact source memory/session ID.
+- Actual-host acceptance TC-ACT-01/02/03/05/06/07 passes; TC-ACT-04 is Phase 1.
 
 ### Phase 1
 
@@ -1143,6 +1229,7 @@ Test IDs are defined in the spec §11. Keep the existing 197 cases green; TC-SWP
 - Recall uses the recorded source harness, never `cfg.host`.
 - `memory_search`/`memory_sources` return `source_harness`, `provenance_quality`, `reopenable`, `reopen_command`, `archive_path`, `reopen_reason`.
 - No command/archive is fabricated; a non-reopenable source says so explicitly.
+- TC-ACT-04 passes: the source reopens or the tool returns an explicit cannot-reopen reason.
 
 ### Phase 2 (optional)
 

@@ -3,14 +3,24 @@
 Companion to [SPEC.md](./SPEC.md) and [DESIGN.md](./DESIGN.md). **197 test cases** across 23 categories.
 Types: `unit` · `integration` (real Qdrant/LLM/SQLite via the local stack) · `smoke` (end-to-end via fake hook payloads) · `fault` · `perf` · `eval` · `install` · `security`.
 
-> **2026-12-12 — Universal-memory update (revision 2 after review).** The
-> authoritative new cases are **TC-UNI-01…12, TC-CTX-01…05, TC-REOPEN-01…05,
-> TC-MIG-01…11, TC-HAR-01…10, TC-ACT-01…06, TC-MCP-08…12** in
+> **2026-12-12 — Universal-memory update (revision 3 after reviews).** The
+> authoritative new cases are **TC-UNI-01…14, TC-CTX-01…05, TC-REOPEN-01…06,
+> TC-MIG-01…14, TC-HAR-01…11, TC-ACT-01…07, TC-MCP-08…13** in
 > [UNIVERSAL-MEMORY-SPEC.md](./UNIVERSAL-MEMORY-SPEC.md) §11. `TC-SWP-08` remains
 > valid as an explicit `scope=repo` narrowing test; **TC-UNI-06 supersedes it as
 > the default-scope test**. The identity rule now means the configured
 > `user_id` in Phase 0 (the optional Phase 2 target is `default`); tests still
 > use scratch identities so they never write to the real identity.
+>
+> **2026-12-12 revision 3 (latest review).** The Phase 0 gate is scope-only:
+> **TC-UNI-01…14** plus **TC-ACT-01/02/03/05/06/07**. **TC-ACT-04** (reopen
+> evidence) is a Phase 1 gate. `repo`/`dir` narrow by `project_id` only;
+> `app_id`/`agent_id` are provenance, not narrowing keys. An empty/wildcard
+> identity is an error, never a `default` fallback. The existing
+> `--harness vscode-copilot` flag remains valid. `memory_search` reads `_meta`
+> from request params, uses the client workspace (never the server cwd), and
+> redacts returned text. Migration classifies by the scroll record's point ID
+> and restores a pre-existing `migrated_from` on rollback.
 
 ## TDD workflow rules (binding for the implementing agent)
 

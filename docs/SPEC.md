@@ -9,7 +9,7 @@
 | **Companion docs** | [DESIGN.md](./DESIGN.md) · [TEST-PLAN.md](./TEST-PLAN.md) · [Installation.md](./Installation.md) |
 | **Source inputs** | Interview (this doc §10) · `D:\downloads\agent_memory_system_requirements.md` · live machine verification (§5) · mem0 monorepo inspection (the fork `C:\git\github\mem0-oss`, `fghxu/mem0`) |
 
-> **2026-12-12 — Universal-memory supersede note (revision 2 after review).** The
+> **2026-12-12 — Universal-memory supersede note (revision 3 after reviews).** The
 > user has replaced the original project-scoped read policy with universal
 > recall: **Phase 0 changes scope only** — default `global`, configured
 > `user_id`, no payload rewrite, no `config.json` `user_id` rewrite. Project and
@@ -389,7 +389,7 @@ Each entry: context → options with value/downside → decision → consequence
 
 ### ADR-009 — Identity & project scoping
 
-> **2026-12-12 — superseded (revision 2).** Phase 0 uses the configured
+> **2026-12-12 — superseded (revision 3).** Phase 0 uses the configured
 > `user_id` and makes `scope=global` the default; no identity migration is
 > required. `repo`/`dir` become optional narrowing; `mine` is a deprecated alias
 > of `global`. Identity unification to `"default"` and legacy-record adoption are

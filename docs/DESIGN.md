@@ -286,12 +286,12 @@ Rules:
 
 ### 5.4 `local_search_memories(store, repo, session_id, query, *, top_k=None, category=None, scope=None, run_id=None, operation="search", timeout=5) -> MemorySearchResult`
 
-> **2026-12-12 — superseded (revision 2).** The default is now `scope=global`
+> **2026-12-12 — superseded (revision 3).** The default is now `scope=global`
 > (`filters={"user_id": cfg.user_id}` — the configured identity). `repo`/`dir`
-> are opt-in narrowing and match `project_id` or legacy `app_id`/`agent_id`.
-> `mine` is a deprecated alias of `global`. No identity migration is required for
-> this. The pseudocode below is retained as history; use
-> [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §2–§4.
+> are opt-in narrowing and match `project_id`/`dirs` only; `app_id`/`agent_id`
+> are provenance, not narrowing keys. `mine` is a deprecated alias of `global`.
+> No identity migration is required for this. The pseudocode below is retained
+> as history; use [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §2–§4.
 
 Keeps the upstream signature and bookkeeping; the body:
 
@@ -564,7 +564,7 @@ CREATE TABLE sync_log(               -- append-only diagnostics
 ### 12.1 Cold path (`recall.py`, `warm_bridge=false`)
 Minimal imports only: `fastembed` (dense encoder + BM25 sparse, same models as the stack), `urllib.request` (Qdrant REST `POST /collections/mem0/points/search` with hybrid prefetch — **mirror `mem0`'s query shape**: dense vector + sparse BM25 vector, filter, `limit`, `score_threshold`), `sqlite3` (evidence store for injected-marking). Never import `mem0`. Steps:
 
-> **2026-12-12 — superseded (revision 2).** The default filter is
+> **2026-12-12 — superseded (revision 3).** The default filter is
 > `{"user_id": cfg.user_id}`; project metadata is not part of the default query.
 > No identity migration is required. See
 > [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §2/§6.

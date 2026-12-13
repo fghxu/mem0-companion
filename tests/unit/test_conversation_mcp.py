@@ -105,22 +105,34 @@ def test_mcp_07_no_user_id_argument_on_any_tool():
     for tool in mcp.TOOL_DEFS:
         props = set(tool["inputSchema"].get("properties", {}))
         assert "user_id" not in props
-        assert "machine" not in props or tool["name"] == "conversation_open"
-    # conversation_search/list/memory_sources never accept a scope-choosing param
-    for tool in mcp.TOOL_DEFS:
-        if tool["name"] in ("conversation_search", "conversation_list", "memory_sources"):
-            assert "user_id" not in tool["inputSchema"]["properties"]
-            assert "machine" not in tool["inputSchema"]["properties"]
+        if tool["name"] in ("conversation_search", "conversation_list", "conversation_open"):
+            assert "machine" in props
+        else:
+            assert "machine" not in props
 
 
-def test_mcp_07_reads_default_to_machine(tmp_path):
+def test_mcp_07_reads_default_to_all_machines(tmp_path):
     ctx = _ctx(tmp_path)
     try:
-        # seed a foreign-machine row that must NOT surface
         ctx.archive_index.upsert(session_id="s-foreign", machine="other-pc",
                                  user_text="postgres on the other machine",
                                  assistant_text="postgres there too")
         res = mcp.call_conversation_search(ctx, {"query": "postgres"})
+        machines = {r["machine"] for r in res["results"]}
+        assert machines == {ctx.machine_id, "other-pc"}
+    finally:
+        ctx.close()
+
+
+def test_mcp_07_machine_argument_narrows_reads(tmp_path):
+    ctx = _ctx(tmp_path)
+    try:
+        ctx.archive_index.upsert(session_id="s-foreign", machine="other-pc",
+                                 user_text="postgres on the other machine",
+                                 assistant_text="postgres there too")
+        res = mcp.call_conversation_search(
+            ctx, {"query": "postgres", "machine": ctx.machine_id}
+        )
         assert all(r["machine"] == ctx.machine_id for r in res["results"])
         assert "s-foreign" not in [r["session_id"] for r in res["results"]]
     finally:
@@ -138,8 +150,9 @@ def test_tools_list_and_initialize(tmp_path):
         assert init["result"]["serverInfo"]["name"] == "mem0-companion"
         listing = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, ctx)
         names = {t["name"] for t in listing["result"]["tools"]}
-        assert names == {"conversation_search", "conversation_open",
-                         "conversation_list", "memory_sources"}
+        assert {"conversation_search", "conversation_open",
+                "conversation_list", "memory_sources"} <= names
+        assert "memory_search" in names
         assert mcp.handle_request({"method": "notifications/initialized"}, ctx) is None
     finally:
         ctx.close()

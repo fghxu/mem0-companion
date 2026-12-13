@@ -1,6 +1,6 @@
 # Mem0 VS Code Copilot Adapter — User & Support Manual
 
-> **2026-12-12 — Universal-memory update in progress (revision 2 after review).**
+> **2026-12-12 — Universal-memory update in progress (revision 3 after reviews).**
 > Phase 0 changes **scope only**: default `search_scope="global"` with the
 > configured `user_id`; no memory rewrite and no `user_id` change. Project and
 > workspace are ranking + provenance. Identity unification to `default` is an

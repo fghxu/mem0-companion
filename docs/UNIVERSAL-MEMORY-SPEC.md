@@ -2,12 +2,12 @@
 
 | | |
 |---|---|
-| **Status** | Revision 2 after the 2026-12-12 design review — Phase 0 scope fix is independent of the optional identity migration |
+| **Status** | Revision 3 after the 2026-12-12 design reviews — Phase 0 scope fix is independent of the optional identity migration |
 | **Owner** | Frank (single user, local-only) |
 | **Implementation repo** | `C:\git\mem0-companion` |
 | **Companion design** | [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) |
 | **Supersedes** | [SPEC.md](./SPEC.md) §3.2, §6 (`user_id` / `search_scope`), ADR-009 scoping; [DESIGN.md](./DESIGN.md) §5.4, §6.2, §12.1, §14 scoping |
-| **Migration** | Required — see §9 and the runbook in the design doc |
+| **Migration** | Optional Phase 2 — see §9; Phase 0 does not require it |
 
 ---
 
@@ -24,11 +24,13 @@ This is a change of read policy, not a re-capture. The companion already writes 
 
 ---
 
-> **Revision 2 — 2026-12-12, after review.** The scope fix and the identity
-> migration are now separate. Phase 0 changes **read eligibility only**: default
-> `scope=global`, configured `user_id`, no payload rewrite, no config `user_id`
-> rewrite. Identity unification to `default` is an optional Phase 2. See
-> [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md).
+> **Revision 3 — 2026-12-12, after both reviews.** The scope fix and the
+> identity migration are separate. Phase 0 changes **read eligibility only**:
+> default `scope=global`, configured `user_id`, no payload rewrite, no config
+> `user_id` rewrite. `repo`/`dir` narrow by `project_id` only; reopen evidence
+> is Phase 1. Identity unification to `default` is an optional Phase 2. See
+> [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md)
+> and [DESIGN-REVIEWS-2026-12-12.md](./DESIGN-REVIEWS-2026-12-12.md).
 
 ## 2. Decisions (normative)
 
@@ -69,7 +71,7 @@ This is a change of read policy, not a re-capture. The companion already writes 
 |---|---|---|---|
 | `global` | `{"user_id": USER_ID}` | **Yes** | Universal recall. No project, dir, or run filter. |
 | `mine` | same as `global` | No | Deprecated alias. Accepted to avoid breaking old configs. |
-| `repo` | `{"AND": [{"user_id": USER_ID}, {"OR": [{"project_id": P}, {"app_id": A}, {"agent_id": G}]}]}` (only non-empty branches) | No | Opt-in narrowing. Matches companion records (`project_id`) and official-plugin records (`app_id` / `agent_id`). The standard companion `RepoContext` supplies `project_id` and `app_id`; `agent_id` is added only when the context exposes legacy agent ids. |
+| `repo` | `{"AND": [{"user_id": USER_ID}, {"project_id": P}]}` (only when `P` is non-empty) | No | Opt-in narrowing to the current project's `project_id`. Do **not** add `app_id`/`agent_id` here: `app_id` can collide across Git hosts with the same owner/name. |
 | `dir` | `repo` filter plus `{"dirs": {"contains": D}}` | No | Falls back to `repo` if the directory is empty, then to `global` if the repo is unknown. |
 
 Rules:
@@ -79,6 +81,8 @@ Rules:
 3. The filter shape is the **mem0 OSS** shape: top-level keys, `AND`/`OR`/`NOT`, no `{"metadata": {...}}` nesting. (The old DESIGN §5.4 pseudocode used the wrong shape; the code is authoritative.)
 4. If `repo`/`dir` cannot resolve a project, the request degrades to `global` and logs one warning. It must never return an empty result because a workspace is not a git repository.
 5. Wildcard identities (`"*"`) are rejected as before.
+6. An empty or wildcard configured identity is an error, not a fallback to `default`. Hook/MCP callers must never invent an identity.
+7. `repo`/`dir` use `project_id` only. `app_id`/`agent_id` remain provenance/metadata, not narrowing keys; this avoids matching a different repository with the same owner/name on another Git host.
 
 ### 3.3 What project/workspace may still do
 
@@ -118,9 +122,9 @@ Rules:
 |---|---|
 | FR-PRV-01 | Every memory record keeps the provenance fields from FR-SAVE-02. |
 | FR-PRV-02 | Recall output includes the short session id, the session date, the **recorded source harness**, the workspace (tail or full), and the project. |
-| FR-PRV-03 | The footer uses the **recorded source harness**, never the harness doing the recall. It includes a resume command only when that command is verified for the recorded host; otherwise it says the source cannot be reopened from this record. |
+| FR-PRV-03 | The footer uses the **recorded source harness**, never the harness doing the recall. It includes a resume command only when that command is verified for the recorded host **and the specific session is known**; otherwise it says the source cannot be reopened from this record. |
 | FR-PRV-04 | `memory_sources` returns: `memory_id`, `session_id`, `machine`, `origin`, `source_agent`, `source_harness`, `title`, `workspace`, `project`, `repo_root`, `branch`, `archive_path`, `session_start`, `session_end`, `event_range`, `provenance_quality`, `reopenable`, `reopen_command`, `reopen_reason`, `sync_state`. |
-| FR-PRV-05 | An archive path is offered only when a registry/archive entry actually exists; a resume command only when the recorded host command is verified. Never fabricate a UUID, archive path, or command. |
+| FR-PRV-05 | An archive path is offered only when the **specific file exists**; a resume command only when the recorded host is verified **and the specific session is in the registry/archive**. Never fabricate a UUID, archive path, or command. |
 | FR-PRV-06 | Migration changes **eligibility only**. It does not create an archive or provenance registry entry; a migrated record may be recallable and not reopenable. |
 | FR-PRV-07 | Recall formatting must **not** substitute the current `cfg.host` for a missing recorded host. Missing means `unknown` and `reopenable=false` (unless an archive exists). |
 
@@ -135,6 +139,7 @@ Rules:
 | FR-HAR-05 | Harness identity is stamped in `source_agent`/`host`; cross-host recall is claimed only after the actual-host acceptance tests in §10. |
 | FR-HAR-06 | The installer is idempotent, backs up foreign files, writes only managed blocks/entries, and uninstalls exactly what it wrote. It does not silently change `user_id`. |
 | FR-HAR-07 | The queued capture job carries the source harness, parser, transcript reference, and repo snapshot; retries use that context, not a reloaded config decision. |
+| FR-HAR-08 | The existing `--harness vscode-copilot` flag remains valid and resolves to the `vscode` profile. |
 
 ### 4.5 MCP surface
 
@@ -147,6 +152,8 @@ Rules:
 | `conversation_open` | Existing; return a command only for the **recorded** source harness and only when verified; otherwise return the archive path or `null`. |
 | `conversation_list` | Existing; add `machine?` (default: all machines). |
 
+MCP narrowing rules: read `_meta` from the request `params`, never from tool arguments. Use the client-provided workspace for `repo`/`dir`; never fall back to the server's `os.getcwd()`. Redact returned memory text at the MCP boundary, as the current hook does.
+
 ### 4.6 Migration (optional Phase 2)
 
 | ID | Requirement |
@@ -158,10 +165,11 @@ Rules:
 | FR-MIG-05 | It preserves original identity fields (`migrated_from`), point IDs, vectors, `data`, and timestamps. It never re-embeds or deletes. |
 | FR-MIG-06 | It is idempotent; records already at the target identity are skipped. |
 | FR-MIG-07 | It verifies exact point IDs and `points_count`, and one approved agent-only record becomes visible to the target identity. |
-| FR-MIG-08 | Rollback is proven on a **copy** of the collection before apply; the real rollback restores the original identity and removes `migrated_from`. |
+| FR-MIG-08 | Rollback is proven on a **copy** of the collection before apply; the real rollback restores the original identity and restores or removes `migrated_from` according to its original presence. |
 | FR-MIG-09 | `config.json` is changed **last**, after the data is verified, with a backup. The installer does not silently change `user_id`. |
 | FR-MIG-10 | It skips test scopes (`smoke-test-*`, `test-*`, `install-check`, `alex`, `conc`) unless explicitly included. |
 | FR-MIG-11 | It never creates an archive or provenance registry entry; reopen status is unchanged by migration. |
+| FR-MIG-12 | It takes the point ID from the Qdrant scroll record, never `payload.id`; rollback restores a pre-existing `migrated_from` and touches only points that actually changed. |
 
 ### 4.7 Capture context (worker source of truth)
 
@@ -230,7 +238,7 @@ Rules:
 Only if the user approves Phase 2:
 
 - `user_id` becomes `"default"` for the approved records.
-- `agent_id` and `app_id` are **preserved** (not deleted) for provenance and optional `repo` narrowing.
+- `agent_id` and `app_id` are **preserved** (not deleted) for provenance only; they are not `repo`/`dir` narrowing keys.
 - A `migrated_from` object is added:
   ```json
   {"user_id": "frank", "agent_id": "…", "app_id": "…", "migrated_at": "…"}
@@ -400,7 +408,7 @@ The inventory is a JSON file with `{point_id, old_identity, user_id_present, new
 
 ### 10.1 Phase 0 — Copilot scope fix (no migration)
 
-1. With no `search_scope` in `config.json`, the effective default is `global`; `user_id` is the configured identity. An existing legacy `"repo"` is upgraded only via the explicit `-UpgradeScope` or a manual edit, with a backup.
+1. With no `search_scope` in `config.json`, the effective default is `global`; `user_id` is the configured identity. An existing legacy `"repo"` is preserved unless the operator edits `config.json` manually with a backup. `-UpgradeScope` is a Phase 5 installer convenience, not a Phase 0 dependency.
 2. A fact captured in `C:\git\project-a` is recalled from `C:\git\project-b` without editing config and **without migrating any record**.
 3. No record is rewritten; no `config.json` `user_id` is changed.
 4. An explicit `repo`/`dir` setting is preserved and still narrows.
@@ -409,32 +417,33 @@ The inventory is a JSON file with `{point_id, old_identity, user_id_present, new
    - recall it from a different workspace via first-prompt recall;
    - recall it again via later-trigger recall;
    - repeat in the other direction (save in workspace B, recall in the folderless chat).
-6. Reopen status is evidence-based: `memory_sources` gives the session id and either a verified command or an existing archive; otherwise it says the source cannot be reopened.
+6. Phase 0 verifies the exact source memory and session ID in both recall paths (first-prompt and later-trigger). Reopen status fields are not a Phase 0 gate; they are Phase 1.
 
 ### 10.2 Phase 1 — Provenance/reopen separation
 
 7. Recall uses the **recorded** source harness; it never substitutes the current harness.
 8. `memory_search`/`memory_sources` return `source_harness`, `provenance_quality`, `reopenable`, `reopen_command`, `archive_path`, `reopen_reason`.
 9. The queued job carries `capture_context`; a retry keeps the same harness/parser/transcript/repo snapshot.
+10. Reopen status is evidence-based: `memory_sources` gives the session id and either a verified command or an existing archive; otherwise it says the source cannot be reopened. A stored path that does not exist is not offered.
 
 ### 10.3 Phase 2 — Optional identity migration
 
-10. Only approved records are migrated; every approved point has the target identity.
-11. Rollback was proven on a copy; the real rollback restores the original identity.
-12. `config.json` is changed last and backed up; no record was adopted without evidence.
-13. Migration does not create an archive or registry entry; reopen status is unchanged.
+11. Only approved records are migrated; every approved point has the target identity.
+12. Rollback was proven on a copy; the real rollback restores the original identity, including any pre-existing `migrated_from` value.
+13. `config.json` is changed last and backed up; no record was adopted without evidence.
+14. Migration does not create an archive or registry entry; reopen status is unchanged.
 
 ### 10.4 Phase 3–5 — Harnesses and matrix
 
-14. Claude Code and Codex pass actual-host acceptance in both directions before being called supported.
-15. Codex with a null `transcript_path` is reported as `message-only`, not full transcript.
-16. The capability matrix is published with automatic capture / MCP recall / backfill only / reopen per host.
+15. Claude Code and Codex pass actual-host acceptance in both directions before being called supported.
+16. Codex with a null `transcript_path` is reported as `message-only`, not full transcript.
+17. The capability matrix is published with automatic capture / MCP recall / backfill only / reopen per host.
 
 ### 10.5 Global
 
-17. `scope=mine` behaves exactly like `global` and emits a deprecation warning.
-18. All TC-UNI/TC-CTX/TC-REOPEN/TC-MIG/TC-HAR tests pass; the existing suite stays green.
-19. No non-loopback network is used.
+18. `scope=mine` behaves exactly like `global` and emits a deprecation warning.
+19. All TC-UNI/TC-CTX/TC-REOPEN/TC-MIG/TC-HAR tests pass; the existing suite stays green.
+20. No non-loopback network is used.
 
 ---
 
@@ -446,8 +455,8 @@ The inventory is a JSON file with `{point_id, old_identity, user_id_present, new
 |---|---|---|
 | TC-UNI-01 | unit | Defaults are the configured `user_id` (OS username in tests) and `search_scope="global"`; no identity migration is applied. |
 | TC-UNI-02 | unit | `global` filter is exactly `{"user_id": cfg.user_id}`. |
-| TC-UNI-03 | unit | `mine` filter equals `global` and emits a deprecation warning. |
-| TC-UNI-04 | unit | `repo` filter matches `project_id`, `app_id`, or `agent_id`, only when non-empty. |
+| TC-UNI-03 | unit | `mine` filter equals `global`; `mine` is a deprecated alias (a one-line caller warning is optional). |
+| TC-UNI-04 | unit | `repo` filter matches `project_id` only, when non-empty; `app_id`/`agent_id` are not added. |
 | TC-UNI-05 | unit | `dir` adds `dirs.contains`; empty dir falls back to `repo`; unknown repo falls back to `global`. |
 | TC-UNI-06 | integration | Fact in project A is recalled from project B by default **without migration**; same-project fact ranks first. |
 | TC-UNI-07 | unit | No `app_id` appears in a `global` filter. |
@@ -456,6 +465,8 @@ The inventory is a JSON file with `{point_id, old_identity, user_id_present, new
 | TC-UNI-10 | integration | A record with `agent_id` only and no configured `user_id` is **not** returned by Phase 0 (documented limitation); it is only returned after an approved Phase 2 migration (TC-MIG-07). |
 | TC-UNI-11 | unit | An explicit `search_scope="repo"`/`"dir"` setting is preserved, not replaced by the default. |
 | TC-UNI-12 | integration | A folderless chat (no workspace/project) captures a fact; the fact is recalled by default with `project=unknown`. |
+| TC-UNI-13 | unit | An empty or wildcard configured identity raises; it never falls back to `default`. |
+| TC-UNI-14 | unit | `repo`/`dir` filters use `project_id` only; `app_id`/`agent_id` are not narrowing keys. |
 
 ### 11.2 Migration (optional Phase 2) — TC-MIG-*
 
@@ -472,6 +483,9 @@ The inventory is a JSON file with `{point_id, old_identity, user_id_present, new
 | TC-MIG-09 | unit | `config.json` changes **last**, after verification, with a backup; it is not changed before the data. |
 | TC-MIG-10 | unit | The Phase 0 scope fix and TC-UNI-06 pass with migration disabled. |
 | TC-MIG-11 | integration | Migration does not create an archive/registry entry; reopen status is unchanged. |
+| TC-MIG-12 | unit | The classifier takes the Qdrant point ID from the scroll record, never from `payload.id`. |
+| TC-MIG-13 | unit | Rollback restores a pre-existing `migrated_from` value instead of deleting it. |
+| TC-MIG-14 | unit | Rollback touches only points that the apply step actually changed. |
 
 ### 11.3 Capture context — TC-CTX-*
 
@@ -492,6 +506,7 @@ The inventory is a JSON file with `{point_id, old_identity, user_id_present, new
 | TC-REOPEN-03 | unit | Session id present but no archive/registry → `reopenable=false` with `reopen_reason="no-archive"`. |
 | TC-REOPEN-04 | unit | Archive exists → `archive_path` offered even when no resume command is verified. |
 | TC-REOPEN-05 | unit | Migrated legacy record with no provenance → recallable, `reopenable=false`, no fabricated command. |
+| TC-REOPEN-06 | unit | A stored archive path that does not exist is not offered; `reopenable=false` with an explicit reason. |
 
 ### 11.5 Actual-host acceptance — TC-ACT-*
 
@@ -505,6 +520,9 @@ These run in the installed host, not with fake payloads; they are manual/gated, 
 | TC-ACT-04 | acceptance | Reopen the source or get an explicit “cannot reopen” with the reason. |
 | TC-ACT-05 | acceptance | Repeat the other direction: save in workspace B, recall in the folderless chat. |
 | TC-ACT-06 | acceptance | Explicit `repo`/`dir` config still narrows; no migration was required. |
+| TC-ACT-07 | acceptance | Both first-prompt and later-trigger recall expose the exact source memory/session ID; reopen fields are deferred to Phase 1. |
+
+Phase 0 gates TC-ACT-01/02/03/05/06/07. TC-ACT-04 is a Phase 1 gate.
 
 ### 11.6 Harness — TC-HAR-*
 
@@ -520,6 +538,7 @@ These run in the installed host, not with fake payloads; they are manual/gated, 
 | TC-HAR-08 | unit | `source_agent`/`host` are stamped per harness and survive recall. |
 | TC-HAR-09 | acceptance | Claude Code ↔ VS Code actual-host round-trip before “supported” is claimed. |
 | TC-HAR-10 | acceptance | Codex ↔ VS Code actual-host round-trip; message-only quality is surfaced. |
+| TC-HAR-11 | unit | The existing `--harness vscode-copilot` flag remains valid and resolves to the `vscode` profile. |
 
 ### 11.7 MCP — TC-MCP-*
 
@@ -530,6 +549,7 @@ These run in the installed host, not with fake payloads; they are manual/gated, 
 | TC-MCP-10 | unit | `conversation_search`/`list` accept `machine` and default to all machines. |
 | TC-MCP-11 | unit | `memory_sources` includes `source_harness`, `provenance_quality`, `reopenable`, `reopen_command`, `archive_path`, `reopen_reason`. |
 | TC-MCP-12 | unit | `memory_search` uses the recorded source harness, not the current harness. |
+| TC-MCP-13 | unit | `memory_search` reads `_meta` from request params (not tool arguments), uses the client workspace for `repo`/`dir`, never the server cwd, and redacts returned text. |
 
 ---
 
@@ -537,9 +557,9 @@ These run in the installed host, not with fake payloads; they are manual/gated, 
 
 | Phase | Deliverable | Gate |
 |---|---|---|
-| **Phase 0** | Copilot scope fix only: `global` default, configured `user_id`, deprecated `mine`, no migration, no config `user_id` rewrite, explicit `repo`/`dir` preserved. | TC-UNI-01…12; TC-ACT-01…06 |
-| **Phase 1** | Provenance/reopen separation + `capture_context` worker fix + `memory_search` MCP tool. | TC-CTX-*, TC-REOPEN-*, TC-MCP-08…12 |
-| **Phase 2** | Optional identity unification: approval inventory, backup, rollback on a copy, config last. | TC-MIG-01…11 |
+| **Phase 0** | Copilot scope fix only: `global` default, configured `user_id`, deprecated `mine`, no migration, no config `user_id` rewrite, explicit `repo`/`dir` preserved. | TC-UNI-01…14; TC-ACT-01/02/03/05/06/07 |
+| **Phase 1** | Provenance/reopen separation + `capture_context` worker fix + `memory_search` MCP tool. | TC-CTX-*, TC-REOPEN-*, TC-MCP-08…13, TC-HAR-11; TC-ACT-04 |
+| **Phase 2** | Optional identity unification: approval inventory, backup, rollback on a copy, config last. | TC-MIG-01…14 |
 | **Phase 3** | Claude Code adapter (hooks + transcript + archive). | TC-HAR-01/02/04/06/08/09 |
 | **Phase 4** | Codex adapter (`transcript_path` first; message-only fallback). | TC-HAR-03/05/07/08/10 |
 | **Phase 5** | Capability matrix, docs/manual/test-plan, full regression, eval. | Existing gates + new cases |
@@ -573,14 +593,14 @@ Phase 0 and Phase 1 may ship together only if the worker-context fix is included
 | V-09 | Worker config reload vs handoff context. | Persist `capture_context` in the handoff; worker uses it; add TC-CTX-04. |
 | V-10 | Ownership evidence criteria for optional Phase 2. | Require machine id + session id or explicit user approval; skip everything else. |
 | V-11 | `mem0-local` coexistence (official plugin writes). | Make `mem0-companion` the canonical search surface; do not run two capture engines; leave `mem0-local` for CRUD only. |
-| V-12 | Actual-host acceptance harness. | Manual checklist (TC-ACT-01…06) with screenshots/log excerpts; no fake-payload substitute. |
+| V-12 | Actual-host acceptance harness. | Manual checklist: TC-ACT-01/02/03/05/06/07 (Phase 0), TC-ACT-04 (Phase 1), TC-HAR-09/10 (Phase 3/4); screenshots/log excerpts, no fake-payload substitute. |
 
 ---
 
 ## 15. References
 
-- [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md) — point-by-point response and revision-2 rationale.
-- [20261212_224638-review.md](./20261212_224638-review.md) — the review (OCR transcription).
+- [UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](./UNIVERSAL-MEMORY-REVIEW-RESPONSE.md) — point-by-point response and revision-3 rationale.
+- [DESIGN-REVIEWS-2026-12-12.md](./DESIGN-REVIEWS-2026-12-12.md) — the durable transcript of both design reviews.
 - [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) — architecture, module changes, algorithm, migration runbook.
 - [SPEC.md](./SPEC.md) — historical requirements; §3.2, §6, ADR-009 are superseded by this document.
 - [DESIGN.md](./DESIGN.md) — historical design; §5.4, §6.2, §12.1, §14 scoping is superseded by this document and the new design.

@@ -6,7 +6,7 @@ hook file, the data dir + config, the MCP registration, an optional bridge task,
 smoke gate. `scripts\uninstall.ps1` removes exactly what install wrote and never touches
 your data dir unless you pass `-PurgeData`.
 
-> **2026-12-12 — universal-memory upgrade in progress (revision 2 after review).**
+> **2026-12-12 — universal-memory upgrade in progress (revision 3 after reviews).**
 > Phase 0 changes `search_scope` only; it does **not** change `user_id` and does
 > **not** rewrite memories. Identity unification is an optional Phase 2. Follow
 > [UNIVERSAL-MEMORY-DESIGN.md](./UNIVERSAL-MEMORY-DESIGN.md) §13 for the scope-fix

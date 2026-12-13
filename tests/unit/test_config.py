@@ -49,7 +49,8 @@ def test_cfg_01_defaults(tmp_path):
     assert cfg.dedupe_similarity_threshold is None
     assert cfg.top_k == 5
     assert cfg.max_context_chars == 4000
-    assert cfg.search_scope == "repo"
+    assert cfg.search_scope == "global"
+    assert cfg.search_scope_source == "default"
     assert cfg.min_query_chars == 20
     assert cfg.archive == {"enabled": True, "compress": False, "retention_days": None}
     assert cfg.exclude == {"reasoning_text": False, "tool_results": False, "injected_spans": True}
@@ -215,11 +216,55 @@ def test_cfg_04_enum_validation_fails_loud(tmp_path, bad):
         assert valid in msg
 
 
-def test_cfg_04_search_scope_enum(tmp_path):
+def test_cfg_04_search_scope_enum_accepts_global(tmp_path):
     write_json(tmp_path / "config.json", {"search_scope": "global"})
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.search_scope == "global"
+
+
+def test_cfg_04_search_scope_enum_rejects_unknown(tmp_path):
+    write_json(tmp_path / "config.json", {"search_scope": "everything"})
     with pytest.raises(ConfigError) as exc:
         load_config(data_dir=tmp_path, env={})
     assert "search_scope" in str(exc.value)
+
+
+def test_cfg_04_search_scope_source_enum(tmp_path):
+    write_json(
+        tmp_path / "config.json",
+        {"search_scope": "repo", "search_scope_source": "other"},
+    )
+    with pytest.raises(ConfigError) as exc:
+        load_config(data_dir=tmp_path, env={})
+    assert "search_scope_source" in str(exc.value)
+
+
+def test_cfg_04_explicit_scope_and_source_are_preserved(tmp_path):
+    write_json(
+        tmp_path / "config.json",
+        {"search_scope": "dir", "search_scope_source": "user"},
+    )
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.search_scope == "dir"
+    assert cfg.search_scope_source == "user"
+
+
+def test_cfg_04_legacy_repo_without_source_is_preserved_with_warning(tmp_path):
+    write_json(tmp_path / "config.json", {"search_scope": "repo"})
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.search_scope == "repo"
+    assert cfg.search_scope_source == "user"
+    assert any("search_scope" in warning for warning in cfg.warnings)
+
+
+def test_cfg_04_scope_change_never_changes_user_id(tmp_path):
+    write_json(
+        tmp_path / "config.json",
+        {"user_id": "frank", "search_scope": "global"},
+    )
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.user_id == "frank"
+    assert cfg.user_id != "default"
 
 
 def test_cfg_04_copilot_memory_enum(tmp_path):
