@@ -2,6 +2,27 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
+## 2026-12-13 — TC-ACT live run: two reopen bugs found and fixed (`e1e89f9`)
+
+**Live install:** `install.ps1 -HookCoverage full -Force` at 03:03 (host `vscode`,
+scope `global`/default, filter `{'user_id': 'frank'}`, LLM :3030 up). Hooks point at
+the repo working tree, so code fixes are live without reinstall.
+
+**Diagnosis:** user's "no save/recall" was a timing race — capture finished 03:15:18,
+~2 min after the recall question at 03:13:18; 10 memories verifiably in Qdrant.
+
+**Fixed (red→green):** `reopen.status_for` rejected live archives (capture stores
+`archive_path` as a *directory* holding `events.jsonl`; the check required a file) and
+`capture.resolve_host` recorded `host="unknown"` because the copilot-events parser's
+placeholder shadowed `cfg.host` — reopen could never offer a verified resume command.
+Tests: `test_reopen_10/11/12`, `test_unknown_parsed_host_falls_back_to_config_host`.
+
+**Next action:** user re-asks the recall question in a NEW chat for TC-ACT-02/03/07
+evidence (fact now saved); TC-ACT-04 reopen evidence comes from a *new* capture (old
+registry row keeps `host=unknown`; do not mutate data). Then TC-ACT-01/05/06, TC-HAR-09/10.
+
+---
+
 ## 2026-12-13 — Phase 5 (installer/backfill/docs) GREEN — release code-complete
 
 **Done:** harness-aware `install.py` verbs + dispatcher `notify` action (`1598be5`);
