@@ -34,6 +34,17 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "mem0-companion"
 SERVER_VERSION = "0.1.0"
 
+# Mirrors memory_core.CODING_MEMORY_CATEGORIES. Spelled out because memory_core is
+# only importable once adapter/core is on sys.path (llm_provider gap G3), and the
+# tool schema must be importable without it.
+CATEGORIES: tuple[str, ...] = (
+    "project_knowledge",
+    "decisions_and_constraints",
+    "workflows",
+    "problems_and_fixes",
+    "results",
+)
+
 
 class ToolInputError(ValueError):
     pass
@@ -134,6 +145,33 @@ TOOL_DEFS: list[dict[str, Any]] = [
         },
         "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
     },
+    {
+        "name": "memory_add",
+        "description": (
+            "Save a durable fact. Always pass the current workspace path in `cwd` when a "
+            "workspace is open: the server uses it to match the active chat session, and "
+            "without it the write can only be matched by recency. Do not pass a user id; "
+            "the server records host and identity. Use this instead of any other memory "
+            "server — only this one writes provenance."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "category": {"type": "string", "enum": list(CATEGORIES)},
+                "cwd": {
+                    "type": "string",
+                    "description": (
+                        "Always pass the current workspace path when one is open; the "
+                        "server uses it to match the active chat session."
+                    ),
+                },
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": False},
+    },
 ]
 
 
@@ -170,7 +208,26 @@ def call_conversation_open(ctx, arguments: Any) -> dict[str, Any]:
     if res.get("status") != "ok":
         # never fabricate a path; name the archive as the source of truth (TC-MCP-05)
         raise ToolInputError(res.get("error") or f"Session {session_id!r} not found in the archive.")
-    return res
+    # PI-4.6: add the UI fields. render_archive already proved the archive
+    # exists, so status_for reads the session row rather than a fake path.
+    row = ctx.registry.get_session(machine, session_id) or {}
+    status = reopen.status_for({
+        "host": row.get("host"),
+        "session_id": session_id,
+        "machine": machine,
+        "session_start": row.get("session_start"),
+    }, ctx.registry)
+    return {
+        **res,
+        "workspace_path": res.get("workspace") or row.get("workspace_path"),
+        "title": res.get("title") or row.get("title"),
+        "ui_steps": status["ui_steps"],
+        "terminal_cli_only": status["terminal_cli_only"],
+        "terminal_cli_resume": status["terminal_cli_resume"],
+        # CLI hosts only; a VS Code chat has no external reopen command.
+        "resume_command": status["reopen_command"],
+        "open_hint": f'code -r "{res["markdown_path"]}"',
+    }
 
 
 def call_conversation_list(ctx, arguments: Any) -> dict[str, Any]:
@@ -250,6 +307,8 @@ def _memory_row(m: dict, ctx) -> dict[str, Any]:
     text = str(m.get("memory") or m.get("text") or "")
     return {
         "id": m.get("id"),
+        # PI-4.1: memory_id is the documented name; id stays for existing callers.
+        "memory_id": m.get("id"),
         "text": memory_core.redact(text),
         "score": m.get("score"),
         "session_id": meta.get("session_id"),
@@ -259,6 +318,131 @@ def _memory_row(m: dict, ctx) -> dict[str, Any]:
         "project": meta.get("project_id"),
         "session_start": meta.get("session_start"),
         **status,
+    }
+
+
+def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
+    """Save a durable fact **with provenance** (PROVENANCE-INTEGRITY-SPEC PI-2).
+
+    Order is the contract: resolve the session -> ensure the registry row -> sync
+    the archive/index -> redact -> extract -> link every returned id. The archive
+    therefore exists even when the extraction LLM is down, so the source stays
+    discoverable. Identity is never an argument: ``cfg.user_id`` is used.
+    """
+    from datetime import datetime, timezone
+
+    from mem0_adapter import (
+        archive_sync,
+        capture,
+        llm_provider,
+        session_context,
+    )
+
+    args = _as_object(arguments)
+    _reject_unknown(args, {"content", "category", "cwd"})
+    content = _require_str(args, "content")[:20000]
+    category = _optional_str(args, "category")
+    if category is not None and category not in CATEGORIES:
+        raise ToolInputError("Unknown memory category.")
+    # A missing cwd is the known cause of a recency/low match; the description and
+    # the instruction block both require it whenever a workspace is open (PI-2.11).
+    cwd = _optional_str(args, "cwd") or _meta_workspace(params)
+
+    ref = session_context.resolve_active_session(ctx.cfg, cwd=cwd, meta=params)
+    repo = ctx.repo_for(cwd) if cwd else None
+    row = session_context.ensure_session(ctx.registry, ctx.cfg, ref, repo=repo,
+                                         workspace_path=cwd)
+
+    sync: dict[str, Any] = {"status": "skipped", "indexed": False}
+    if ref.source != "manual":
+        sync = archive_sync.sync_archive_and_index(
+            ctx.cfg, session_id=ref.session_id, hook_input={"cwd": cwd},
+            registry=ctx.registry, repo=repo,
+        )
+
+    quality = ("manual" if ref.source == "manual"
+               else "full" if sync.get("status") == "ok"
+               else "metadata-only")
+    session_start = (row or {}).get("session_start") or (
+        datetime.now(timezone.utc).isoformat(timespec="seconds")
+    )
+
+    metadata: dict[str, Any] = {
+        "source_agent": getattr(ctx.cfg, "source_agent", None) or "vscode-copilot",
+        "host": getattr(ctx.cfg, "host", None) or "unknown",
+        "session_id": ref.session_id,
+        "workspace_path": cwd or (row or {}).get("workspace_path"),
+        "project_id": getattr(repo, "project_id", None) if repo else None,
+        "repo_root": getattr(repo, "root", None) if repo else None,
+        "git_remote": getattr(repo, "identity", None) if repo else None,
+        "branch": getattr(repo, "branch", None) if repo else None,
+        "session_start": session_start,
+        "origin": "live",
+        "machine": ctx.cfg.machine_id,
+        "capture_version": capture.CAPTURE_VERSION,
+        "provenance_quality": quality,
+        "memory_source": "memory_add",
+    }
+    if category:
+        metadata["categories"] = [category]
+    metadata = capture.strip_identity_keys(metadata)
+
+    def _reopen() -> dict[str, Any]:
+        try:
+            return reopen.status_for(metadata, ctx.registry)
+        except Exception:  # noqa: BLE001 - reopen must never fail a write
+            return {"reopen_kind": "none", "reopenable": False, "actionable": False,
+                    "reopen_reason": "no-archive", "title": None,
+                    "ui_steps": [], "terminal_cli_only": False,
+                    "terminal_cli_resume": None, "reopen_command": None,
+                    "agent_instruction": reopen.STOP_INSTRUCTION}
+
+    match = {"matched_on": ref.matched_on, "confidence": ref.confidence,
+             "ambiguous": ref.ambiguous}
+
+    messages = llm_provider.redact_before_egress(
+        [{"role": "user", "content": content}], ctx.cfg
+    )
+    try:
+        # llm_provider.memory() honours the configured extraction provider
+        # (openai/anthropic/bedrock); for stack/auto it delegates to
+        # local_swap.memory(), so the existing test seam still applies (PI-2.10).
+        res = llm_provider.memory(ctx.cfg).add(
+            messages, user_id=ctx.cfg.user_id, run_id=ref.session_id,
+            metadata=metadata, infer=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - a provider failure is a result, not an error
+        return {
+            "status": "error",
+            "retryable": True,
+            "reason": str(exc),
+            "memory_ids": [],
+            "session_id": ref.session_id,
+            "session_source": ref.source,
+            "session_match": match,
+            "provenance_quality": quality,
+            "archive_path": sync.get("archive_path"),
+            "reopen": _reopen(),
+        }
+
+    ids = [item.get("id") for item in (res or {}).get("results", []) if item.get("id")]
+    for memory_id in ids:
+        try:
+            # link_memory never rewrites session_id on conflict (S710), so an
+            # update of an older memory keeps its original provenance.
+            ctx.registry.link_memory(memory_id, ctx.cfg.machine_id, ref.session_id)
+        except Exception:  # noqa: BLE001 - a link failure must not lose the memory
+            pass
+
+    return {
+        "status": "ok",
+        "memory_ids": ids,
+        "session_id": ref.session_id,
+        "session_source": ref.source,
+        "session_match": match,
+        "provenance_quality": quality,
+        "archive_path": sync.get("archive_path"),
+        "reopen": _reopen(),
     }
 
 
@@ -277,8 +461,29 @@ def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
                 + (f" (superseded by {replaced!r})." if replaced else "."))
         if ctx.registry.is_dup_marked(memory_id):
             raise ToolInputError(f"Memory {memory_id!r} is marked as a duplicate.")
-        raise ToolInputError(
-            f"No provenance for memory {memory_id!r} (written outside companion capture).")
+        # PI-4.3: the stored Qdrant payload is the last provenance left.
+        from mem0_adapter import local_swap
+
+        payload = local_swap.payload_for_memory(ctx.cfg, memory_id)
+        if payload and payload.get("session_id"):
+            return {
+                "status": "ok",
+                "memory_id": memory_id,
+                "provenance_quality": "metadata-only",
+                "source": "payload",
+                **reopen.status_for(payload, ctx.registry),
+            }
+        # PI-4.4: nothing is known. This is a normal result, not an error — the
+        # caller must stop instead of probing host storage for a session id.
+        return {
+            "status": "no-provenance",
+            "memory_id": memory_id,
+            "reopen_kind": "none",
+            "reopenable": False,
+            "actionable": False,
+            "agent_instruction": reopen.STOP_INSTRUCTION,
+            "message": f"No provenance for memory {memory_id!r}.",
+        }
     if ctx.registry.is_dup_marked(memory_id):
         # A dup-marked memory still has a row, but it is superseded (S713).
         raise ToolInputError(f"Memory {memory_id!r} is marked as a duplicate.")
@@ -310,9 +515,9 @@ def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
         "archive_path": row.get("archive_path"),
         "provenance_quality": row.get("provenance_quality") or "full",
     }, ctx.registry)
-    for key in ("source_harness", "provenance_quality", "reopenable",
-                "reopen_command", "reopen_reason"):
-        out[key] = status.get(key)
+    for key, value in status.items():
+        if key != "archive_path":
+            out[key] = value
     return out
 
 
@@ -434,6 +639,8 @@ def _dispatch(ctx: ConversationContext, name: str, arguments: Any,
         return call_conversation_list(ctx, arguments)
     if name == "memory_search":
         return call_memory_search(ctx, arguments, params)
+    if name == "memory_add":
+        return call_memory_add(ctx, arguments, params)
     if name == "memory_sources":
         return call_memory_sources(ctx, arguments)
     raise ToolInputError(f"Unknown tool: {name}")
@@ -476,9 +683,10 @@ def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | N
         failure: Exception | None = None
         payload: Any = None
         try:
-            if name == "memory_search":
-                # _meta lives on params; keep _dispatch's 3-arg contract for callers.
-                payload = call_memory_search(ctx, params.get("arguments"), params)
+            if name in ("memory_search", "memory_add"):
+                # _meta lives on params: memory_search reads the client workspace
+                # from it, memory_add reads the session id (PI-2.2).
+                payload = _dispatch(ctx, name, params.get("arguments"), params)
             else:
                 payload = _dispatch(ctx, name, params.get("arguments"))
             result = _tool_response(payload)

@@ -321,6 +321,7 @@ def capture_session(
             sync = archive_sync.sync_archive_and_index(
                 cfg, session_id=session_id, hook_input=hook_input, store=store,
                 registry=registry, repo=repo, force_index=True,
+                respect_master_switch=False,
             )
             if sync.get("status") in ("ok", "rotated"):
                 archived_bytes = sync.get("archived_bytes", 0)

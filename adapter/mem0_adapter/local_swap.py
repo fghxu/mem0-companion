@@ -162,6 +162,24 @@ def reset_memory_singleton() -> None:
     _MEMORY_SINGLETON = None
 
 
+def payload_for_memory(cfg, memory_id: str) -> dict | None:
+    """Qdrant payload metadata for one memory id (SPEC PI-4.3 fallback).
+
+    Used when the provenance registry has no row: the metadata mem0 stored with
+    the memory is the only provenance left. Returns the flattened metadata dict
+    (with ``id`` set) or None on any failure — never raises.
+    """
+    try:
+        item = memory(cfg).get(memory_id)  # mem0 2.x: {id, memory, metadata}
+    except Exception:  # noqa: BLE001 - provenance lookup must never raise
+        return None
+    if not item:
+        return None
+    meta = dict(item.get("metadata") or {})
+    meta.setdefault("id", memory_id)
+    return meta
+
+
 # ---------------------------------------------------------------- §5.4 filter builder
 
 

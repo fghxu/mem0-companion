@@ -291,13 +291,24 @@ def _reopen_field(m: dict, meta: dict, key: str):
     return meta.get(key)
 
 
-def _recall_footer(full_id: str | None, command, archive, reason) -> str:
-    if command:
+def _recall_footer(full_id: str | None, command, archive, reason,
+                   kind: str | None = None, host: str = "") -> str:
+    """Host-accurate footer (DESIGN §5.1).
+
+    A recorded VS Code host has no external chat URI, so a legacy
+    ``reopen_command`` field on an older payload is ignored — otherwise a stale
+    ``copilot --resume`` would reappear as an IDE reopen claim.
+    """
+    if host == "vscode":
+        command = None
+    if kind == "terminal-cli" and command:
         return f"Reopen a source chat: {command}"
     if archive:
         return f"Open the archived source: {archive}"
     if full_id:
-        return f"Source chat cannot be reopened from this record ({reason or 'no verified reopen path'})."
+        return (f"Source chat cannot be reopened from this record "
+                f"({reason or 'no verified reopen path'}). Tell the user; "
+                f"do not probe VS Code or .copilot storage.")
     return ""
 
 
@@ -313,6 +324,7 @@ def format_recall(memories: list[dict], cfg) -> str:
         return ""
     full_id: str | None = None
     footer_command = footer_archive = footer_reason = None
+    footer_kind = footer_host = None
     body_lines: list[str] = []
     for m in memories:
         text = _collapse(m.get("memory") or m.get("text") or "")
@@ -326,8 +338,10 @@ def format_recall(memories: list[dict], cfg) -> str:
         host = str(meta.get("host") or meta.get("source_harness") or "unknown")
         workspace = _workspace_tail(meta.get("workspace_path"))
         project = str(meta.get("project_id") or meta.get("app_id") or "unknown")
+        title = _collapse(_reopen_field(m, meta, "title") or "")
         entry = (f"• {text}\n"
-                 f"  [session {short} · {date} · {host} · {workspace} · project {project}]")
+                 f"  [session {short} · {date} · {host} · {workspace} · project {project}"
+                 f"{f' · “{title}”' if title else ''}]")
         tentative = "\n".join([RECALL_HEADING, *body_lines, entry])
         if full_id is None and sid:
             footer = _recall_footer(
@@ -335,9 +349,12 @@ def format_recall(memories: list[dict], cfg) -> str:
                 _reopen_field(m, meta, "reopen_command"),
                 _reopen_field(m, meta, "archive_path"),
                 _reopen_field(m, meta, "reopen_reason"),
+                _reopen_field(m, meta, "reopen_kind"),
+                host,
             )
         else:
-            footer = _recall_footer(full_id, footer_command, footer_archive, footer_reason)
+            footer = _recall_footer(full_id, footer_command, footer_archive,
+                                    footer_reason, footer_kind, footer_host)
         if len(tentative) + (1 + len(footer) if footer else 0) > budget:
             break
         body_lines.append(entry)
@@ -346,9 +363,12 @@ def format_recall(memories: list[dict], cfg) -> str:
             footer_command = _reopen_field(m, meta, "reopen_command")
             footer_archive = _reopen_field(m, meta, "archive_path")
             footer_reason = _reopen_field(m, meta, "reopen_reason")
+            footer_kind = _reopen_field(m, meta, "reopen_kind")
+            footer_host = host
     if not body_lines:
         return ""
-    footer = _recall_footer(full_id, footer_command, footer_archive, footer_reason)
+    footer = _recall_footer(full_id, footer_command, footer_archive, footer_reason,
+                            footer_kind, footer_host)
     out = "\n".join([RECALL_HEADING, *body_lines])
     return f"{out}\n{footer}" if footer else out
 

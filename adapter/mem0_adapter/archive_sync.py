@@ -76,11 +76,17 @@ def sync_archive_and_index(
     registry=None,
     repo=None,
     force_index: bool = False,
+    respect_master_switch: bool = True,
 ) -> dict[str, Any]:
-    """Append new transcript bytes, enrich the session row, re-index. Never raises."""
+    """Append new transcript bytes, enrich the session row, re-index. Never raises.
+
+    ``respect_master_switch`` is False only for ``capture_session``, which has its
+    own ``cfg.archive.enabled`` gate: turning off the stop-time sync must not stop
+    a flush from archiving.
+    """
     del store  # reserved: the evidence store is not needed for an archive copy
     machine = getattr(cfg, "machine_id", "") or ""
-    if not _sync_enabled(cfg):
+    if respect_master_switch and not _sync_enabled(cfg):
         return _result(session_id=session_id, status="disabled",
                        skipped_reason="disabled")
 

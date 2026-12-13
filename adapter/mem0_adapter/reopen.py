@@ -1,9 +1,10 @@
-"""Shared reopen status for one memory payload (DESIGN §6.4).
+"""Shared reopen status for one memory payload (DESIGN §5, SPEC §4.2–§4.4).
 
 Recall and reopening are separate promises: a supported host alone is not
 enough — the helper requires a specific registry session row before offering a
 resume command, and the archive path must exist on disk. Never fabricate a
-command or a path.
+command or a path, and never present ``copilot --resume`` as a VS Code IDE
+reopen (VS Code has no external chat URI).
 """
 from __future__ import annotations
 
@@ -12,57 +13,112 @@ from typing import Any
 
 from mem0_adapter import scoping
 
+# A LIST of short steps (SPEC §4.2). No {markdown} placeholder: status_for runs
+# during recall, before conversation_open has rendered anything.
+UI_STEPS_VSCODE = (
+    "Open the Copilot Chat view.",
+    "Open the Chat view menu and choose \"Show Chats\".",
+    "Select \"{title}\" ({date}).",
+)
+UI_STEPS_VSCODE_UNTITLED = (
+    "Open the Copilot Chat view.",
+    "Open the Chat view menu and choose \"Show Chats\".",
+    "Select the chat from {date}.",
+)
+STOP_INSTRUCTION = (
+    "Stop: no session provenance exists for this memory. Tell the user it "
+    "cannot be reopened. Do not probe VS Code, .copilot, or workspaceStorage "
+    "paths; nothing there can be used to reopen it."
+)
+
+_ARCHIVE_NAMES = ("events.jsonl", "messages.jsonl")
+
 
 def _archive_exists(archive_path: str) -> bool:
-    """True when the stored archive is a real file, or a capture directory that
-    actually holds an events transcript. Live capture stores archive_path as a
-    directory (archive/<machine>/<session>/events.jsonl), so a bare directory
-    check is not enough — require the transcript inside it."""
+    """True when the stored archive is a real transcript file, or a capture
+    directory (archive/<machine>/<session>/) that actually holds one. Live
+    capture stores archive_path as a directory, so a bare directory check is
+    not enough — require the transcript inside it."""
     path = Path(archive_path)
     if path.is_file():
-        return True
-    return path.is_dir() and (path / "events.jsonl").is_file()
+        return path.name in _ARCHIVE_NAMES or any(
+            path.name == f"{name}.gz" for name in _ARCHIVE_NAMES
+        )
+    if not path.is_dir():
+        return False
+    for name in _ARCHIVE_NAMES:
+        if (path / name).is_file() or (path / f"{name}.gz").is_file():
+            return True
+    return False
 
 
 def status_for(meta: dict, registry: Any = None) -> dict[str, Any]:
-    """Return {source_harness, provenance_quality, reopenable, reopen_command,
-    archive_path, reopen_reason} for one memory payload."""
+    """Return the full SPEC §4.2 reopen contract for one memory payload.
+
+    Precedence is normative (SPEC §4.4): manual session first, then a verified
+    CLI command, then an existing archive, then nothing.
+    """
     meta = meta or {}
-    host = str(meta.get("host") or meta.get("source_harness") or "unknown")
-    session_id = meta.get("session_id")
-    quality = meta.get("provenance_quality") or (
-        "metadata-only" if session_id else "none"
-    )
+    host = str(meta.get("host") or meta.get("source_harness") or "unknown").lower()
+    sid = meta.get("session_id")
+    quality = meta.get("provenance_quality") or ("metadata-only" if sid else "none")
     session = (
-        registry.get_session(meta.get("machine"), session_id)
-        if (registry and session_id) else None
+        registry.get_session(meta.get("machine"), sid)
+        if (registry and sid) else None
     )
-    archive_path = (session or {}).get("archive_path") if session else None
-    if archive_path and not _archive_exists(archive_path):
-        archive_path = None
-    # A verified host is not enough: require a specific session row as evidence
-    # that the session exists before offering a resume command.
-    command = (
-        scoping.resume_command(host, session_id)
-        if (session and scoping.command_verified(host)) else None
-    )
-    if not session_id:
-        reason = "no-session-id"
-    elif not session:
-        reason = "no-archive"
-    elif archive_path and quality == "message-only":
-        reason = "partial-archive"
-    elif command or archive_path:
-        reason = None
-    elif host == "unknown":
-        reason = "no-archive"
+    manual = (session or {}).get("parser") == "manual"
+    title = (session or {}).get("title")
+    date = str((session or {}).get("session_start")
+               or meta.get("session_start") or "")[:10]
+
+    archive = (session or {}).get("archive_path")
+    if archive and not _archive_exists(archive):
+        archive = None
+    terminal = scoping.resume_command(host, sid, verified_only=False) if sid else None
+    verified = scoping.command_verified(host)
+
+    reopen_command = terminal_resume = None
+    steps: list[str] = []
+    reason = None
+
+    if manual:  # 1. a manual note wins over every host branch
+        kind, reason = "none", "manual-session"
     else:
-        reason = "unverified-command"
+        if verified and terminal and host != "vscode":
+            kind, reopen_command = "terminal-cli", terminal  # 2. CLI host
+        elif archive:
+            kind = "archive"                                 # 3. archive
+        else:
+            kind = "none"                                    # 4. nothing
+        if host == "vscode" and session:
+            # A true terminal command, never presented as an IDE reopen claim.
+            terminal_resume = terminal
+            template = UI_STEPS_VSCODE if title else UI_STEPS_VSCODE_UNTITLED
+            steps = [s.format(title=title or "", date=date or "unknown date")
+                     for s in template]
+        if kind == "none":
+            if not sid:
+                reason = "no-session-id"
+            elif not session or host == "unknown":
+                reason = "no-archive"
+            else:
+                reason = "unverified-command"
+        elif archive and quality == "message-only":
+            reason = "partial-archive"
+
+    actionable = kind != "none"
     return {
         "source_harness": host,
         "provenance_quality": quality,
-        "reopenable": bool(command or archive_path),
-        "reopen_command": command,
-        "archive_path": archive_path,
+        "reopen_kind": kind,
+        "reopenable": actionable,
+        "actionable": actionable,
+        "reopen_command": reopen_command,
+        "terminal_cli_resume": terminal_resume,
+        "terminal_cli_only": bool(reopen_command or terminal_resume),
+        "ui_steps": steps,
+        "title": title,
+        "archive_path": archive,
         "reopen_reason": reason,
+        "agent_instruction": None if actionable else STOP_INSTRUCTION,
     }
