@@ -11,18 +11,27 @@ evidence path for every row.
   `host=vscode`, `source_agent=vscode-copilot`, `machine=colmar-a`,
   `archive_sync_enabled=True` (default), `memory_session_window_seconds=900`
   (default), `memory_ambiguity_seconds=5` (default).
-- Stack: Qdrant `:6333` → 200, local LLM `:3030` → 200.
+- Stack: Qdrant `:6333` → 200; local LLM `:3030` → connection refused (see below).
 - Live MCP file: `%USERPROFILE%\.copilot\mcp-config.json` (key `mcpServers`).
+- Surface applied live during the run:
+  `apply-surface --disable-local allowlist` → `mem0-local.tools =
+  ["list_memories","update_memory","delete_memory"]`, `env` preserved. The
+  operator then chose removal as the shipped default, so `install.ps1
+  -SingleSurface` now defaults to `remove`; a future install drops `mem0-local`
+  entirely (backed up to `.bak-<UTC>`, path printed by `uninstall.ps1`).
 - Rows marked **PASS (live)** were exercised through the real MCP tools from a
   live VS Code chat after the surface was applied and the servers restarted.
   Rows marked **PASS** were verified programmatically against the live install
   (scripted call or unit gate). **PENDING** rows need operator action.
-- **Blocker found and fixed during this run:** VS Code launches
-  `conversation_mcp.py` by direct path with no `PYTHONPATH`, and the bootstrap
-  omitted `adapter/core`, so every `import memory_core` failed
-  ("No module named 'memory_core'"). Fixed in `283a972` with subprocess
-  regression tests TC-PI-60..62. In-process tests could not see it because the
-  test module adds `adapter/core` to `sys.path` itself.
+- **Two bugs found and fixed during this run** (both invisible to in-process
+  tests, which is the value of running the real host):
+  1. VS Code launches `conversation_mcp.py` by direct path with no `PYTHONPATH`,
+     and the bootstrap omitted `adapter/core`, so every `import memory_core`
+     failed ("No module named 'memory_core'"). Fixed in `283a972` with subprocess
+     regression tests TC-PI-60..62.
+  2. `memory_sources` hardcoded "tombstoned by dedupe" and ignored the stored
+     reason, so a user `memory_delete` read as a dedupe merge. Fixed with
+     TC-PI-53b.
 - **Extraction LLM `127.0.0.1:3030` was DOWN for this run** (Qdrant `:6333` up).
   That is a useful negative result: `memory_add` returned
   `status=error retryable=true` with `memory_ids=[]` while still writing the
@@ -70,7 +79,7 @@ evidence path for every row.
 |---|---|---|---|
 | PI-ACT-16 | `memory_sources` for a memory written outside companion capture (or an unknown id) returns `status=no-provenance`, `actionable=false`, and the stop instruction — not an MCP error. | Tool response | **PASS (live)** 2026-12-13. `memory_sources {"memory_id":"pi-act-16-probe-unknown-live"}` → normal result `status=no-provenance`, `reopen_kind=none`, `actionable=false`, `agent_instruction` = the stop instruction — no MCP error. |
 | PI-ACT-17 | After PI-ACT-16, the agent stops and tells the user; the session log shows **no** reads of `.copilot/session-state` or `workspaceStorage`. | Session log | **PASS (live)** 2026-12-13, with one honest caveat. After the `no-provenance` result the agent stopped and reported it; no `.copilot/session-state` or `workspaceStorage` read followed that call, and `workspaceStorage` was never touched anywhere in the run. Caveat: the same chat listed `.copilot\session-state\<sid>\events.jsonl` once, but that was the PI-ACT-10 archive-vs-live size measurement (a checklist task), not a reopen hunt triggered by PI-ACT-16. Cleanest evidence is the probe chat `c9bb2c8c-…`: its transcript is a single `memory_add` call with zero filesystem probing. |
-| PI-ACT-18 | A tombstoned memory still returns the tombstone error (that path must stay actionable). | Tool response | **PASS (unit)** 2026-12-13. TC-PI-53: `memory_delete` → `registry.tombstone(reason="memory_delete")` → `memory_sources` raises the tombstone error (still actionable). No tombstone exists in the live registry yet (`provenance.sqlite3` `tombstones` empty), so the live row is **PENDING (operator)**: delete a memory via `memory_delete`, then call `memory_sources` on it. |
+| PI-ACT-18 | A tombstoned memory still returns the tombstone error (that path must stay actionable). | Tool response | **PASS (live)** 2026-12-13. `memory_delete {"memory_id":"ff4fa7f8-…"}` → `{"status":"ok","tombstoned":true}`; `memory_sources` on the same id then raises the tombstone error (still actionable, not `no-provenance`). Registry row: `tombstones(memory_id=ff4fa7f8-…, reason='memory_delete', replaced_by=NULL, deleted_at=2026-12-14T00:00:57Z)`. **Bug found:** the error text hardcoded "tombstoned by dedupe" and ignored the stored reason, so a user delete read as a dedupe merge. Fixed to report `reason` (TC-PI-53b); needs a server restart to show live. |
 | PI-ACT-19 | The session row created by the stop-time sync has a `title`, `session_start`, `workspace`, and `host` — not just an id and a cursor. `ui_steps` shows the real title. | `memory_sources` + `conversation_list` | **PASS** 2026-12-13. Row `e7389cac-…`: `title="You are implementing the provenance-integrity release in C:\git\mem0-companion. "`, `session_start=2026-12-13…`, `workspace_path=C:\git\mem0-companion`, `host=vscode`, `archive_path=…\archive\colmar-a26a0297\e7389cac-…`. `ui_steps` step 3 quotes that title verbatim. |
 | PI-ACT-20 | A `manual-YYYYMMDD` session returns `reopen_kind=none` with no `terminal_cli_resume` and `ui_steps=[]`, even on the VS Code host. | Tool response | **PASS** 2026-12-13. `reopen.status_for` for `manual-20261213` on host `vscode` → `reopen_kind=none`, `reopen_reason=manual-session`, `terminal_cli_resume=null`, `ui_steps=[]`, `actionable=false`. The manual short-circuit runs before the vscode branch, so the row's title never leaks into `ui_steps`. |
 

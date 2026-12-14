@@ -2,6 +2,30 @@
 
 *(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
+## 2026-12-13 — Live MCP test round: 2 host-only bugs fixed, `remove` is the default
+
+**Live rows now PASS:** PI-ACT-02/03/04/05/07/08/09/11/12/14/16/17/18
+(`2bfffb4`). Only PI-ACT-15 (manual UI clicks) stays operator-only.
+
+**Bugs only the real host could surface** (`283a972` + this commit):
+`conversation_mcp.py` omitted `adapter/core` from its bootstrap, so every
+`import memory_core` failed in VS Code (TC-PI-60..62 subprocess tests); and
+`memory_sources` hardcoded "tombstoned by dedupe", mislabelling a user delete
+(TC-PI-53b).
+
+**PI-6.4 landed:** `-SingleSurface` default is now **`remove`** (TC-PI-47) —
+V-PI-01/09 answered live. `uninstall.ps1` prints the `.bak-<UTC>` path instead of
+guessing the entry back. SPEC/DESIGN annotated as superseded.
+
+**Suite:** 847 unit + 177 smoke green. Pre-existing flakes, not ours:
+`test_two_writers_no_interleaving` (concurrent subprocess writers) passes in
+isolation.
+
+**Next action:** restart `mem0-companion` to pick up the tombstone message fix;
+operator runs PI-ACT-15 and starts `:3030` for a full-extraction `memory_add`.
+
+---
+
 ## 2026-12-13 — Provenance-integrity release: Phase A + B green, host checklist run
 
 **Commits (on red-tests baseline `5cf2dbb`):** `0e5617c` A1 `session_context.py`;

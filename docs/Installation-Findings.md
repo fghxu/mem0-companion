@@ -347,3 +347,61 @@ to params only). Two tests added.
 - **Real** `install.ps1` on this PC → exit 0, and a hand-added `top_k: 7` in `config.json`
   **survived** the run (D17/merge proven against the live install, not just fakes). Test key
   removed afterwards; `dispatcher.py session-start` still exits 0.
+
+---
+
+## 2026-12-13 (provenance-integrity host run): D18 — D6 regressed for `memory_core`
+
+**Symptom in the live host.** Every `mem0-companion` tool that touches the evidence
+store or the repo lookup failed in VS Code:
+
+```
+Conversation tool failed: No module named 'memory_core'
+```
+
+`memory_add`, `memory_search` with a `cwd`, and anything else reaching
+`ConversationContext.repo_for()` / `session_context._open_evidence_store()` was
+affected. `conversation_search`/`conversation_list`/`memory_sources` still worked,
+which made it look like a data problem rather than an import problem.
+
+**Root cause.** D6 was fixed by adding a bootstrap to `conversation_mcp.py`, but it
+added only `adapter\` — not `adapter\core`:
+
+```python
+for _p in (_HERE.parent,):          # <- core missing
+```
+
+`mem0_adapter` therefore imported fine, and so did everything that imports only
+stdlib or sibling modules. `memory_core` lives in `adapter\core\`, so it failed on
+first use. `dispatcher.py`, `autoschedule.py` and `handoff.py` all use the correct
+two-entry form (`_HERE.parent, _HERE.parent / "core"`); the MCP server was the
+odd one out.
+
+**Why the suite missed it.** Every test module that needs `memory_core` puts
+`adapter\core` on `sys.path` itself (`test_conversation_mcp.py:15-17`), so the
+in-process tests ran with the path the *test* provided, not the one the *server*
+provides. A green suite said nothing about the launch path VS Code actually uses.
+
+**Fix.** `conversation_mcp.py` now bootstraps `(_HERE.parent, _HERE.parent / "core")`
+(`283a972`).
+
+**Regression guard.** `tests/unit/test_conversation_mcp_bootstrap.py` launches the
+server as a subprocess with `PYTHONPATH` removed from the environment — the only
+shape that reproduces the host:
+
+| Test | Guard |
+|---|---|
+| TC-PI-60 | `initialize` + `tools/list` answer with no `PYTHONPATH` |
+| TC-PI-61 | `memory_search` with a `cwd` does not fail on `memory_core` |
+| TC-PI-62 | `memory_add` with a `cwd` does not fail on `memory_core` |
+
+Both were confirmed red against the unfixed server before the fix landed.
+
+**Lesson for future entry points.** Any new `python <path>\file.py` entry point needs
+its own bootstrap, and needs a subprocess test with a scrubbed environment. An
+in-process test can never prove the launch path.
+
+**Related, same run (D19).** `memory_sources` reported every tombstone as
+"tombstoned by dedupe" and ignored the stored `reason`, so a user `memory_delete`
+read as a dedupe merge. Fixed to report the reason (TC-PI-53b). Also host-only: the
+unit test asserted only `"tombstoned" in msg`, so the wrong reason passed.
