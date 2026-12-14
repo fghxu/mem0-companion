@@ -200,6 +200,20 @@ def test_pi_53_deleted_memory_sources_reports_the_tombstone(
     assert "tombstoned" in str(exc.value)
 
 
+def test_pi_53b_tombstone_message_reports_the_stored_reason(
+    ctx, cfg, fake_memory, registry, monkeypatch
+):
+    """A user delete must not be reported as a dedupe tombstone (live PI-ACT-18)."""
+    link(registry, cfg, "mem-3b", "sess-old")
+    mcp.call_memory_delete(ctx, {"memory_id": "mem-3b"})
+    monkeypatch.setattr(swp, "payload_for_memory", lambda *_a, **_k: None)
+    with pytest.raises(mcp.ToolInputError) as exc:
+        mcp.call_memory_sources(ctx, {"memory_id": "mem-3b"})
+    msg = str(exc.value)
+    assert "dedupe" not in msg, msg
+    assert "memory_delete" in msg, msg
+
+
 # ---------------------------------------------------------------- TC-PI-54
 
 

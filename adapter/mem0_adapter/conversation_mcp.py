@@ -602,10 +602,12 @@ def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
         # Distinguish the reasons so the caller is never left guessing (S709/S713).
         tomb = ctx.registry.get_tombstone(memory_id)
         if tomb:
+            # Report the stored reason: a user delete must not read as a dedupe.
+            reason = tomb.get("reason") or "dedupe"
             replaced = tomb.get("replaced_by")
             raise ToolInputError(
-                f"Memory {memory_id!r} was tombstoned by dedupe"
-                + (f" (superseded by {replaced!r})." if replaced else "."))
+                f"Memory {memory_id!r} was tombstoned ({reason})"
+                + (f", superseded by {replaced!r}." if replaced else "."))
         if ctx.registry.is_dup_marked(memory_id):
             raise ToolInputError(f"Memory {memory_id!r} is marked as a duplicate.")
         # PI-4.3: the stored Qdrant payload is the last provenance left.
