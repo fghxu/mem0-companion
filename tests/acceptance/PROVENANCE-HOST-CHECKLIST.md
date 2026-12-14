@@ -11,7 +11,9 @@ evidence path for every row.
   `host=vscode`, `source_agent=vscode-copilot`, `machine=colmar-a`,
   `archive_sync_enabled=True` (default), `memory_session_window_seconds=900`
   (default), `memory_ambiguity_seconds=5` (default).
-- Stack: Qdrant `:6333` → 200; local LLM `:3030` → connection refused (see below).
+- Stack: Qdrant `:6333` → 200; local LLM `:3030` → 200 (`deepseek-v4-flash` is
+  served). The LLM was down for the first part of the run and came up at 19:10 —
+  both halves are recorded, since the down state is itself a required result.
 - Live MCP file: `%USERPROFILE%\.copilot\mcp-config.json` (key `mcpServers`).
 - Surface applied live during the run:
   `apply-surface --disable-local allowlist` → `mem0-local.tools =
@@ -32,11 +34,30 @@ evidence path for every row.
   2. `memory_sources` hardcoded "tombstoned by dedupe" and ignored the stored
      reason, so a user `memory_delete` read as a dedupe merge. Fixed with
      TC-PI-53b.
-- **Extraction LLM `127.0.0.1:3030` was DOWN for this run** (Qdrant `:6333` up).
+- **Extraction LLM `127.0.0.1:3030` was DOWN for the first part of this run.**
   That is a useful negative result: `memory_add` returned
   `status=error retryable=true` with `memory_ids=[]` while still writing the
   session row, the archive and the index, and `conversation_search` still found
   the chat — the zero-latency path does not depend on the LLM.
+- **Full-extraction pass after the LLM came up (19:10).** `memory_add` returned
+  `status=ok` with 3 `memory_ids`; all 3 are linked in `provenance.db` to
+  `e7389cac-…` with `sync_state=synced`, and `memory_sources` on one returns the
+  complete provenance record. The first attempt after startup returned
+  `status=error retryable=true reason="…429 Too many concurrent requests(max 4)"`
+  and a plain retry succeeded — the retryable contract is honest, and the
+  upstream concurrency cap (4) is worth knowing when several chats flush at once.
+- **Post-restart tombstone check:** `memory_sources` on
+  `ff4fa7f8-d971-4b73-ab31-b277c6cbea8b` now returns
+  `Memory '…' was tombstoned (memory_delete).` — the stored reason, not the old
+  hardcoded "dedupe".
+- **Archive integrity re-checked after the full pass:** `ArchiveStore.cursor()` =
+  `archived_size()` = `events.jsonl` = 7,241,570 B for `e7389cac-…` — still
+  byte-for-byte equal, so the extraction round did not double-append.
+- **Known gap (not a Phase A regression):** `memories.event_range_start/end` are
+  `NULL` for `memory_add` rows, so `memory_sources` reports `event_range: [null,
+  null]`. No Phase A test asserts event ranges, and the reopen contract does not
+  depend on them (VS Code reopens by title/date, not by event index). Recorded
+  for a follow-up release rather than fixed here.
 
 ## A. Surface
 
@@ -50,7 +71,7 @@ evidence path for every row.
 
 | ID | Check | Evidence | Result |
 |---|---|---|---|
-| PI-ACT-04 | In a normal VS Code chat, save a nonce with `memory_add`, **explicitly passing the workspace path as `cwd`**. The response has a real `session_id` (not `manual-*`) and `session_match.matched_on` = `cwd`. If the agent omits `cwd`, record a failure and fix the instruction block, not the resolver. | Tool response | **PASS (live)** 2026-12-13 18:52, nonce `provenance-20261213-1852`, cwd `c:\git\mem0-companion`. Response: `session_id=e7389cac-973d-4f25-97cc-8875522c0847` (real UUID, not `manual-*`), `session_source=hook`, `session_match={matched_on:"cwd", confidence:"high", ambiguous:false}`, `provenance_quality=full`, `archive_path=…\archive\colmar-a26a0297\e7389cac-…`. The extraction LLM (`:3030`) was down, so it also returned `status=error retryable=true reason="LLM extraction failed: Connection error."` with `memory_ids=[]` — the archive and session row were still written, exactly as PI-2 specifies. |
+| PI-ACT-04 | In a normal VS Code chat, save a nonce with `memory_add`, **explicitly passing the workspace path as `cwd`**. The response has a real `session_id` (not `manual-*`) and `session_match.matched_on` = `cwd`. If the agent omits `cwd`, record a failure and fix the instruction block, not the resolver. | Tool response | **PASS (live)** 2026-12-13 18:52, nonce `provenance-20261213-1852`, cwd `c:\git\mem0-companion`. Response: `session_id=e7389cac-973d-4f25-97cc-8875522c0847` (real UUID, not `manual-*`), `session_source=hook`, `session_match={matched_on:"cwd", confidence:"high", ambiguous:false}`, `provenance_quality=full`, `archive_path=…\archive\colmar-a26a0297\e7389cac-…`. The extraction LLM (`:3030`) was down, so it also returned `status=error retryable=true reason="LLM extraction failed: Connection error."` with `memory_ids=[]` — the archive and session row were still written, exactly as PI-2 specifies. **Re-run at 19:15 with the LLM up: `status=ok`, 3 `memory_ids`, same `session_id`/`matched_on=cwd`/`provenance_quality=full`.** |
 | PI-ACT-05 | In a second VS Code chat in the same workspace, save another nonce. The response resolves to the second chat's session, not the first. | Two responses | **PASS (live)** 2026-12-13 18:55, nonce `provenance-20261213-1855` from a second chat in the same workspace. Its `session_id` differs from PI-ACT-04's `e7389cac-…` and matches the second chat's own id, with `matched_on=cwd`. Both saves happened inside the 900 s window, so the cwd match — not recency — picked the right row. |
 | PI-ACT-06 | In a chat with no hooks and no active session, `memory_add` returns `session_source=manual`, `provenance_quality=manual`, `reopen_kind=none`. | Tool response | **PASS** 2026-12-13. Scripted `memory_add` with no in-window hook session → `session_id=manual-20261213`, `session_source=manual`, `session_match={matched_on:none, confidence:low, ambiguous:false}`, `provenance_quality=manual`, `reopen.reopen_kind=none`, `reopen_reason=manual-session`, `ui_steps=[]`, `agent_instruction` = stop instruction. Registry row `manual-20261213`: `parser=manual`, `origin=live`, `title="Manual memory notes 2026-12-13"`, `archive_path=null`. |
 
