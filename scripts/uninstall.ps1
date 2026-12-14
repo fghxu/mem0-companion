@@ -84,6 +84,11 @@ foreach ($h in $Harnesses) {
             $r = Invoke-AdapterJson @('-m','mem0_adapter.install','restore-surface',
                                       '--mcp-json',$key,'--name','mem0-companion')
             Write-Host "MCP surface [$h] ${key}: $($r.status), mem0-local tools restored=$($r.restored_local_tools)"
+            # -SingleSurface remove (the default) deleted the mem0-local entry, so
+            # name the backup: uninstall never guesses a server entry back (PI-1.5).
+            foreach ($bak in @(Get-ChildItem -Path ([string]$f + '.bak-*') -ErrorAction SilentlyContinue)) {
+                Write-Host "  mem0-local was removed by install; restore it from: $($bak.FullName)"
+            }
         }
     }
 

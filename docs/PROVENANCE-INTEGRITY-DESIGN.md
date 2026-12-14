@@ -787,7 +787,8 @@ that is the effective file (V-PI-08).
 `scripts/install.ps1` additions:
 
 ```powershell
--SingleSurface allowlist|remove|keep   # default: allowlist
+-SingleSurface allowlist|remove|keep   # default: remove (2026-12-13, TC-PI-47;
+                                       # was allowlist until V-PI-01/V-PI-09 passed)
 ```
 
 ### 7.3 Instructions
@@ -927,8 +928,10 @@ suite. Internal red→green commits are expected.
 
 1. `memory_list/update/delete` with the mem0 2.x call shapes →
    TC-PI-50…54.
-2. Keep `-SingleSurface allowlist` as the default in this release; removal is a
-   later, separate decision.
+2. `-SingleSurface` defaults to `remove` (landed 2026-12-13 once PI-ACT-02/03
+   confirmed the host honours the allowlist and companion CRUD is live). Pass
+   `-SingleSurface allowlist` to keep `mem0-local`'s read tools during a
+   transition.
 
 ### Release gate
 
@@ -943,7 +946,8 @@ Then update `PROGRESS.md` and commit the release.
 
 ```text
 1. Install the new code. Do NOT run the identity migration.
-2. Run the installer with -SingleSurface allowlist (default).
+2. Run the installer (default -SingleSurface remove; add -SingleSurface
+   allowlist to keep mem0-local's read tools).
 3. Confirm the install report lists the effective MCP file(s). On this machine
    that is %USERPROFILE%\.copilot\mcp-config.json.
 4. Restart VS Code / Copilot CLI so hooks and MCP reload.

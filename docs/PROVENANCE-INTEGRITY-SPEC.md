@@ -329,6 +329,13 @@ Phase A and Phase B ship in **one release**: the CRUD tests are committed and
 red, so a Phase A-only commit cannot claim a green suite. Internal red→green
 commits are fine; the release gate is the full TC-PI set. `mem0-local` remains
 allowlisted in this release (removal is a later, separate decision).
+
+> **2026-12-13 — removal default landed.** The host checklist answered V-PI-01 /
+> V-PI-09 (PI-ACT-02/03 PASS live: the host honours the `tools` allowlist, and
+> companion CRUD `memory_list`/`memory_update`/`memory_delete` is live), so
+> `-SingleSurface` now defaults to **`remove`** (TC-PI-47). `allowlist` stays
+> available for a transition; `keep` stays debug-only. PI-1.3 and PI-6 #14
+> describe the earlier allowlist default and are superseded here.
 | **C (P2)** | Reconcile legacy un-provenanced memories (opt-in inventory; no rewrite without approval) | Not required for A/B |
 
 Phase C is explicit about not repeating the Phase 2 migration mistake: inventory

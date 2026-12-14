@@ -229,19 +229,22 @@ timestamped backup of the config file. A `repo`/`dir`/`mine` value marked
 
 ### -SingleSurface
 
-`allowlist` (default), `remove`, or `keep`. Provenance integrity makes
+`remove` (default), `allowlist`, or `keep`. Provenance integrity makes
 `mem0-companion` the **only** agent-facing memory surface, because a second writer
 creates memories with no session provenance. The policy is applied to every
 effective MCP file in the same edit that registers `mem0-companion`:
 
 | Value | Effect on `mem0-local` |
 |---|---|
-| `allowlist` | Its `tools` become `list_memories`, `update_memory`, `delete_memory` — reads and edits stay, create and search go. Every other key and server is untouched, and the operation is idempotent. |
-| `remove` | The entry is deleted. The file is backed up to `<path>.bak-<UTC>` and the backup path is printed. |
+| `remove` (default) | The entry is deleted. The file is backed up to `<path>.bak-<UTC>` and the backup path is printed. Companion CRUD (`memory_list` / `memory_update` / `memory_delete`) covers what `mem0-local` used to do, with provenance. |
+| `allowlist` | Its `tools` become `list_memories`, `update_memory`, `delete_memory` — reads and edits stay, create and search go. Every other key and server is untouched, and the operation is idempotent. Use this to keep the old server's read tools during a transition. |
 | `keep` | Nothing; `mem0-local` stays fully enabled. Only for debugging. |
 
 `mem0-local` is never deleted by `allowlist`/`keep`, and uninstall only re-enables
-its write tools when they are exactly the allowlist we wrote.
+its write tools when they are exactly the allowlist we wrote. Under `remove`,
+uninstall deletes only the `mem0-companion` entry and prints the backup path
+(`<path>.bak-<UTC>`) so you can restore the `mem0-local` entry yourself — the
+installer never guesses a server definition back into your config.
 
 ### -McpJson
 

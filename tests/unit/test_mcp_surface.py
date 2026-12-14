@@ -175,3 +175,25 @@ def test_pi_46_resolver_reports_the_default_when_no_file_exists(tmp_path):
     resolution = install.resolve_mcp_configs("vscode", home=home, appdata=appdata)
     assert resolution.reason == "default"
     assert resolution.effective == [appdata / "Code" / "User" / "mcp.json"]
+
+
+# ---------------------------------------------------------------- TC-PI-47
+
+
+def test_pi_47_install_defaults_to_removing_the_second_surface():
+    """PI-6.4: once the host rows pass, `remove` is the default, not `allowlist`.
+
+    A second writer is the whole provenance problem, so a plain install must
+    delete mem0-local (with a backup) rather than leave it half-enabled.
+    """
+    import re
+
+    ps1 = (ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    match = re.search(r"\$SingleSurface\s*=\s*'(\w+)'", ps1)
+    assert match, "no -SingleSurface default found in install.ps1"
+    assert match.group(1) == "remove"
+
+    doc = (ROOT / "docs" / "Installation.md").read_text(encoding="utf-8")
+    section = doc.split("### -SingleSurface", 1)[1].split("### ", 1)[0]
+    assert "`remove` (default)" in section, "Installation.md still documents a " \
+        "different -SingleSurface default"

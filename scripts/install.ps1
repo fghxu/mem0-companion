@@ -42,11 +42,12 @@ param(
     # "global", with a timestamped backup. User-marked scopes and user_id are never
     # touched. Without this switch the installer never changes search_scope.
     [switch]$UpgradeScope,
-    # Single memory surface policy for the second memory server (PI-1). 'allowlist'
-    # (default) keeps mem0-local's read/edit tools but removes its create/search
-    # tools; 'remove' deletes the mem0-local entry (backed up); 'keep' leaves it
-    # fully enabled. mem0-local is never deleted by 'allowlist' or 'keep'.
-    [ValidateSet('allowlist','remove','keep')][string]$SingleSurface = 'allowlist',
+    # Single memory surface policy for the second memory server (PI-1/PI-6.4).
+    # 'remove' (default) deletes the mem0-local entry (backed up) - a second writer
+    # is the provenance problem. 'allowlist' keeps its read/edit tools but removes
+    # create/search; 'keep' leaves it fully enabled. mem0-local is never deleted by
+    # 'allowlist' or 'keep'.
+    [ValidateSet('allowlist','remove','keep')][string]$SingleSurface = 'remove',
     [switch]$RegisterTask,
     [switch]$Force,
     [switch]$WhatIf
