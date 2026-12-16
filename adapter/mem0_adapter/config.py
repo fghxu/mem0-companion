@@ -93,6 +93,12 @@ DEFAULTS: dict[str, Any] = {
             "do you remember",
             "memory on",
             "check memory",
+            # NEW-3 (recall-fidelity): explicit-memory phrasings users actually type.
+            "in our memory",
+            "in my memory",
+            "from memory",
+            "from our memory",
+            "what did we save",
         ],
     },
     "archive": {"enabled": True, "compress": False, "retention_days": None},
@@ -126,6 +132,13 @@ DEFAULTS: dict[str, Any] = {
     # PI-2 (PROVENANCE-INTEGRITY-DESIGN §9): session correlation for MCP writes.
     # Max age of an evidence-store session still considered "active".
     "memory_session_window_seconds": 900,
+    # RF-14: an older evidence row is still "active" when its live transcript file
+    # was modified within this window (4 hours).
+    "memory_live_transcript_window_seconds": 14400,
+    # RF-15: how many memories from one source session recall may return, and the
+    # minimum score a non-first sibling needs to be kept.
+    "max_per_session": 2,
+    "sibling_min_score": 0.72,
     # Two cwd matches inside this window make the match ambiguous (confidence low).
     "memory_ambiguity_seconds": 5,
     # Prefix of the synthetic session id used when no evidence session is active.
@@ -347,6 +360,18 @@ def _validate(raw: Mapping[str, Any]) -> None:
             raise ConfigError(f"config: {key}={val!r} is invalid; expected a non-negative integer")
     if not str(raw.get("memory_manual_session_prefix") or "").strip():
         raise ConfigError("config: memory_manual_session_prefix must be a non-empty string")
+    # Recall-fidelity knobs (RF-14/RF-15, TDD §0 item 3).
+    mps = raw.get("max_per_session")
+    if isinstance(mps, bool) or not isinstance(mps, int) or mps < 1:
+        raise ConfigError("config: max_per_session must be an integer >= 1")
+    sms = raw.get("sibling_min_score")
+    if isinstance(sms, bool) or not isinstance(sms, (int, float)) or not 0.0 <= float(sms) <= 1.0:
+        raise ConfigError("config: sibling_min_score must be a number in [0.0, 1.0]")
+    live = raw.get("memory_live_transcript_window_seconds")
+    if isinstance(live, bool) or not isinstance(live, int) or live < 60:
+        raise ConfigError(
+            "config: memory_live_transcript_window_seconds must be an integer >= 60"
+        )
     _validate_llm(raw.get("llm"))
 
 
@@ -477,6 +502,18 @@ class Config:
         self.mcp_log_retention_days = raw["mcp_log_retention_days"]
         self.transcript_search_roots: list = raw["transcript_search_roots"]
         self.on_demand_recall: dict = raw["on_demand_recall"]
+        # Recall-fidelity knobs (RF-14/RF-15). Config has no __getattr__, so every
+        # consumer-facing DEFAULTS key must be exposed here explicitly.
+        self.max_per_session: int = raw["max_per_session"]
+        self.sibling_min_score: float = float(raw["sibling_min_score"])
+        self.memory_live_transcript_window_seconds: int = raw[
+            "memory_live_transcript_window_seconds"
+        ]
+        self.memory_session_window_seconds: int = raw["memory_session_window_seconds"]
+        self.memory_ambiguity_seconds: int = raw["memory_ambiguity_seconds"]
+        self.memory_manual_session_prefix: str = raw["memory_manual_session_prefix"]
+        self.archive_sync_enabled: bool = raw["archive_sync_enabled"]
+        self.archive_sync_index_max_bytes: int = raw["archive_sync_index_max_bytes"]
         self.archive: dict = raw["archive"]
         self.exclude: dict = raw["exclude"]
         self.llm: dict = raw["llm"]

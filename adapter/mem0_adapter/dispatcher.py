@@ -260,12 +260,17 @@ def run(action: str, payload: dict, *, cfg, store=None,
 
         if action == "stop":
             repo, sid = hook_runner.default_record_stop(store, payload)
+            # NEW-4: build the capture context once; the archive pass and both
+            # handoff paths (periodic/idle) must see the same harness context.
+            ctx = build_capture_context(cfg, payload, repo)
+            payload.setdefault("_capture_context", ctx)
             # PI-3.1: the archive/index pass runs before scheduling and before any
             # LLM work, so the source is searchable the moment the turn ends.
             _sync_archive_guarded(cfg, store, payload, repo, sid)
             # F5: adapter scheduling — provider validity, not the legacy cloud
             # api_key(); same ordering and kill switch as the vendored core.
-            autoschedule.schedule_after_stop(cfg, store, payload, repo, sid)
+            autoschedule.schedule_after_stop(cfg, store, payload, repo, sid,
+                                             capture_context=ctx)
             return None
 
         if action in ("flush", "session-end"):

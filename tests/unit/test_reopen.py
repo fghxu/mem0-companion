@@ -77,8 +77,10 @@ def test_reopen_04_existing_archive_is_offered_without_a_command(reopen, tmp_pat
             "archive_path": str(archive),
         }
     })
+    # T-INS-CC-12: host="unknown" keeps the archive/no-command fallback intent now
+    # that claude-code is a verified host (HP-8).
     status = reopen.status_for(
-        _meta(host="claude-code", provenance_quality="full"), registry
+        _meta(host="unknown", provenance_quality="full"), registry
     )
     assert status["reopenable"] is True
     assert status["reopen_command"] is None
@@ -108,7 +110,8 @@ def test_reopen_06_stored_archive_path_must_exist(reopen, tmp_path):
             "archive_path": str(tmp_path / "missing.jsonl"),
         }
     })
-    status = reopen.status_for(_meta(host="claude-code"), registry)
+    # T-INS-CC-12: host="unknown" (was claude-code) keeps the fallback intent.
+    status = reopen.status_for(_meta(host="unknown"), registry)
     assert status["reopenable"] is False
     assert status["archive_path"] is None
     assert status["reopen_command"] is None
@@ -198,6 +201,23 @@ def test_reopen_13_copilot_cli_offers_a_terminal_command(reopen, tmp_path):
     assert status["terminal_cli_only"] is True
     # The archive is still reported alongside the command.
     assert status["archive_path"] == str(archive)
+
+
+def test_verified_cli_host_without_session_row_is_not_reopenable(reopen):
+    """T-REOPEN-FIX-01: regression for reopen.py missing `and session` (HP-8).
+
+    A verified CLI host with a session id but NO registry row must not claim a
+    resume command — the session's existence on this machine is unproven.
+    """
+    for host in ("claude-code", "codex"):
+        status = reopen.status_for(_meta(host=host), registry=None)
+        assert status["reopenable"] is False
+        assert status["reopen_command"] is None
+        assert status["reopen_reason"] == "no-archive"
+        status = reopen.status_for(_meta(host=host), Registry({}))
+        assert status["reopenable"] is False
+        assert status["reopen_command"] is None
+        assert status["reopen_reason"] == "no-archive"
 
 
 def test_reopen_09_message_only_archive_is_labelled_partial(reopen, tmp_path):

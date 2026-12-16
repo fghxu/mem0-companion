@@ -74,6 +74,29 @@ def test_ond_05_first_prompt_does_not_double_search(cfg, tmp_path, monkeypatch):
     store.close()
 
 
+# ---------------------------------------------------------------- T-TRG-TAG-01 (NEW-3)
+
+
+def test_turn2_explicit_memory_and_hashtag_prompts_trigger_search(cfg):
+    prompts = [
+        "what is the way to upgrade splunk that in our memory?",
+        "what did we save about splunk?",
+        "how do we upgrade #splunk",
+    ]
+    for prompt in prompts:
+        assert trigger.should_search(prompt, is_first=False, cfg=cfg), prompt
+    # matches() stays strictly config-regex driven: the hashtag prompt must NOT
+    # match via trigger.matches (only should_search adds the hashtag rule).
+    assert not trigger.matches("how do we upgrade #splunk", cfg)
+
+    cfg.on_demand_recall["enabled"] = False
+    cfg._trigger_built = False  # force the regex cache to rebuild
+    for prompt in prompts:
+        assert not trigger.should_search(prompt, is_first=False, cfg=cfg), prompt
+    # First-prompt length rule is untouched by the enabled flag.
+    assert trigger.should_search("a long enough first prompt here", is_first=True, cfg=cfg)
+
+
 # ---------------------------------------------------------------- TC-OND-06
 
 

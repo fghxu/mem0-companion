@@ -186,3 +186,120 @@ def test_rec_13_recorded_host_does_not_fabricate_a_reopen_command(cfg):
     ctx = recall.format_recall(memories, cfg)
     assert "copilot --resume" not in ctx
     assert "cannot be reopened" in ctx.lower()
+
+
+# ---------------------------------------------------------------- RF-11 tag boost (T-REC-TAG-01..03)
+
+
+def _tagged(mid, tags, **kw):
+    m = _mem(mid, **kw)
+    m["metadata"]["tags"] = tags
+    return m
+
+
+def test_rank_boosts_memories_with_matching_explicit_hashtags(cfg):
+    a = _tagged("a", ["splunk", "upgrade"], score=0.80, session_id="sess-a")
+    b = _mem("b", score=0.80, session_id="sess-b")
+    ranked = recall.rank([a, b], current_project="projX", cfg=cfg,
+                         query="how to upgrade splunk #splunk #upgrade")
+    assert [m["id"] for m in ranked] == ["a", "b"]
+    # Empty query/tags: base formula order preserved (b was listed second but ties).
+    ranked_base = recall.rank([b, a], current_project="projX", cfg=cfg)
+    assert [m["id"] for m in ranked_base] == ["b", "a"]  # stable sort keeps input order
+
+
+def test_rank_boosts_matching_query_words_against_tags(cfg):
+    a = _tagged("a", ["upgrade", "splunk"], score=0.80, session_id="sess-a")
+    b = _mem("b", score=0.80, session_id="sess-b")
+    ranked = recall.rank([b, a], current_project="projX", cfg=cfg,
+                         query="upgrade splunk forwarder")
+    assert [m["id"] for m in ranked] == ["a", "b"]
+    # Capped: a huge score cannot exceed 1.0 after bonuses.
+    hot = _tagged("hot", ["upgrade", "splunk", "forwarder", "deploy", "retry"],
+                  score=1.0, session_id="sess-hot", project="projX",
+                  session_start="2026-12-07T00:00:00Z")
+    ranked = recall.rank([hot], current_project="projX", cfg=cfg,
+                         query="upgrade splunk forwarder deploy retry #upgrade #splunk")
+    assert len(ranked) == 1  # no crash; final score is clamped to <= 1.0
+
+
+def test_rank_without_tags_matches_existing_formula(cfg):
+    a = _mem("a", score=0.80, project="other", session_start="2026-12-03T00:00:00Z")
+    b = _mem("b", score=0.80, project="projX", session_start="2026-12-03T00:00:00Z")
+    # Same query as the boosted test, but neither memory has tags -> base order.
+    ranked = recall.rank([a, b], current_project="projX", cfg=cfg,
+                         query="how to upgrade splunk #splunk #upgrade")
+    assert [m["id"] for m in ranked] == ["b", "a"]
+
+
+# ---------------------------------------------------------------- RF-15 dedupe (T-REC-DED-01..04)
+
+
+def test_dedupe_same_session_default_still_one_per_session():
+    hits = [
+        _mem("s1-a", score=0.90, session_id="sess-1"),
+        _mem("s1-b", score=0.70, session_id="sess-1"),
+        _mem("s1-c", score=0.80, session_id="sess-1"),
+        _mem("s2-a", score=0.60, session_id="sess-2"),
+        _mem("s3-a", score=0.50, session_id="sess-3"),
+    ]
+    out = recall.dedupe_same_session(hits)
+    assert [m["id"] for m in out] == ["s1-a", "s2-a", "s3-a"]
+
+
+def test_dedupe_same_session_keeps_all_manual_and_memory_add_items():
+    hits = [
+        _mem("man-1", score=0.90, session_id="manual-20261216"),
+        _mem("man-2", score=0.30, session_id="manual-20261216"),
+        _mem("man-3", score=0.10, session_id="manual-20261216"),
+        _mem("add-1", score=0.80, session_id="sess-explicit"),
+        _mem("add-2", score=0.20, session_id="sess-explicit"),
+    ]
+    hits[3]["metadata"]["memory_source"] = "memory_add"
+    hits[4]["metadata"]["memory_source"] = "memory_add"
+    out = recall.dedupe_same_session(hits)
+    assert [m["id"] for m in out] == ["man-1", "man-2", "man-3", "add-1", "add-2"]
+
+
+def test_dedupe_same_session_allows_two_high_score_siblings():
+    hits = [
+        _mem("keep-95", score=0.95, session_id="sess-1"),
+        _mem("keep-80", score=0.80, session_id="sess-1"),
+        _mem("drop-70", score=0.70, session_id="sess-1"),
+        _mem("drop-90", score=0.90, session_id="sess-1"),
+    ]
+    out = recall.dedupe_same_session(hits, max_per_session=2, sibling_min_score=0.72)
+    assert [m["id"] for m in out] == ["keep-95", "keep-80"]
+
+
+def test_dedupe_same_session_first_item_kept_even_below_sibling_min_score():
+    hits = [_mem("only", score=0.50, session_id="sess-1")]
+    out = recall.dedupe_same_session(hits, max_per_session=2, sibling_min_score=0.72)
+    assert [m["id"] for m in out] == ["only"]
+
+
+# ---------------------------------------------------------------- RF-12 format (T-REC-FMT-01..02)
+
+
+def test_format_recall_renders_tags_and_groups_consecutive_session_headers(cfg):
+    m1 = _tagged("m1", ["splunk", "upgrade"], session_id="sess-1", memory="First fact.")
+    m2 = _mem("m2", session_id="sess-1", memory="Second fact.")
+    m3 = _mem("m3", session_id="sess-2", memory="Third fact.")
+    ctx = recall.format_recall([m1, m2, m3], cfg)
+    assert "[tags: #splunk #upgrade]" in ctx
+    assert ctx.count("[session ") == 2          # once per distinct consecutive session
+    assert "First fact." in ctx and "Second fact." in ctx and "Third fact." in ctx
+    assert len(ctx) <= cfg.max_context_chars
+
+
+def test_format_recall_budget_still_enforced_with_tags(cfg, monkeypatch):
+    monkeypatch.setattr(cfg, "max_context_chars", 4000, raising=False)
+    memories = [
+        _tagged(f"m{i}", ["splunk", "upgrade", f"tag{i}"],
+                score=1.0 - i * 0.01, session_id=f"sess-{i:08d}",
+                memory=("A fairly long memory sentence number " + str(i)) * 6)
+        for i in range(20)
+    ]
+    ctx = recall.format_recall(memories, cfg)
+    assert len(ctx) <= 4000
+    assert "number 0" in ctx

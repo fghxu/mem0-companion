@@ -58,6 +58,12 @@ class Registry:
     def link_memory(self, memory_id, machine, session_id, **kwargs):
         self._registry.link_memory(memory_id, machine, session_id, **kwargs)
 
+    def update_memory_tags(self, memory_id, tags):
+        return self._registry.update_memory_tags(memory_id, tags)
+
+    def get_memory(self, memory_id):
+        return self._registry.get_memory(memory_id)
+
     def session_for_memory(self, memory_id):
         return self._registry.session_for_memory(memory_id)
 
@@ -222,3 +228,164 @@ def test_pi_54_crud_is_on_the_companion_only():
     assert {"memory_list", "memory_update", "memory_delete"} <= names
     for name in ("memory_list", "memory_update", "memory_delete"):
         assert "user_id" not in tool(name)["inputSchema"]["properties"]
+
+
+# ---------------------------------------------------------------- RF-5, RF-10, RF-11
+
+
+@pytest.fixture
+def payload_calls(monkeypatch):
+    calls: list[tuple] = []
+
+    def fake_set(cfg, memory_id, fields):
+        calls.append((cfg, memory_id, fields))
+        return True
+
+    monkeypatch.setattr(swp, "set_memory_payload_fields", fake_set)
+    return calls
+
+
+def test_memory_update_with_tags_updates_registry_and_payload(
+    ctx, cfg, fake_memory, registry, payload_calls
+):
+    """T-CRUD-01."""
+    link(registry, cfg, "mem-1", "sess-old")
+    out = mcp.call_memory_update(
+        ctx, {"memory_id": "mem-1", "text": "new", "tags": ["#Upgrade", "install"]})
+    assert out["status"] == "ok"
+    assert out["tags"] == ["upgrade", "install"]
+    assert registry.get_memory("mem-1")["tags"] == ["upgrade", "install"]
+    assert payload_calls and payload_calls[0][1] == "mem-1"
+    assert payload_calls[0][2] == {"tags": ["upgrade", "install"]}
+    update = next(call for call in fake_memory.calls if call[0] == "update")
+    assert update[2] == "new"
+
+
+def test_memory_update_without_tags_preserves_existing_tags_and_skips_payload_patch(
+    ctx, cfg, fake_memory, registry, payload_calls
+):
+    """T-CRUD-02."""
+    registry._registry.upsert_session(cfg.machine_id, "sess-old", {
+        "origin": "live", "source_agent": "vscode-copilot", "host": "vscode",
+        "parser": "copilot-events", "parser_version": "1",
+    })
+    registry.link_memory("mem-1", cfg.machine_id, "sess-old", tags=["keepme"])
+    out = mcp.call_memory_update(ctx, {"memory_id": "mem-1", "text": "edited"})
+    assert out["status"] == "ok"
+    assert registry.get_memory("mem-1")["tags"] == ["keepme"]
+    assert payload_calls == []
+
+
+def test_memory_update_with_empty_tags_clears_tags(
+    ctx, cfg, fake_memory, registry, payload_calls
+):
+    """T-CRUD-03."""
+    registry._registry.upsert_session(cfg.machine_id, "sess-old", {
+        "origin": "live", "source_agent": "vscode-copilot", "host": "vscode",
+        "parser": "copilot-events", "parser_version": "1",
+    })
+    registry.link_memory("mem-1", cfg.machine_id, "sess-old", tags=["dropme"])
+    out = mcp.call_memory_update(ctx, {"memory_id": "mem-1", "text": "t", "tags": []})
+    assert out["status"] == "ok"
+    assert out["tags"] == []
+    assert registry.get_memory("mem-1")["tags"] == []
+    assert payload_calls and payload_calls[0][2] == {"tags": []}
+
+
+def test_memory_update_survives_payload_patch_exception(
+    ctx, cfg, fake_memory, registry, monkeypatch
+):
+    """T-CRUD-04."""
+    def boom(*_a, **_k):
+        raise RuntimeError("qdrant offline")
+
+    monkeypatch.setattr(swp, "set_memory_payload_fields", boom)
+    link(registry, cfg, "mem-1", "sess-old")
+    out = mcp.call_memory_update(
+        ctx, {"memory_id": "mem-1", "text": "still saved", "tags": ["x"]})
+    assert out["status"] == "ok"
+    assert out["memory"] == "still saved"
+
+
+def test_memory_update_schema_has_tags():
+    """T-CRUD-05."""
+    props = tool("memory_update")["inputSchema"]["properties"]
+    assert "tags" in props
+    assert props["tags"]["type"] == "array"
+    assert tool("memory_update")["inputSchema"]["required"] == ["memory_id", "text"]
+    assert "user_id" not in props
+
+
+@pytest.fixture
+def search_calls(monkeypatch):
+    calls: list[dict] = []
+
+    def fake_search(store, repo, session_id, query, **kwargs):
+        calls.append({"query": query, **kwargs})
+        return SimpleNamespace(memories=[])
+
+    monkeypatch.setattr(swp, "local_search_memories", fake_search)
+    return calls
+
+
+def test_memory_search_forwards_explicit_tags_and_tag_match(ctx, cfg, search_calls):
+    """T-CRUD-06."""
+    out = mcp.call_memory_search(
+        ctx, {"query": "upgrade splunk #splunk",
+              "tags": ["#Upgrade", "install"], "tag_match": "all"})
+    assert out["count"] == 0
+    call = search_calls[0]
+    assert call["tags"] == ["upgrade", "install"]
+    assert call["tag_match"] == "all"
+    assert call["query"] == "upgrade splunk #splunk"
+
+
+def test_memory_search_without_tags_does_not_force_hard_tag_filter(
+    ctx, cfg, search_calls
+):
+    """T-CRUD-07."""
+    mcp.call_memory_search(ctx, {"query": "upgrade splunk #splunk"})
+    call = search_calls[0]
+    assert not call.get("tags")
+    assert call.get("tag_match", "any") == "any"
+
+
+def test_memory_search_schema_has_tags_and_tag_match():
+    """T-CRUD-08."""
+    props = tool("memory_search")["inputSchema"]["properties"]
+    assert props["tags"]["type"] == "array"
+    assert props["tag_match"]["enum"] == ["any", "all"]
+    assert "user_id" not in props
+
+
+def test_memory_search_rejects_invalid_tag_match(ctx, cfg, search_calls):
+    """T-CRUD-09."""
+    with pytest.raises(mcp.ToolInputError):
+        mcp.call_memory_search(ctx, {"query": "x", "tag_match": "bogus"})
+
+
+def test_memory_row_and_sources_include_tags_and_verbatim(
+    ctx, cfg, fake_memory, registry, monkeypatch
+):
+    """T-CRUD-10."""
+    # direct _memory_row: metadata carries tags/verbatim
+    row = mcp._memory_row(
+        {"id": "m-x", "memory": "text",
+         "metadata": {"tags": ["splunk"], "verbatim": True}}, ctx)
+    assert row["tags"] == ["splunk"]
+    assert row["verbatim"] is True
+
+    # registry-only tags surface through memory_list enrichment
+    registry._registry.upsert_session(cfg.machine_id, "sess-old", {
+        "origin": "live", "source_agent": "vscode-copilot", "host": "vscode",
+        "parser": "copilot-events", "parser_version": "1",
+    })
+    registry.link_memory("mem-1", cfg.machine_id, "sess-old", tags=["registrytag"])
+    out = mcp.call_memory_list(ctx, {"limit": 5})
+    listed = next(r for r in out["memories"] if r["id"] == "mem-1")
+    assert listed["tags"] == ["registrytag"]
+    assert listed["verbatim"] is False
+
+    # memory_sources exposes tags
+    src = mcp.call_memory_sources(ctx, {"memory_id": "mem-1"})
+    assert src["tags"] == ["registrytag"]

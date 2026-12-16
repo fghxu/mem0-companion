@@ -23,6 +23,7 @@ from mem0_adapter import archive as archive_mod
 from mem0_adapter import llm_provider
 from mem0_adapter import normalizer
 from mem0_adapter import platforms
+from mem0_adapter import tags as tags_mod
 from mem0_adapter import transcript as transcript_mod
 from mem0_adapter.parsers import get_parser, resolve_parser
 from mem0_adapter.transcript import TranscriptRef
@@ -40,6 +41,7 @@ def strip_identity_keys(metadata: dict) -> dict:
     return {k: v for k, v in metadata.items() if k not in IDENTITY_KEYS}
 
 # DESIGN §5.8 — merged extraction instructions with the echo rule.
+# RF-4 adds the verbatim-preservation and negative-claim rules.
 INSTRUCTIONS = (
     "You maintain durable memories for a single developer's coding sessions. "
     "Extract stable facts: decisions, constraints, project conventions, environment "
@@ -47,8 +49,44 @@ INSTRUCTIONS = (
     "Echo rule: some messages may restate facts that were injected as recalled context "
     "(marked with a \"Mem0 recalled memories\" header or [mem0-recall] tags). Do NOT "
     "extract those restatements as new memories. Only extract new information "
-    "established in this conversation."
+    "established in this conversation.\n\n"
+    "Preserve shell commands, PowerShell pipelines, Chef recipes, registry paths, file "
+    "paths, config keys, and CLI flags verbatim inside backticks — never paraphrase a "
+    "concrete command into prose.\n\n"
+    "NEVER extract negative or meta-absence statements claiming that the assistant or "
+    "user has no memory, found no stored procedure, lacks tool or file access, or could "
+    "not verify information."
 )
+
+# RF-3 — extraction instructions for explicit `memory_add` notes (infer=True path).
+MEMORY_ADD_INSTRUCTIONS = """Extract durable technical knowledge from the user's note.
+1. Keep cohesive multi-step procedures, runbooks, and command+verification pairs together in a single memory rather than splitting them into disconnected fragments.
+2. Preserve EVERY shell command, PowerShell pipeline, Chef recipe, registry path, file path, URL, CLI flag, config key, and version string VERBATIM inside backticks. Never paraphrase a command into prose.
+3. Never invent facts not present in the note.
+"""
+
+# HP-4 — Claude-mem observer plugin sessions and spawned subagent transcripts carry
+# no first-party user work; capturing them pollutes recall (TDD §0 item 7).
+_OBSERVER_MARKERS = ("claude-mem-observer-sessions",)
+_SUBAGENT_COMPONENTS = ("subagents",)
+
+
+def _is_observer_path(value: object) -> bool:
+    s = str(value or "").lower().replace("\\", "/")
+    if not s:
+        return False
+    if any(marker in s for marker in _OBSERVER_MARKERS):
+        return True
+    parts = s.split("/")
+    return any(part in _SUBAGENT_COMPONENTS for part in parts)
+
+
+def _hook_input_is_observer(hook_input: dict | None) -> bool:
+    payload = hook_input or {}
+    for key in ("transcript_path", "transcriptPath", "cwd"):
+        if _is_observer_path(payload.get(key)):
+            return True
+    return False
 
 
 def _log(msg: str) -> None:
@@ -211,6 +249,10 @@ def capture_session(
     from mem0_adapter import local_swap  # lazy: avoid import cycle
 
     started = time.perf_counter()
+    # HP-4 (TDD §0 item 7): reject observer/subagent transcripts before opening or
+    # upserting any Registry row.
+    if _hook_input_is_observer(hook_input):
+        return {"status": "skipped-observer"}
     registry = None
     try:
         from mem0_adapter.provenance import open_registry
@@ -250,6 +292,8 @@ def capture_session(
             else:
                 registry.set_status(cfg.machine_id, session_id, "missing-transcript")
             return {"status": "error", "reason": "missing-transcript"}
+        if _is_observer_path(ref.path):
+            return {"status": "skipped-observer"}
         transcript = ref.path
         # DESIGN §9: the copilot-events parser is handed the session *directory* for
         # kind="session-state" and the transcript file itself otherwise (a
@@ -341,8 +385,12 @@ def capture_session(
         # band feature (DESIGN §8, §13 "1–39: guards only"), so it runs at dedupe=0 too:
         # text the recall pass put into the conversation must not be re-extracted as a
         # new fact. The dispatcher records what it injected (evidence store).
+        # NEW-1: claude/codex parsers produce typed records; handing raw dicts to
+        # to_messages would route them through the copilot-events record builder and
+        # yield zero messages.
         messages = normalizer.to_messages(
-            parsed.events, cfg, injected_lines=_injected_lines(store, repo, session_id)
+            parsed.records if parsed.records else parsed.events,
+            cfg, injected_lines=_injected_lines(store, repo, session_id)
         )
         # §22.10: redaction runs immediately before the call, so nothing sensitive can
         # leave the machine even when the extraction LLM is remote.
@@ -371,6 +419,13 @@ def capture_session(
             event_range = (msg_index, msg_index + len(batch) - 1)
             msg_index += len(batch)
             md = build_metadata(cfg, repo, row, parsed, event_range)
+            # RF-8: passive inline hashtags from user turns only.
+            user_text = " ".join(
+                m.get("content", "") for m in batch if m.get("role") == "user"
+            )
+            batch_tags = tags_mod.extract_hashtags(user_text)
+            if batch_tags:
+                md["tags"] = batch_tags
             try:
                 res = mem.add(
                     batch,
@@ -397,6 +452,7 @@ def capture_session(
                         item["id"], cfg.machine_id, session_id,
                         event_range=list(event_range),
                         text_hash=item.get("hash"),
+                        tags=batch_tags or None,
                     )
                 if event == "ADD" and item.get("id"):
                     memory_ids.append(item["id"])

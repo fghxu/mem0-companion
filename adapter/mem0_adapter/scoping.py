@@ -8,7 +8,7 @@ USER_ID_DEFAULT = "default"
 SCOPES = ("global", "repo", "dir", "mine")
 DEFAULT_SCOPE = "global"
 DEPRECATED_SCOPES = {"mine": "global"}
-VERIFIED_RESUME_HOSTS = {"vscode", "copilot-cli"}
+VERIFIED_RESUME_HOSTS = {"vscode", "copilot-cli", "claude-code", "codex"}
 WILDCARD = {"*", "**"}
 
 
@@ -102,8 +102,8 @@ def resume_command(
 ) -> str | None:
     """Harness-appropriate reopen command, or None when unverified/unknown.
 
-    Phase 0 verifies only Copilot. Claude Code and Codex are added to
-    VERIFIED_RESUME_HOSTS only after their actual-host commands are verified.
+    HP-8 (Phase 3): Copilot, Claude Code and Codex commands are all verified
+    against real hosts, so all four hosts are in VERIFIED_RESUME_HOSTS.
     """
     if not session_id:
         return None

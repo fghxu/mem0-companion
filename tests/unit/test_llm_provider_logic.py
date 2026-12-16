@@ -469,3 +469,221 @@ def test_f6_base_config_explicit_path_bom_and_env(tmp_path, monkeypatch):
                                   "base_config": "base.json"})
     base = llm_provider._stack_base(cfg)
     assert base["vector_store"]["config"]["host"] == "10.9.8.7"
+
+
+# ------------------------------------------- A2 (Phase 4): doctor surfaces claude-mem conflicts
+
+
+def test_ops_checks_surfaces_claude_conflicts_never_raises(tmp_path, monkeypatch):
+    """HP-5: _ops_checks reads ~/.claude/settings.json via detect_claude_conflicts."""
+    home = tmp_path / "home"
+    claude = home / ".claude"
+    claude.mkdir(parents=True)
+    (claude / "settings.json").write_text(json.dumps(
+        {"enabledPlugins": {"claude-mem@thedotmack": True}}), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    cfg = load_config(data_dir=tmp_path / "data", env={"MEM0_USER_ID": "u"})
+    checks = lp._ops_checks(cfg)
+    conflicts = checks.get("claude_conflicts") or []
+    assert any("claude-mem" in w for w in conflicts)
+
+
+def test_ops_checks_swallows_unreadable_claude_settings(tmp_path, monkeypatch):
+    """The check must never raise, even on garbage settings.json."""
+    home = tmp_path / "home"
+    claude = home / ".claude"
+    claude.mkdir(parents=True)
+    (claude / "settings.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    cfg = load_config(data_dir=tmp_path / "data", env={"MEM0_USER_ID": "u"})
+    checks = lp._ops_checks(cfg)
+    assert checks.get("claude_conflicts") in (None, [])
+
+
+# ------------------------------------------------------------------ LLM-1 (RF: developer/system)
+
+
+class _RecordingLLM:
+    """Minimal stand-in for a mem0 LLM: records what generate_response received."""
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.client = None
+        self.config = None
+
+    def generate_response(self, messages=None, **kwargs):
+        self.calls.append((messages, kwargs))
+        return "SENTINEL"
+
+
+def _pin_anthropic_no_client(tmp_path):
+    """A fake anthropic LLM with no client so _pin_llm reaches the wrapper and returns."""
+    cfg = make_cfg(tmp_path, llm={"provider": "anthropic", "model": "claude-test"})
+    llm = _RecordingLLM()
+    lp._pin_llm(llm, cfg, "anthropic")
+    return llm
+
+
+def test_llm_wrap_01_developer_becomes_system_and_systems_coalesce(tmp_path):
+    """T-LLM-WRAP-01: developer->system, all system messages coalesce into one leading
+    system joined by two newlines in encounter order; other messages keep order."""
+    llm = _pin_anthropic_no_client(tmp_path)
+    msgs = [
+        {"role": "system", "content": "A"},
+        {"role": "developer", "content": "B"},
+        {"role": "user", "content": "C"},
+        {"role": "system", "content": "D"},
+        {"role": "assistant", "content": "E"},
+    ]
+    out = llm.generate_response(msgs, max_tokens=100)
+    assert out == "SENTINEL"
+    sent, kwargs = llm.calls[-1]
+    assert kwargs == {"max_tokens": 100}
+    assert [m["role"] for m in sent] == ["system", "user", "assistant"]
+    assert sent[0]["content"] == "A\n\nB\n\nD"
+    assert sent[1] == {"role": "user", "content": "C"}
+    assert sent[2] == {"role": "assistant", "content": "E"}
+
+
+def test_llm_wrap_02_keyword_messages_call_is_normalized(tmp_path):
+    """T-LLM-WRAP-02: a messages= keyword call is normalized the same way."""
+    llm = _pin_anthropic_no_client(tmp_path)
+    out = llm.generate_response(
+        messages=[{"role": "developer", "content": "X"}, {"role": "user", "content": "U"}],
+        temperature=0.0,
+    )
+    assert out == "SENTINEL"
+    sent, kwargs = llm.calls[-1]
+    assert kwargs == {"temperature": 0.0}
+    assert [m["role"] for m in sent] == ["system", "user"]
+    assert sent[0]["content"] == "X"
+
+
+def test_llm_wrap_03_no_developer_single_system_is_unchanged(tmp_path):
+    """T-LLM-WRAP-03: no developer and a single system message leaves messages intact."""
+    llm = _pin_anthropic_no_client(tmp_path)
+    msgs = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "U"},
+        {"role": "assistant", "content": "A"},
+    ]
+    llm.generate_response(copy.deepcopy(msgs))
+    sent, _ = llm.calls[-1]
+    assert sent == msgs
+
+
+# ------------------------------------------------------------------ LLM-2 (bedrock probe)
+
+
+def _install_fake_mem0_bedrock(monkeypatch):
+    """Register fake mem0 modules so build_llm can run without the real package.
+
+    Mirrors upstream: AWSBedrockLLM.__init__ calls self._test_connection().
+    """
+    import types
+
+    calls = {"tested": 0}
+
+    class AWSBedrockLLM:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self._test_connection()
+
+        def _test_connection(self):
+            calls["tested"] += 1
+
+    class LlmFactory:
+        @staticmethod
+        def create(provider, config):
+            assert provider == "aws_bedrock"
+            return AWSBedrockLLM(**config)
+
+    mem0 = types.ModuleType("mem0")
+    llms = types.ModuleType("mem0.llms")
+    aws_bedrock = types.ModuleType("mem0.llms.aws_bedrock")
+    aws_bedrock.AWSBedrockLLM = AWSBedrockLLM
+    llms.aws_bedrock = aws_bedrock
+    mem0.llms = llms
+    utils = types.ModuleType("mem0.utils")
+    factory = types.ModuleType("mem0.utils.factory")
+    factory.LlmFactory = LlmFactory
+    utils.factory = factory
+    mem0.utils = utils
+    for name, mod in {
+        "mem0": mem0,
+        "mem0.llms": llms,
+        "mem0.llms.aws_bedrock": aws_bedrock,
+        "mem0.utils": utils,
+        "mem0.utils.factory": factory,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    return calls
+
+
+def test_llm_bed_01_build_llm_suppresses_bedrock_test_connection(tmp_path, monkeypatch):
+    """T-LLM-BED-01: build_llm for aws_bedrock suppresses _test_connection by default."""
+    calls = _install_fake_mem0_bedrock(monkeypatch)
+    cfg = make_cfg(tmp_path, llm={"provider": "aws_bedrock", "model": "anthropic.x",
+                                  "aws_region": "us-east-1", "allow_cloud_egress": True})
+    llm = lp.build_llm(cfg)
+    assert calls["tested"] == 0
+    assert type(llm).__name__ == "AWSBedrockLLM"
+
+
+def test_llm_bed_02_verify_connection_true_keeps_the_probe(tmp_path, monkeypatch):
+    """T-LLM-BED-02: llm.verify_connection=True leaves _test_connection in place."""
+    calls = _install_fake_mem0_bedrock(monkeypatch)
+    cfg = make_cfg(tmp_path, llm={"provider": "aws_bedrock", "model": "anthropic.x",
+                                  "aws_region": "us-east-1", "verify_connection": True,
+                                  "allow_cloud_egress": True})
+    lp.build_llm(cfg)
+    assert calls["tested"] == 1
+
+
+# ------------------------------------------------------------------ LLM-3 (upstream mirror)
+
+
+def _find_mem0_oss_root():
+    """Resolve the upstream mem0 source tree per the agreed discovery order."""
+    import os
+
+    candidates: list[Path] = []
+    env = os.environ.get("MEM0_UPSTREAM", "").strip()
+    if env:
+        candidates.append(Path(env))
+    candidates.append(ROOT.parent / "mem0-oss")
+    candidates.append(ROOT.parent / "github" / "mem0-oss")
+    candidates.append(Path.home() / "mem0-upstream")
+    for c in candidates:
+        if (c / "mem0" / "llms" / "aws_bedrock.py").is_file():
+            return c
+    return None
+
+
+@pytest.mark.external
+def test_llm_oss_01_upstream_bedrock_still_lacks_developer_handling():
+    """T-LLM-OSS-01: mirror the upstream AWSBedrockLLM reality our patch compensates for.
+
+    Upstream (checked at the time of writing) has NO developer-role handling, NO
+    verify_connection gating, and calls _test_connection() unconditionally in
+    __init__. If upstream ever changes, this test fails and we re-evaluate the
+    runtime patch. Read-only: the upstream tree is never written.
+    """
+    root = _find_mem0_oss_root()
+    if root is None:
+        pytest.skip("upstream mem0 source tree not found")
+    src = (root / "mem0" / "llms" / "aws_bedrock.py").read_text(encoding="utf-8")
+    # The method our wrapper compensates for exists with a leading underscore.
+    assert "def _format_messages_anthropic" in src
+    # Construction still probes eagerly: __init__ -> _initialize_aws_client ->
+    # self._test_connection(), with no gate around it.
+    init_body = src.split("def __init__", 1)[1].split("\n    def ", 1)[0]
+    assert "self._initialize_aws_client()" in init_body
+    client_body = src.split("def _initialize_aws_client", 1)[1].split("\n    def ", 1)[0]
+    assert "self._test_connection()" in client_body
+    assert "verify_connection" not in client_body
+    # No developer-role normalization and no verify_connection gate upstream.
+    assert '"developer"' not in src and "'developer'" not in src
+    assert "verify_connection" not in src

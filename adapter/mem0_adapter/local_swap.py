@@ -14,6 +14,7 @@ loud ``LocalSwapError`` at first import — never a silent no-op.
 from __future__ import annotations
 
 import math
+import re
 import socket
 import subprocess
 import sys
@@ -180,6 +181,20 @@ def payload_for_memory(cfg, memory_id: str) -> dict | None:
     return meta
 
 
+def set_memory_payload_fields(cfg, memory_id: str, fields: dict) -> bool:
+    """Best-effort Qdrant payload patch for one memory (RF-5, TDD §0 item 5).
+
+    Writes ``fields`` directly onto the stored payload (bypassing mem0's text
+    update path). Returns True on success, False on any failure — never raises,
+    so a test double or an unsupported vector store cannot fail a text update.
+    """
+    try:
+        memory(cfg).vector_store.update(vector_id=memory_id, payload=dict(fields))
+        return True
+    except Exception:  # noqa: BLE001 - payload patch is always best-effort
+        return False
+
+
 # ---------------------------------------------------------------- §5.4 filter builder
 
 
@@ -311,9 +326,10 @@ def _attach_reopen_status(cfg: Any, hits: list[dict]) -> list[dict]:
 
     registry = None
     try:
-        from mem0_adapter.provenance import open_registry
+        from mem0_adapter import federation
 
-        registry = open_registry(cfg)
+        # HP-2: federate so a session captured by a sibling harness resolves.
+        registry = federation.open_federated_registry(cfg)
     except Exception as exc:  # noqa: BLE001 - degrade, never raise
         _log(f"reopen registry unavailable: {exc}")
     try:
@@ -335,6 +351,33 @@ def _attach_reopen_status(cfg: Any, hits: list[dict]) -> list[dict]:
     return hits
 
 
+_EXPLICIT_RECALL_RE = re.compile(
+    r"\b(in (?:our |my )?memor(?:y|ies)|from memor(?:y|ies)|stored procedure"
+    r"|saved (?:fact|note|procedure|runbook)|what did we save|remember when"
+    r"|do you remember|search memor(?:y|ies)|check memor(?:y|ies)|recall)\b",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_recall_query(query: str, cfg: Any) -> bool:
+    """RF-16: does the user *ask* to see stored memories?
+
+    Such queries bypass the session unseen-dedupe — the user explicitly wants
+    the memory shown, even if it was injected earlier in this session.
+    """
+    if not query or not query.strip():
+        return False
+    from mem0_adapter import tags as tags_mod
+
+    if tags_mod.extract_hashtags(query):
+        return True
+    if _EXPLICIT_RECALL_RE.search(query):
+        return True
+    phrases = (getattr(cfg, "on_demand_recall", None) or {}).get("phrases") or []
+    q = query.lower()
+    return any(p and p.lower() in q for p in phrases)
+
+
 def local_search_memories(
     store: Any,
     repo: Any,
@@ -345,12 +388,15 @@ def local_search_memories(
     category: str | None = None,
     scope: str | None = None,
     run_id: str | None = None,
+    tags: list[str] | None = None,
+    tag_match: str = "any",
     operation: str = "search",
     timeout: float = 5,
     cfg: Any = None,
 ) -> Any:
     import memory_core
     from mem0_adapter import recall
+    from mem0_adapter import tags as tags_mod
 
     if not query or not query.strip():
         return memory_core.MemorySearchResult(False, 0, 0, [])
@@ -366,6 +412,17 @@ def local_search_memories(
     scope_f = scoping.resolve_scope(scope, cfg)
     filters = scoping.build_search_filters(cfg.user_id, repo, scope=scope_f, run_id=run_id)
 
+    # RF-10: explicit tag filter. "any" rides as a top-level list (Qdrant
+    # should-match); "all" wraps everything in AND (Qdrant must). The in-memory
+    # post-filter below re-applies the same rule so doubles that ignore nested
+    # filters honour tags/tag_match identically.
+    norm_tags = tags_mod.normalize_tags(tags)
+    if norm_tags:
+        if tag_match == "all":
+            filters = {"AND": [filters, *[{"tags": t} for t in norm_tags]]}
+        else:
+            filters = {**filters, "tags": norm_tags}
+
     started = time.perf_counter()
     track_session = store is not None and bool(session_id)
     try:
@@ -378,17 +435,42 @@ def local_search_memories(
         if category:
             hits = [m for m in hits
                     if category in ((m.get("metadata") or {}).get("categories") or [])]
+        if norm_tags:
+            wanted = set(norm_tags)
+            if tag_match == "all":
+                hits = [m for m in hits
+                        if wanted <= set((m.get("metadata") or {}).get("tags") or [])]
+            else:
+                hits = [m for m in hits
+                        if wanted & set((m.get("metadata") or {}).get("tags") or [])]
         # Exclude memories marked as duplicates by the dedupe post-pass (DESIGN §13).
         # Band 40-79 keeps the Qdrant record but suppresses it from recall via the registry.
         marked = _dup_marked_ids(cfg)
         if marked:
             hits = [m for m in hits if m.get("id") not in marked]
-        ranked = recall.rank(hits, current_project=getattr(repo, "project_id", None), cfg=cfg)
-        ranked = recall.dedupe_same_session(ranked)[:result_limit]
+        ranked = recall.rank(
+            hits,
+            current_project=getattr(repo, "project_id", None),
+            cfg=cfg,
+            query=query,
+            query_tags=tags_mod.extract_hashtags(query),
+        )
+        ranked = recall.dedupe_same_session(
+            ranked,
+            max_per_session=getattr(cfg, "max_per_session", 2),
+            sibling_min_score=getattr(cfg, "sibling_min_score", 0.72),
+        )[:result_limit]
         if track_session:
-            returned = store.unseen(session_id, repo.identity, ranked)
-            store.mark_injected(session_id, repo.identity, returned)
-            already_shown = len(ranked) - len(returned)
+            if is_explicit_recall_query(query, cfg):
+                # RF-16: an explicit "show me memory" request ignores the
+                # already-shown set, but the injection is still recorded.
+                returned = ranked
+                already_shown = 0
+                store.mark_injected(session_id, repo.identity, returned)
+            else:
+                returned = store.unseen(session_id, repo.identity, ranked)
+                store.mark_injected(session_id, repo.identity, returned)
+                already_shown = len(ranked) - len(returned)
         else:
             returned, already_shown = ranked, 0
         elapsed = (time.perf_counter() - started) * 1000

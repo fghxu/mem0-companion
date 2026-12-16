@@ -165,7 +165,7 @@ HARNESS_TARGETS: dict[str, dict[str, str]] = {
     "copilot-cli": {"hooks": ".copilot/hooks/mem0-adapter.json",
                     "mcp": ".copilot/mcp-config.json"},
     "claude-code": {"settings": ".claude/settings.json", "mcp": ".claude.json"},
-    "codex": {"config": ".codex/config.toml"},
+    "codex": {"config": ".codex/config.toml", "hooks": ".codex/hooks.json"},
 }
 
 HARNESS_TARGET_ALIASES = {"vscode-copilot": "vscode"}
@@ -192,6 +192,8 @@ CLAUDE_MARKER_KEY = "_mem0_companion"
 # event -> (dispatcher action, timeout). Events verified present in the installed
 # Claude Code binary (UserPromptSubmit/Stop/SessionEnd/PostToolUse/PreCompact).
 CLAUDE_EVENTS: dict[str, tuple[str, int]] = {
+    # HP-5: SessionStart seeds the session context; dispatcher handles it.
+    "SessionStart": ("session-start", 6),
     "UserPromptSubmit": ("user-prompt", 6),
     # PI-3.9: 6 s for the synchronous archive/index pass on stop/session-end.
     "Stop": ("stop", 6),
@@ -202,8 +204,9 @@ CLAUDE_EVENTS: dict[str, tuple[str, int]] = {
 
 CLAUDE_COVERAGE: dict[str, list[str]] = {
     "minimum": ["Stop", "SessionEnd"],
-    "medium": ["UserPromptSubmit", "Stop", "SessionEnd"],
-    "full": ["UserPromptSubmit", "PostToolUse", "PreCompact", "Stop", "SessionEnd"],
+    "medium": ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"],
+    "full": ["SessionStart", "UserPromptSubmit", "PostToolUse", "PreCompact",
+             "Stop", "SessionEnd"],
 }
 
 
@@ -237,7 +240,11 @@ def render_claude_hooks(
     for event in events:
         action, timeout = CLAUDE_EVENTS[event]
         cmd = f'{exe} "{dispatcher_path}" {action} --harness claude-code{data_flag}'
-        hooks[event] = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
+        # Group-level marker (HP-5): surgical removal never depends on the exact
+        # dispatcher path wording the operator installed with.
+        hooks[event] = [{"_managed_by": "mem0-companion",
+                         "hooks": [{"type": "command", "command": cmd,
+                                    "timeout": timeout}]}]
     return {
         CLAUDE_MARKER_KEY: {"managed_by": "mem0-companion", "version": 1,
                             "events": sorted(hooks)},
@@ -260,19 +267,69 @@ def merge_claude_block(settings: dict, block: dict) -> dict:
     return data
 
 
+def _is_managed_hook_group(group: Any, *, harness: str) -> bool:
+    """True when a hooks-list group is one we manage (HP-5/HP-6).
+
+    Two signals, either is enough: a group-level ``_managed_by`` /
+    ``_mem0_companion`` marker, or inner commands that run our dispatcher with
+    this harness. Foreign groups on the same event are never matched.
+    """
+    if not isinstance(group, dict):
+        return False
+    if str(group.get("_managed_by") or "") == "mem0-companion" or "_mem0_companion" in group:
+        return True
+    inner = group.get("hooks")
+    if not isinstance(inner, list):
+        return False
+    for hook in inner:
+        cmd = str(hook.get("command") or "") if isinstance(hook, dict) else ""
+        if "dispatcher.py" in cmd and f"--harness {harness}" in cmd:
+            return True
+    return False
+
+
+def _remove_managed_hook_groups(data: dict, *, harness: str) -> dict:
+    """Surgical removal shared by Claude settings.json and Codex hooks.json.
+
+    Only groups matching our dispatcher command (or carrying a group-level
+    marker) are removed; an event key is deleted only when its list empties.
+    """
+    hooks = data.get("hooks")
+    if isinstance(hooks, dict):
+        for event in list(hooks.keys()):
+            groups = hooks.get(event)
+            if not isinstance(groups, list):
+                continue
+            kept = [g for g in groups if not _is_managed_hook_group(g, harness=harness)]
+            if kept:
+                hooks[event] = kept
+            else:
+                del hooks[event]
+        if not hooks:
+            data.pop("hooks", None)
+    return data
+
+
 def remove_claude_block(settings: dict) -> dict:
-    """Remove exactly the events our marker manages; leave everything else byte-equal."""
+    """Remove exactly our managed groups; leave foreign hooks byte-equal (HP-5)."""
     data = json.loads(json.dumps(settings))
     marker = data.pop(CLAUDE_MARKER_KEY, None)
     if not isinstance(marker, dict):
         return data
-    hooks = data.get("hooks")
-    if isinstance(hooks, dict):
-        for event in marker.get("events") or []:
-            hooks.pop(event, None)
-        if not hooks:
-            data.pop("hooks", None)
-    return data
+    return _remove_managed_hook_groups(data, harness="claude-code")
+
+
+def detect_claude_conflicts(settings: dict) -> list[str]:
+    """Warnings for competing memory plugins in Claude settings (HP-5)."""
+    warnings: list[str] = []
+    plugins = (settings or {}).get("enabledPlugins") or {}
+    if isinstance(plugins, dict) and plugins.get("claude-mem@thedotmack") is True:
+        warnings.append(
+            "claude-mem plugin (claude-mem@thedotmack) is enabled in Claude "
+            "settings; it injects its own session memory and may duplicate or "
+            "compete with mem0-companion. Disable it for a single memory surface."
+        )
+    return warnings
 
 
 # ----------------------------------------------------------------- Codex config.toml (§10.3)
@@ -398,6 +455,178 @@ def remove_codex_mcp_server(text: str, name: str) -> str:
         i += 1
     result = "\n".join(out)
     return result + "\n" if text.endswith("\n") and result and not result.endswith("\n") else result
+
+
+# ----------------------------------------------------------------- Codex hooks.json (HP-6)
+
+# event -> (dispatcher action, timeout). Codex CLI reads hooks.json next to
+# config.toml (verified against the installed Codex build, recall-fidelity HP-6).
+CODEX_EVENTS: dict[str, tuple[str, int]] = {
+    "SessionStart": ("session-start", 10),
+    "UserPromptSubmit": ("user-prompt", 15),
+    "PreCompact": ("flush --reason pre-compact", 10),
+    "Stop": ("stop", 15),
+}
+
+
+def render_codex_hooks(
+    python_exe: str,
+    dispatcher_path: str,
+    *,
+    hook_python_mode: str = "auto",
+    platform: str | None = None,
+    warnings: list[str] | None = None,
+    data_dir: str = "",
+) -> dict:
+    """Render the managed Codex hooks.json block (HP-6).
+
+    Same fragment shape as Claude Code (``hooks`` keyed by PascalCase events);
+    merged non-destructively by :func:`merge_codex_hooks`.
+    """
+    hook_py = platforms.hook_python(
+        python_exe, mode=hook_python_mode, platform=platform, warnings=warnings
+    )
+    exe = hook_py if " " not in hook_py else f'"{hook_py}"'
+    data_flag = f' --plugin-data-dir "{data_dir}"' if data_dir else ""
+    hooks: dict[str, Any] = {}
+    for event, (action, timeout) in CODEX_EVENTS.items():
+        cmd = f'{exe} "{dispatcher_path}" {action} --harness codex{data_flag}'
+        hooks[event] = [{"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]
+    return {"hooks": hooks}
+
+
+def merge_codex_hooks(settings: dict, block: dict) -> dict:
+    """Merge our managed Codex hook groups; foreign groups preserved (HP-6)."""
+    data = json.loads(json.dumps(settings))
+    data = _remove_managed_hook_groups(data, harness="codex")
+    hooks = data.setdefault("hooks", {})
+    for event, groups in block["hooks"].items():
+        hooks.setdefault(event, []).extend(json.loads(json.dumps(groups)))
+    return data
+
+
+def remove_codex_hooks(settings: dict) -> dict:
+    """Remove only our managed Codex dispatcher groups (HP-6)."""
+    data = json.loads(json.dumps(settings))
+    return _remove_managed_hook_groups(data, harness="codex")
+
+
+def set_codex_feature_flag(toml_text: str, key: str = "codex_hooks",
+                           value: bool = True) -> str:
+    """Ensure ``<key> = true`` under ``[features]`` in config.toml text (HP-6).
+
+    Preserves every other key/table; idempotent; appends the table when absent.
+    """
+    lines = _split_toml_lines(toml_text)
+    rendered = f"{key} = {'true' if value else 'false'}"
+
+    feat_idx = -1
+    for i, line in enumerate(lines):
+        if line.strip() == "[features]":
+            feat_idx = i
+            break
+    if feat_idx >= 0:
+        # scan the [features] table body for the key and the table end
+        end = len(lines)
+        for i in range(feat_idx + 1, len(lines)):
+            s = lines[i].strip()
+            if s.startswith("["):
+                end = i
+                break
+            if s.split("=")[0].strip() == key and not s.startswith("#"):
+                lines[i] = rendered
+                return "\n".join(lines) + ("\n" if toml_text.endswith("\n") or lines else "")
+        lines.insert(end, rendered)
+        return "\n".join(lines) + ("\n" if toml_text.endswith("\n") or lines else "")
+
+    out = [line for line in lines]
+    if out and out[-1].strip():
+        out.append("")
+    out.extend(["[features]", rendered])
+    return "\n".join(out) + "\n"
+
+
+# ------------------------------------------------- agent instruction blocks (HP-7)
+
+INSTRUCTION_START = "<!-- mem0-companion:start -->"
+INSTRUCTION_END = "<!-- mem0-companion:end -->"
+
+# Canonical HP-7 block — keep byte-identical to the fenced block in
+# docs/templates/copilot-instructions-memory.md (checked by tests).
+INSTRUCTION_BLOCK = """<!-- mem0-companion:start -->
+## Memory tools (`mem0-companion` — the only memory surface)
+
+- Save durable facts with `memory_add`. Pass `content`, and **always pass the
+  current workspace path as `cwd` when a workspace is open** — that is how the
+  server matches the active chat session. `category` is optional. Never pass a
+  `user_id`.
+- Pass `verbatim: true` to `memory_add` whenever saving exact commands,
+  PowerShell/CLI snippets, multi-step runbooks, or when the user asks to
+  remember knowledge verbatim. Attach topic `tags` (or inline `#hashtags`
+  outside code blocks) so future searches can filter or boost by tag.
+- Search with `memory_search` (supports `tags` and `tag_match: "any" | "all"`).
+  Default scope is universal; do not narrow to a project or session unless the
+  user asks.
+- Trace a recalled memory with `memory_sources` to get the source session,
+  title, host, workspace, and the reopen contract.
+- Search past conversations with `conversation_search`; render one with
+  `conversation_open`.
+- **Never** invent a `user_id`, session id, archive path, or resume command.
+  Identity and provenance are server-side.
+- When a tool returns `actionable: false` with an `agent_instruction`, stop and
+  tell the user. Do not probe VS Code, `.copilot`, or `workspaceStorage`
+  directories.
+- Do not use any other memory server (`mem0-local` and its `add_memory` /
+  `search_memory` tools). It writes memories without provenance, which makes
+  them impossible to trace or reopen.
+<!-- mem0-companion:end -->"""
+
+
+def upsert_instruction_block(path: Path, block: str) -> dict:
+    """Idempotently upsert a marker-fenced block at the end of an instructions file.
+
+    Existing content outside the markers is preserved byte-for-byte (HP-7).
+    Returns ``{"status": created|appended|unchanged|replaced, "path": ...}``.
+    """
+    path = Path(path)
+    if INSTRUCTION_START not in block or INSTRUCTION_END not in block:
+        raise ValueError("block must contain the mem0-companion start/end markers")
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(block.rstrip() + "\n", encoding="utf-8")
+        return {"status": "created", "path": str(path)}
+
+    text = path.read_text(encoding="utf-8")
+    if INSTRUCTION_START in text and INSTRUCTION_END in text:
+        pre, rest = text.split(INSTRUCTION_START, 1)
+        old_inner, post = rest.split(INSTRUCTION_END, 1)
+        current = INSTRUCTION_START + old_inner + INSTRUCTION_END
+        if current.strip() == block.strip():
+            return {"status": "unchanged", "path": str(path)}
+        tail = ("\n\n" + post.strip() + "\n") if post.strip() else "\n"
+        path.write_text(pre.rstrip() + "\n\n" + block.rstrip() + tail,
+                        encoding="utf-8")
+        return {"status": "replaced", "path": str(path)}
+
+    sep = "" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
+    path.write_text(text + sep + block.rstrip() + "\n", encoding="utf-8")
+    return {"status": "appended", "path": str(path)}
+
+
+def remove_instruction_block(path: Path) -> dict:
+    """Remove only the marker-fenced block; leave all other content (HP-7)."""
+    path = Path(path)
+    if not path.is_file():
+        return {"status": "absent", "path": str(path)}
+    text = path.read_text(encoding="utf-8")
+    if INSTRUCTION_START not in text or INSTRUCTION_END not in text:
+        return {"status": "absent", "path": str(path)}
+    pre, rest = text.split(INSTRUCTION_START, 1)
+    _, post = rest.split(INSTRUCTION_END, 1)
+    merged = (pre.rstrip() + "\n\n" + post.strip() + "\n") if post.strip() \
+        else (pre.rstrip() + "\n" if pre.strip() else "")
+    path.write_text(merged, encoding="utf-8")
+    return {"status": "removed", "path": str(path)}
 
 
 # ----------------------------------------------------------------- scope upgrade policy (§3, Phase 5)
@@ -878,7 +1107,8 @@ def write_install_state(data_dir: Path, *, version: str, params: dict) -> dict:
 
 def uninstall(*, hooks_file: Path, mcp_json: Path, server_name: str = "mem0-companion",
               data_dir: Path | None = None, purge_data: bool = False,
-              settings: Path | None = None, config_toml: Path | None = None) -> dict:
+              settings: Path | None = None, config_toml: Path | None = None,
+              codex_hooks: Path | None = None) -> dict:
     """Remove exactly what install wrote (DESIGN §17/§10.5). Never touches the data
     dir unless ``purge_data`` (which still requires an explicit confirmation
     upstream). ``settings`` is the Claude Code settings.json managed-block target;
@@ -926,6 +1156,22 @@ def uninstall(*, hooks_file: Path, mcp_json: Path, server_name: str = "mem0-comp
             result["status"] = "removed"
         else:
             result["status"] = "absent"
+    if codex_hooks is not None:
+        # HP-6: strip our managed groups from <CODEX_DIR>/hooks.json.
+        codex_hooks = Path(codex_hooks)
+        if codex_hooks.is_file():
+            try:
+                data = json.loads(codex_hooks.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                out = remove_codex_hooks(data)
+                codex_hooks.write_text(json.dumps(out, indent=2) + "\n",
+                                       encoding="utf-8")
+                result["removed"].append(str(codex_hooks))
+            else:
+                result["skipped"].append({"path": str(codex_hooks),
+                                          "reason": "unparseable"})
     else:
         result["status"] = ("removed" if result["removed"]
                             else ("skipped" if result["skipped"] else "noop"))
@@ -1126,6 +1372,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-dir"); p.add_argument("--purge-data", default="false")
     p.add_argument("--settings", help="Claude Code settings.json (managed-block removal)")
     p.add_argument("--config-toml", help="Codex config.toml (notify/MCP removal)")
+    p.add_argument("--codex-hooks", help="Codex hooks.json (managed-group removal)")
+
+    p = sub.add_parser("set-codex-features")
+    p.add_argument("--config", required=True)
+    p.add_argument("--key", default="codex_hooks")
+
+    p = sub.add_parser("upsert-instruction")
+    p.add_argument("--path", required=True,
+                   help="Instructions file (CLAUDE.md / AGENTS.md / copilot-instructions.md)")
+
+    p = sub.add_parser("remove-instruction")
+    p.add_argument("--path", required=True)
 
     args = ap.parse_args(argv)
 
@@ -1172,6 +1430,36 @@ def main(argv: list[str] | None = None) -> int:
                         args.python, mode=args.hook_python)
                     if warnings:
                         res["warnings"] = warnings
+        elif harness == "codex":
+            # HP-6: merge our managed groups into <CODEX_DIR>/hooks.json.
+            target = Path(args.target)
+            try:
+                settings = (json.loads(target.read_text(encoding="utf-8-sig"))
+                            if target.is_file() else {})
+            except (OSError, ValueError):
+                res = {"status": "refused", "reason": "hooks-unparseable",
+                       "path": str(target)}
+            else:
+                if not isinstance(settings, dict):
+                    res = {"status": "refused", "reason": "hooks-not-an-object",
+                           "path": str(target)}
+                else:
+                    block = render_codex_hooks(
+                        args.python, args.dispatcher,
+                        hook_python_mode=args.hook_python, warnings=warnings,
+                        data_dir=args.data_dir)
+                    merged = merge_codex_hooks(settings, block)
+                    if target.is_file():
+                        shutil.copy2(target, target.with_name(
+                            target.name + ".mem0-companion.bak"))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(json.dumps(merged, indent=2) + "\n",
+                                      encoding="utf-8")
+                    res = {"status": "written", "path": str(target)}
+                    res["hook_python_resolved"] = platforms.hook_python(
+                        args.python, mode=args.hook_python)
+                    if warnings:
+                        res["warnings"] = warnings
         else:
             obj = render_hooks(
                 args.python, args.dispatcher, coverage=args.coverage,
@@ -1192,8 +1480,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "remove-hooks":
         target = Path(args.target)
         harness = HARNESS_TARGET_ALIASES.get(args.harness.lower(), args.harness.lower())
-        if harness != "claude-code":
-            res = {"status": "error", "reason": f"remove-hooks supports claude-code only, got {args.harness!r}"}
+        if harness not in ("claude-code", "codex"):
+            res = {"status": "error",
+                   "reason": f"remove-hooks supports claude-code/codex only, got {args.harness!r}"}
         elif not target.is_file():
             res = {"status": "absent", "path": str(target)}
         else:
@@ -1202,12 +1491,39 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError) as exc:
                 res = {"status": "error", "reason": f"settings unparseable: {exc}"}
             else:
-                if not isinstance(settings, dict) or CLAUDE_MARKER_KEY not in settings:
+                if not isinstance(settings, dict):
+                    res = {"status": "skipped", "reason": "not-managed", "path": str(target)}
+                elif harness == "codex":
+                    out = remove_codex_hooks(settings)
+                    target.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+                    res = {"status": "removed", "path": str(target)}
+                elif CLAUDE_MARKER_KEY not in settings:
                     res = {"status": "skipped", "reason": "not-managed", "path": str(target)}
                 else:
                     out = remove_claude_block(settings)
                     target.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
                     res = {"status": "removed", "path": str(target)}
+    elif args.cmd == "set-codex-features":
+        target = Path(args.config)
+        try:
+            text = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
+        except (OSError, ValueError) as exc:
+            res = {"status": "error", "reason": f"config unreadable: {exc}"}
+        else:
+            new = set_codex_feature_flag(text, key=args.key)
+            if new != text:
+                if target.is_file():
+                    shutil.copy2(target, target.with_name(
+                        target.name + ".mem0-companion.bak"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(new, encoding="utf-8")
+                res = {"status": "written", "path": str(target)}
+            else:
+                res = {"status": "unchanged", "path": str(target)}
+    elif args.cmd == "upsert-instruction":
+        res = upsert_instruction_block(Path(args.path), INSTRUCTION_BLOCK)
+    elif args.cmd == "remove-instruction":
+        res = remove_instruction_block(Path(args.path))
     elif args.cmd == "detect":
         res = {
             "harness": args.harness,
@@ -1217,6 +1533,14 @@ def main(argv: list[str] | None = None) -> int:
                 settings=Path(args.settings) if args.settings else None,
                 config=Path(args.config) if args.config else None),
         }
+        if args.settings and Path(args.settings).is_file():
+            try:
+                settings_data = json.loads(
+                    Path(args.settings).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                settings_data = {}
+            if isinstance(settings_data, dict):
+                res["conflicts"] = detect_claude_conflicts(settings_data)
     elif args.cmd == "upgrade-scope":
         res = upgrade_scope(Path(args.config), dry_run=_bool(args.dry_run))
     elif args.cmd == "register-mcp":
@@ -1296,7 +1620,8 @@ def main(argv: list[str] | None = None) -> int:
                         data_dir=Path(args.data_dir) if args.data_dir else None,
                         purge_data=_bool(args.purge_data),
                         settings=Path(args.settings) if args.settings else None,
-                        config_toml=Path(args.config_toml) if args.config_toml else None)
+                        config_toml=Path(args.config_toml) if args.config_toml else None,
+                        codex_hooks=Path(args.codex_hooks) if args.codex_hooks else None)
     else:  # pragma: no cover
         ap.error("unknown command")
 

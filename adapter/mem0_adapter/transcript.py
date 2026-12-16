@@ -15,7 +15,11 @@ from pathlib import Path
 
 from mem0_adapter import platforms
 
-TRANSCRIPT_KINDS = ("session-state", "copilot-chat-transcript", "payload", "custom")
+TRANSCRIPT_KINDS = ("session-state", "copilot-chat-transcript", "payload", "custom",
+                    "claude-code", "codex")
+
+# Third-party observer sessions must never be resolved or indexed (HP-4 skip rule).
+_EXCLUDED_TRANSCRIPT_PARTS = ("claude-mem-observer-sessions",)
 
 
 @dataclass
@@ -53,6 +57,43 @@ def _newest(paths: list[str]) -> str | None:
         return found[0]
 
 
+def _excluded_transcript(path) -> bool:
+    """True for observer/subagent paths that must never be treated as transcripts."""
+    try:
+        parts = [p.lower() for p in Path(path).parts]
+    except (OSError, ValueError):
+        return True
+    return any(part in _EXCLUDED_TRANSCRIPT_PARTS or part == "subagents" for part in parts)
+
+
+def _claude_code_hit(session_id: str) -> str | None:
+    """``<CLAUDE_CONFIG_DIR|~/.claude>/projects/*/<sid>.jsonl`` (HP-3), newest wins."""
+    try:
+        base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
+            os.path.expanduser("~"), ".claude")
+        pattern = os.path.join(base, "projects", "*", f"{session_id}.jsonl")
+        candidates = [p for p in _glob.glob(pattern) if not _excluded_transcript(p)]
+    except (OSError, ValueError):
+        return None
+    return _newest(candidates)
+
+
+def _codex_hit(session_id: str) -> str | None:
+    """``<CODEX_HOME|~/.codex>/sessions/*/*/*/*<sid>*.jsonl`` (HP-3), newest wins.
+
+    Real rollout files are ``rollout-<timestamp>-<uuid>.jsonl``, so the session id
+    sits in the middle of the name — the glob must allow a prefix.
+    """
+    try:
+        base = os.environ.get("CODEX_HOME") or os.path.join(
+            os.path.expanduser("~"), ".codex")
+        pattern = os.path.join(base, "sessions", "*", "*", "*", f"*{session_id}*.jsonl")
+        candidates = [p for p in _glob.glob(pattern) if not _excluded_transcript(p)]
+    except (OSError, ValueError):
+        return None
+    return _newest(candidates)
+
+
 def resolve(
     session_id: str,
     hook_input: dict | None = None,
@@ -68,6 +109,9 @@ def resolve(
     3. ``<VS Code User>/workspaceStorage/*/GitHub.copilot-chat/transcripts/<sid>.jsonl``,
        newest mtime wins -> ``copilot-chat-transcript``
     4. each glob in ``transcript_search_roots`` (``<sid>`` substituted) -> ``custom``
+    5. ``<CLAUDE_CONFIG_DIR|~/.claude>/projects/*/<sid>.jsonl`` -> ``claude-code``
+       (observer/subagent paths excluded)
+    6. ``<CODEX_HOME|~/.codex>/sessions/*/*/*/<sid>*.jsonl`` -> ``codex``
 
     Returns ``None`` when nothing is readable; the caller records
     ``status='missing-transcript'`` (R-TRA-03). Never raises.
@@ -111,6 +155,16 @@ def resolve(
         hit = _newest(_glob.glob(expanded))
         if hit:
             return TranscriptRef(path=Path(hit), kind="custom", session_id=session_id)
+
+    # 5. Claude Code projects (HP-3): after the Copilot steps, before giving up.
+    hit = _claude_code_hit(session_id)
+    if hit:
+        return TranscriptRef(path=Path(hit), kind="claude-code", session_id=session_id)
+
+    # 6. Codex rollouts (HP-3).
+    hit = _codex_hit(session_id)
+    if hit:
+        return TranscriptRef(path=Path(hit), kind="codex", session_id=session_id)
 
     return None
 

@@ -529,3 +529,57 @@ def test_accessor_types_and_mapping(tmp_path):
     assert cfg.get("top_k") == 5
     assert cfg.get("nope", "dflt") == "dflt"
     assert cfg.config_path == tmp_path / "config.json"
+
+
+# ---------------------------------------------------------------- recall-fidelity knobs (T-CFG-01..03)
+
+
+def test_config_exposes_recall_fidelity_defaults(tmp_path):
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.max_per_session == 2
+    assert cfg.sibling_min_score == 0.72
+    assert cfg.memory_live_transcript_window_seconds == 14400
+    assert cfg.memory_session_window_seconds == 900
+    assert cfg.memory_ambiguity_seconds == 5
+    assert cfg.memory_manual_session_prefix == "manual-"
+    assert cfg.archive_sync_enabled is True
+    assert cfg.archive_sync_index_max_bytes == 33554432
+
+
+def test_config_honors_recall_fidelity_overrides_from_config_json(tmp_path):
+    write_json(
+        tmp_path / "config.json",
+        {
+            "max_per_session": 3,
+            "sibling_min_score": 0.8,
+            "memory_live_transcript_window_seconds": 1800,
+            "memory_session_window_seconds": 1200,
+        },
+    )
+    cfg = load_config(data_dir=tmp_path, env={})
+    assert cfg.max_per_session == 3
+    assert cfg.sibling_min_score == 0.8
+    assert cfg.memory_live_transcript_window_seconds == 1800
+    assert cfg.memory_session_window_seconds == 1200
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"max_per_session": -1},
+        {"max_per_session": 0},
+        {"max_per_session": "two"},
+        {"max_per_session": True},
+        {"sibling_min_score": 1.5},
+        {"sibling_min_score": -0.1},
+        {"sibling_min_score": True},
+        {"sibling_min_score": "high"},
+        {"memory_live_transcript_window_seconds": 10},
+        {"memory_live_transcript_window_seconds": "soon"},
+        {"memory_live_transcript_window_seconds": True},
+    ],
+)
+def test_config_validates_new_numeric_knobs(tmp_path, bad):
+    write_json(tmp_path / "config.json", bad)
+    with pytest.raises(ConfigError):
+        load_config(data_dir=tmp_path, env={})

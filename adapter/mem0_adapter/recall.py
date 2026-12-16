@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from mem0_adapter import tags as tags_mod
 
 # ----------------------------------------------------------------- stack topology
 
@@ -222,12 +225,31 @@ def _age_days(meta: dict, created_at: str | None) -> float:
     return max(0.0, (datetime.now(timezone.utc) - when).total_seconds() / 86400.0)
 
 
-def rank(memories: list[dict], *, current_project: str | None, cfg=None) -> list[dict]:
-    """final = 0.65*vector + 0.25*recency + 0.10*project (DESIGN §5.5).
+def rank(
+    memories: list[dict],
+    *,
+    current_project: str | None,
+    cfg=None,
+    query: str = "",
+    query_tags: list[str] | None = None,
+) -> list[dict]:
+    """final = min(1.0, 0.65*vector + 0.25*recency + 0.10*project + tag bonuses).
 
     ``vector`` is the hybrid score from :func:`score_and_rank`. Recency uses
     ``metadata.session_start`` (ADR-011: never ``created_at`` when session_start exists).
+
+    RF-11 tag boost: memories whose ``metadata.tags`` overlap the query's explicit
+    hashtags (``query_tags`` + inline ``#hashtags``) get up to +0.24, and overlap
+    with plain query words up to +0.12. Untagged memories get 0.0 bonuses, so the
+    pre-existing formula and ordering are preserved exactly.
     """
+    explicit_ht = set(tags_mod.normalize_tags(query_tags)) | set(
+        tags_mod.extract_hashtags(query or "")
+    )
+    query_words = {
+        w for w in re.findall(r"[a-z0-9._/-]{3,}", (query or "").lower())
+    } - explicit_ht
+
     scored: list[tuple[float, dict]] = []
     for m in memories:
         try:
@@ -237,26 +259,48 @@ def rank(memories: list[dict], *, current_project: str | None, cfg=None) -> list
         meta = m.get("metadata") or {}
         recency = math.exp(-_age_days(meta, m.get("created_at")) / 365.0)
         project = 1.0 if current_project and meta.get("project_id") == current_project else 0.0
-        scored.append((0.65 * vector + 0.25 * recency + 0.10 * project, m))
+        base = 0.65 * vector + 0.25 * recency + 0.10 * project
+        mem_tags = set(tags_mod.normalize_tags(meta.get("tags")))
+        ht_bonus = min(0.24, 0.12 * len(mem_tags & explicit_ht))
+        kw_bonus = min(0.12, 0.05 * len(mem_tags & query_words))
+        scored.append((min(1.0, base + ht_bonus + kw_bonus), m))
     scored.sort(key=lambda t: t[0], reverse=True)
     return [m for _, m in scored]
 
 
-def dedupe_same_session(memories: list[dict]) -> list[dict]:
-    """Keep the best-ranked memory per source session (DESIGN §12.1).
+def dedupe_same_session(
+    memories: list[dict],
+    *,
+    max_per_session: int = 1,
+    sibling_min_score: float = 0.72,
+) -> list[dict]:
+    """Cap memories per source session (DESIGN §12.1, RF-15).
 
-    Input is assumed already ranked (descending). The first hit for a session wins;
-    later same-session hits are dropped so the top_k fills across distinct sessions.
+    Input is assumed already ranked (descending). With the bare default
+    (``max_per_session=1``) this is the original one-per-session rule. With a
+    higher cap, a sibling beyond the first is kept only while its score is at
+    least ``sibling_min_score``. ``manual-*`` sessions and ``memory_add``
+    memories are explicit user writes and are always kept (never collapsed).
     """
-    seen: set[str] = set()
+    seen_counts: dict[str, int] = {}
     out: list[dict] = []
     for m in memories:
-        sid = str((m.get("metadata") or {}).get("session_id") or m.get("run_id") or "")
-        if sid and sid in seen:
+        meta = m.get("metadata") or {}
+        sid = str(meta.get("session_id") or m.get("run_id") or "")
+        if not sid:
+            out.append(m)
             continue
-        if sid:
-            seen.add(sid)
-        out.append(m)
+        if meta.get("memory_source") == "memory_add" or sid.startswith("manual-"):
+            out.append(m)
+            continue
+        count = seen_counts.get(sid, 0)
+        try:
+            score = float(m.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if count == 0 or (count < max_per_session and score >= sibling_min_score):
+            out.append(m)
+            seen_counts[sid] = count + 1
     return out
 
 
@@ -326,6 +370,7 @@ def format_recall(memories: list[dict], cfg) -> str:
     footer_command = footer_archive = footer_reason = None
     footer_kind = footer_host = None
     body_lines: list[str] = []
+    prev_sid: str | None = None
     for m in memories:
         text = _collapse(m.get("memory") or m.get("text") or "")
         if not text:
@@ -339,10 +384,19 @@ def format_recall(memories: list[dict], cfg) -> str:
         workspace = _workspace_tail(meta.get("workspace_path"))
         project = str(meta.get("project_id") or meta.get("app_id") or "unknown")
         title = _collapse(_reopen_field(m, meta, "title") or "")
-        entry = (f"• {text}\n"
-                 f"  [session {short} · {date} · {host} · {workspace} · project {project}"
-                 f"{f' · “{title}”' if title else ''}]")
-        tentative = "\n".join([RECALL_HEADING, *body_lines, entry])
+        # RF-12: render tags inline on the bullet.
+        tag_list = tags_mod.normalize_tags(meta.get("tags"))
+        tag_suffix = f" [tags: {' '.join('#' + t for t in tag_list)}]" if tag_list else ""
+        bullet = f"• {text}{tag_suffix}"
+        # RF-15 grouping: consecutive memories from the same session share one
+        # header line; the header is emitted only above the first of the run.
+        if sid and sid == prev_sid:
+            new_lines = [bullet]
+        else:
+            header = (f"  [session {short} · {date} · {host} · {workspace} · project {project}"
+                      f"{f' · “{title}”' if title else ''}]")
+            new_lines = [header, bullet]
+        tentative = "\n".join([RECALL_HEADING, *body_lines, *new_lines])
         if full_id is None and sid:
             footer = _recall_footer(
                 sid,
@@ -357,7 +411,8 @@ def format_recall(memories: list[dict], cfg) -> str:
                                     footer_reason, footer_kind, footer_host)
         if len(tentative) + (1 + len(footer) if footer else 0) > budget:
             break
-        body_lines.append(entry)
+        body_lines.extend(new_lines)
+        prev_sid = sid or None
         if full_id is None and sid:
             full_id = sid
             footer_command = _reopen_field(m, meta, "reopen_command")

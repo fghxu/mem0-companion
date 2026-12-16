@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -225,3 +226,125 @@ def test_pi_09_corrupt_evidence_db_degrades_to_manual(session_context, cfg):
         cfg, cwd=r"C:\git\project-a", store=None, env={}
     )
     assert ref.source == "manual"
+
+
+# ---------------------------------------------------------------- RF-14 (T-SES-01..07)
+
+
+@pytest.mark.parametrize("kind", ["assistant_stop", "tool_result", "tool_failure"])
+def test_rf14_assistant_stop_tool_result_and_tool_failure_are_active_evidence(
+    session_context, cfg, store, kind
+):
+    seed(store, "sess-kind", r"C:\git\project-a", kind=kind)
+    ref = session_context.resolve_active_session(
+        cfg, cwd=r"C:\git\project-a", store=store, env={}
+    )
+    assert ref.session_id == "sess-kind"
+    assert ref.source == "hook"
+    assert ref.matched_on == "cwd"
+    assert ref.confidence == "high"
+
+
+def _fresh_transcript(tmp_path, monkeypatch, session_id, *, mtime_age_seconds=0):
+    """Create a temp transcript file and monkeypatch transcript.resolve to it."""
+    import os
+
+    path = tmp_path / "transcripts" / f"{session_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"hello": 1}\n', encoding="utf-8")
+    when = time.time() - mtime_age_seconds
+    os.utime(path, (when, when))
+    from mem0_adapter import transcript
+
+    monkeypatch.setattr(
+        transcript, "resolve",
+        lambda sid, hook_input=None, **kw: transcript.TranscriptRef(
+            path, "session-state", sid
+        ),
+    )
+    return path
+
+
+def test_rf14_old_event_with_fresh_transcript_mtime_resolves_cwd_high(
+    session_context, cfg, store, tmp_path, monkeypatch
+):
+    seed(store, "sess-live", r"C:\git\project-a", age_seconds=3000)
+    _fresh_transcript(tmp_path, monkeypatch, "sess-live")
+    ref = session_context.resolve_active_session(
+        cfg, cwd=r"C:\git\project-a", store=store, env={}
+    )
+    assert ref.session_id == "sess-live"
+    assert ref.source == "hook"
+    assert ref.matched_on == "cwd"
+    assert ref.confidence == "high"
+
+
+def test_rf14_old_event_without_transcript_stays_manual(
+    session_context, cfg, store, monkeypatch
+):
+    seed(store, "sess-stale", r"C:\git\project-a", age_seconds=3000)
+    from mem0_adapter import transcript
+
+    monkeypatch.setattr(transcript, "resolve", lambda *a, **kw: None)
+    ref = session_context.resolve_active_session(
+        cfg, cwd=r"C:\git\project-a", store=store, env={}
+    )
+    assert ref.source == "manual"
+    assert ref.matched_on == "none"
+
+
+def test_rf14_old_event_with_stale_transcript_mtime_stays_manual(
+    session_context, cfg, store, tmp_path, monkeypatch
+):
+    seed(store, "sess-stale", r"C:\git\project-a", age_seconds=3000)
+    _fresh_transcript(tmp_path, monkeypatch, "sess-stale", mtime_age_seconds=2000)
+    ref = session_context.resolve_active_session(
+        cfg, cwd=r"C:\git\project-a", store=store, env={}
+    )
+    assert ref.source == "manual"
+
+
+def test_rf14_live_transcript_window_is_configurable_and_bounded(
+    session_context, cfg, store, tmp_path, monkeypatch
+):
+    seed(store, "sess-live", r"C:\git\project-a", age_seconds=3000)
+    _fresh_transcript(tmp_path, monkeypatch, "sess-live")
+    monkeypatch.setattr(cfg, "memory_live_transcript_window_seconds", 100, raising=False)
+    ref = session_context.resolve_active_session(
+        cfg, cwd=r"C:\git\project-a", store=store, env={}
+    )
+    assert ref.source == "manual"  # 3000s old event is outside the 100s live window
+
+    # A 50s-old event inside the 100s live window with a fresh transcript resolves.
+    store2 = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
+    try:
+        seed(store2, "sess-recent", r"C:\git\project-a", age_seconds=50)
+        _fresh_transcript(tmp_path, monkeypatch, "sess-recent")
+        ref = session_context.resolve_active_session(
+            cfg, cwd=r"C:\git\project-a", store=store2, env={}
+        )
+        assert ref.session_id == "sess-recent"
+        assert ref.source == "hook"
+        assert ref.matched_on == "cwd"
+    finally:
+        store2.close()
+
+
+def test_rf14_live_transcript_extension_requires_cwd_root_match(
+    session_context, cfg, store, tmp_path, monkeypatch
+):
+    seed(store, "sess-a", r"C:\git\project-a", age_seconds=3000)
+    _fresh_transcript(tmp_path, monkeypatch, "sess-a")
+    ref = session_context.resolve_active_session(
+        cfg, cwd=r"C:\git\project-b", store=store, env={}
+    )
+    assert ref.source == "manual"
+    assert ref.matched_on == "none"
+
+
+def test_rf13_manual_session_id_contract_unchanged(session_context):
+    ref = session_context.manual_session_id(
+        datetime(2026, 12, 13, 0, 30, tzinfo=timezone(timedelta(hours=14)))
+    )
+    assert ref == "manual-20261213"
+    assert re.fullmatch(r"manual-\d{8}", ref)

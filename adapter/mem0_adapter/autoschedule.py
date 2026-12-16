@@ -155,8 +155,11 @@ def stack_up(cfg: Any) -> bool:
 
 
 def schedule_after_stop(cfg: Any, store: Any, payload: dict, repo: Any,
-                        session_id: str) -> bool:
+                        session_id: str, *, capture_context: Any = None) -> bool:
     """Stop-path scheduling: periodic first, idle fallback (core ordering).
+
+    NEW-4: ``capture_context`` (when provided) is forwarded to both enqueue
+    paths so the detached worker keeps the harness/parser identity.
 
     Returns True when a handoff was queued (or one is already queued).
     """
@@ -165,7 +168,8 @@ def schedule_after_stop(cfg: Any, store: Any, payload: dict, repo: Any,
         return False
     repo_id = repo.identity
     if store.checkpoint_due(repo_id, session_id):
-        handoff.enqueue(payload, "periodic", repo, session_id)
+        handoff.enqueue(payload, "periodic", repo, session_id,
+                        capture_context=capture_context)
         return True
     delay = idle_flush_seconds()
     if delay <= 0:
@@ -176,5 +180,6 @@ def schedule_after_stop(cfg: Any, store: Any, payload: dict, repo: Any,
         return False
     if provider == "stack" and stack_probe_enabled() and not stack_up(cfg):
         return False
-    handoff.enqueue(payload, "idle", repo, session_id, delay_seconds=delay)
+    handoff.enqueue(payload, "idle", repo, session_id, delay_seconds=delay,
+                    capture_context=capture_context)
     return True

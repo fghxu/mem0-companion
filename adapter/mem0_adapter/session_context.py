@@ -27,9 +27,15 @@ IGNORED_ENV_VALUES = {"", "*", "**"}
 META_SESSION_KEYS = ("session_id", "x-copilot-session-id", "x-codex-session-id")
 CODEX_META_KEY = "x-codex-turn-metadata"
 
-# Evidence rows that prove a session was live. Anything else (assistant_stop,
-# flush bookkeeping) is a side effect of a session, not evidence of one.
-EVIDENCE_KINDS = ("user_prompt", "session_start")
+# Evidence rows that prove a session was live (RF-14: assistant turns and tool
+# activity also prove the chat was active, so they count as evidence too).
+EVIDENCE_KINDS = (
+    "user_prompt",
+    "session_start",
+    "assistant_stop",
+    "tool_result",
+    "tool_failure",
+)
 
 _EVIDENCE_SQL = (
     "SELECT e.session_id, e.kind, e.created_at, s.root "
@@ -172,18 +178,54 @@ def _candidates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(seen.values())
 
 
+def _live_transcript_ts(session_id: str, cwd: str | None, cutoff: datetime):
+    """mtime of the session's live transcript when it is fresher than ``cutoff``.
+
+    RF-14: answering a question in the IDE updates the session's ``.jsonl`` on
+    disk immediately, so a fresh mtime proves the session is still active even
+    when its last evidence row is old. Returns ``None`` when no transcript file
+    exists or resolving fails — callers then treat the row as stale (TC-PI-06).
+    """
+    try:
+        from mem0_adapter import transcript
+
+        res = transcript.resolve(session_id, {"cwd": cwd})
+        path = getattr(res, "path", None)
+        if path is None:
+            return None
+        path = Path(path)
+        if not path.is_file():
+            return None
+        mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except Exception:  # noqa: BLE001 - resolution must never break a write
+        return None
+    return mtime if mtime >= cutoff else None
+
+
 def _resolve_from_evidence(cfg, store, cwd: str | None, now: datetime):
     window = int(getattr(cfg, "memory_session_window_seconds", 900) or 900)
+    live_window = int(getattr(cfg, "memory_live_transcript_window_seconds", 14400) or 14400)
     ambiguity = int(getattr(cfg, "memory_ambiguity_seconds", 5) or 0)
     cutoff = now - timedelta(seconds=window)
+    live_cutoff = now - timedelta(seconds=live_window)
     target = _norm_path(cwd)
 
     fresh: list[dict[str, Any]] = []
     for row in _candidates(_evidence_rows(store)):
         created = _parse_ts(row.get("created_at"))
-        if created is None or created < cutoff:
+        if created is None:
             continue
-        fresh.append({"row": row, "created": created, "root": _norm_path(row.get("root"))})
+        root = _norm_path(row.get("root"))
+        if created < cutoff:
+            # RF-14 live-transcript extension: an old row for the *current* cwd
+            # counts as fresh when its transcript file was just written.
+            if target and _matches(root, target) and created >= live_cutoff:
+                mtime = _live_transcript_ts(str(row.get("session_id") or ""), cwd, cutoff)
+                if mtime is not None:
+                    created = max(created, mtime)
+            if created < cutoff:
+                continue
+        fresh.append({"row": row, "created": created, "root": root})
     if not fresh:
         return None
 

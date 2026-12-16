@@ -178,6 +178,11 @@ foreach ($h in $Harnesses) {
     if ([bool]$det.duplicate_engine) {
         Write-Host "WARNING: a foreign mem0 capture engine is registered for $h (DESIGN §9.6). One capture engine per harness is recommended."
     }
+    # HP-5: surface competing memory plugins (e.g. claude-mem) detected in the
+    # harness settings, without ever failing the install.
+    foreach ($w in @($det.conflicts)) {
+        if ($w) { Write-Host "WARNING: $w" }
+    }
     $SelectedHarnesses += $h
 }
 if (-not $SelectedHarnesses) { Write-Error "No harness selected for install."; exit 1 }
@@ -257,14 +262,17 @@ function Write-JsonFile($obj, $name) {
 # Direct-path entry: the host launches this with NO PYTHONPATH, so the server must
 # self-bootstrap (bootstrap added at the top of conversation_mcp.py — D5/D6 fix).
 $McpEntry = Join-Path $Adapter 'mem0_adapter\conversation_mcp.py'
-$serverEntry = @{ command = $VenvPy; args = @($McpEntry) }
-$entryFile = Write-JsonFile $serverEntry 'mcp-entry'
 
 foreach ($h in $Harnesses) {
     $dd = Get-HarnessDataDir $h
     $t = $Targets[$h]
     $ResolvedPy = ''
     Write-Host "-- Installing harness $h (data dir: $dd)"
+
+    # Per-harness MCP server entry: --data-dir pins the companion to this
+    # harness's data dir so the CLI flag wins over ambient env (T-MCP-DIR-02).
+    $serverEntry = @{ command = $VenvPy; args = @($McpEntry, '--data-dir', $dd) }
+    $entryFile = Write-JsonFile $serverEntry "mcp-entry-$h"
 
     # 4. Write config.json (per-harness data dir; identity-neutral, §10.4).
     $params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory; source_agent = (Get-HarnessSourceAgent $h); host = $h }
@@ -274,7 +282,7 @@ foreach ($h in $Harnesses) {
     # 5. Hooks, per harness shape (DESIGN §10.2/§10.3). render-write resolves the
     #    hook interpreter and reports it.
     if ($t.hooks) {
-        $render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--hook-python',$HookPython,'--harness',$h,'--target',[string]$t.hooks,'--force',$Force)
+        $render = Invoke-AdapterJson @('-m','mem0_adapter.install','render-write','--python',$VenvPy,'--dispatcher',$Dispatcher,'--coverage',$HookCoverage,'--hook-python',$HookPython,'--harness',$h,'--data-dir',$dd,'--target',[string]$t.hooks,'--force',$Force)
         if ($render.status -eq 'refused') { Write-Error "Hooks file not overwritten: $($render.reason). Use -Force."; exit 1 }
         $ResolvedPy = [string]$render.hook_python_resolved
     }
@@ -287,7 +295,19 @@ foreach ($h in $Harnesses) {
         $notify = Invoke-AdapterJson @('-m','mem0_adapter.install','set-notify','--config',[string]$t.config,'--python',$VenvPy,'--dispatcher',$Dispatcher,'--hook-python',$HookPython,'--data-dir',$dd)
         if ($notify.status -eq 'refused') { Write-Error "Codex notify refused: $($notify.reason)"; exit 1 }
         Write-Host "Codex notify set: $($notify.notify -join ' ')"
+        # HP-6: hooks.json needs the [features] codex_hooks flag to be honoured.
+        Invoke-AdapterJson @('-m','mem0_adapter.install','set-codex-features','--config',[string]$t.config) | Out-Null
         Invoke-AdapterJson @('-m','mem0_adapter.install','set-mcp-toml','--config',[string]$t.config,'--name','mem0-companion','--entry-file',$entryFile) | Out-Null
+    }
+    # HP-7: marker-fenced memory instruction block in the harness instructions
+    # file (CLAUDE.md for claude-code, AGENTS.md for codex). Idempotent; user
+    # content outside the markers is preserved byte-for-byte.
+    $instrPath = $null
+    if ($h -eq 'claude-code' -and $t.settings) { $instrPath = Join-Path (Split-Path ([string]$t.settings)) 'CLAUDE.md' }
+    if ($h -eq 'codex' -and $t.config)         { $instrPath = Join-Path (Split-Path ([string]$t.config)) 'AGENTS.md' }
+    if ($instrPath) {
+        $instr = Invoke-AdapterJson @('-m','mem0_adapter.install','upsert-instruction','--path',$instrPath)
+        Write-Host "Instruction block [$h] ${instrPath}: $($instr.status)"
     }
     if ($ResolvedPy) { Write-Host "Hook interpreter: $ResolvedPy" }
 

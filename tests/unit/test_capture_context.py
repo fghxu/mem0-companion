@@ -211,3 +211,62 @@ def test_ctx_04_retry_preserves_capture_context(cfg, monkeypatch):
     assert flush_worker.main() == 0
     assert len(calls) == 2
     assert calls[1]["_capture_context"] == context
+
+
+def test_stop_hook_queues_capture_context_for_periodic_and_idle_handoffs(cfg, store,
+                                                                         launched,
+                                                                         monkeypatch):
+    """T-CTX-05 (NEW-4): the stop branch builds the capture context once and
+    forwards it to _sync_archive_guarded (via the payload) and to both
+    schedule_after_stop enqueue paths (periodic and idle)."""
+    from mem0_adapter import autoschedule, dispatcher
+
+    autoschedule._logged.clear()
+    autoschedule._probe_cache.clear()
+    monkeypatch.delenv("MEM0_API_KEY", raising=False)
+    monkeypatch.delenv("MEM0_CODE_AUTO_FLUSH", raising=False)
+    monkeypatch.delenv("MEM0_CODE_STACK_PROBE", raising=False)
+    monkeypatch.delenv("MEM0_CODE_IDLE_FLUSH_SECONDS", raising=False)
+
+    cfg.harness = "claude-code"
+    cfg.source_agent = "claude-code"
+    cfg.host = "claude-code"
+    seen_payloads: list[dict] = []
+
+    def spy_sync(cfg_, store_, payload_, repo_, sid_):
+        seen_payloads.append(payload_)
+
+    monkeypatch.setattr(dispatcher, "_sync_archive_guarded", spy_sync)
+
+    # --- periodic path: checkpoint_due forced True ---------------------------
+    payload = _payload()
+    monkeypatch.setattr(store, "checkpoint_due", lambda repo_id, sid: True)
+    dispatcher.run("stop", payload, cfg=cfg, store=store)
+    assert len(launched) == 1
+    body = json.loads(Path(launched[0]).read_text(encoding="utf-8"))
+    assert body["reason"] == "periodic"
+    ctx = body.get("capture_context")
+    assert ctx
+    assert ctx["parser"] == "claude-code-jsonl"
+    assert ctx["host"] == "claude-code"
+    assert ctx["source_agent"] == "claude-code"
+    assert seen_payloads and "_capture_context" in seen_payloads[0]
+    assert seen_payloads[0]["_capture_context"] == ctx
+
+    # --- idle path ------------------------------------------------------------
+    launched.clear()
+    seen_payloads.clear()
+    store.close()
+    store2 = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
+    monkeypatch.setattr(store2, "checkpoint_due", lambda repo_id, sid: False)
+    payload2 = _payload()
+    payload2["last_assistant_message"] = "wrap up"
+    dispatcher.run("stop", payload2, cfg=cfg, store=store2)
+    assert len(launched) == 1
+    body2 = json.loads(Path(launched[0]).read_text(encoding="utf-8"))
+    assert body2["reason"] == "idle"
+    ctx2 = body2.get("capture_context")
+    assert ctx2 and ctx2["parser"] == "claude-code-jsonl"
+    assert ctx2["host"] == "claude-code"
+    assert seen_payloads and "_capture_context" in seen_payloads[0]
+    store2.close()

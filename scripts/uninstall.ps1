@@ -96,8 +96,13 @@ foreach ($h in $Harnesses) {
     #    entry is already gone from step 1 for JSON hosts, so pass the scratch file.
     $cmdArgs = @('-m','mem0_adapter.install','uninstall','--name','mem0-companion',
                  '--data-dir',$dd,'--purge-data',([string][bool]$PurgeData))
-    if ($t.hooks) { $cmdArgs += @('--hooks-file', [string]$t.hooks) }
-    else          { $cmdArgs += @('--hooks-file', $absent) }
+    if ($h -eq 'codex') {
+        # HP-6: codex hooks.json uses managed-group removal, not the vscode marker.
+        if ($t.hooks) { $cmdArgs += @('--codex-hooks', [string]$t.hooks) }
+        $cmdArgs += @('--hooks-file', $absent)
+    }
+    elseif ($t.hooks) { $cmdArgs += @('--hooks-file', [string]$t.hooks) }
+    else              { $cmdArgs += @('--hooks-file', $absent) }
     if ($h -in @('vscode','copilot-cli')) {
         $cmdArgs += @('--mcp-json', $absent)
     } elseif ($t.mcp -and -not $seenMcp.ContainsKey([string]$t.mcp)) {
@@ -111,6 +116,16 @@ foreach ($h in $Harnesses) {
     if ($t.config)   { $cmdArgs += @('--config-toml', [string]$t.config) }
     & $VenvPy @cmdArgs
     if ($LASTEXITCODE -ne 0) { throw "uninstall failed for harness $h" }
+
+    # HP-7: remove only our marker-fenced instruction block from the harness
+    # instructions file; everything else in the file is left untouched.
+    $instrPath = $null
+    if ($h -eq 'claude-code' -and $t.settings) { $instrPath = Join-Path (Split-Path ([string]$t.settings)) 'CLAUDE.md' }
+    if ($h -eq 'codex' -and $t.config)         { $instrPath = Join-Path (Split-Path ([string]$t.config)) 'AGENTS.md' }
+    if ($instrPath) {
+        $instr = Invoke-AdapterJson @('-m','mem0_adapter.install','remove-instruction','--path',$instrPath)
+        Write-Host "Instruction block [$h] ${instrPath}: $($instr.status)"
+    }
 }
 Remove-Item $absent -ErrorAction SilentlyContinue
 

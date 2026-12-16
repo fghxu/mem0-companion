@@ -11,9 +11,16 @@ from __future__ import annotations
 
 import re
 
+from mem0_adapter import tags
+
 
 def matches(prompt: str, cfg) -> bool:
-    """True if the prompt contains a configured trigger phrase (word-boundary)."""
+    """True if the prompt contains a configured trigger phrase (word-boundary).
+
+    Strictly config-regex driven (``on_demand_recall.phrases``) — no hardcoded
+    English rules here, so a custom phrase list fully replaces the defaults
+    (TC-OND-02).
+    """
     rx = cfg.trigger_regex()
     return bool(rx and rx.search(prompt or ""))
 
@@ -23,8 +30,13 @@ def should_search(prompt: str, *, is_first: bool, cfg) -> bool:
 
     - First prompt: search only if it meets ``min_query_chars`` (length rule; the
       trigger phrase is irrelevant here — no double-search, TC-OND-05).
-    - Later prompts: search only on a trigger-phrase match.
+    - Later prompts: search on a trigger-phrase match **or** an inline
+      ``#hashtag`` (NEW-3), but only while ``on_demand_recall.enabled`` is true.
     """
     if is_first:
         return len(prompt or "") >= max(cfg.min_query_chars, 1)
-    return matches(prompt, cfg)
+    if not (getattr(cfg, "on_demand_recall", None) or {}).get("enabled", True):
+        return False
+    if matches(prompt, cfg):
+        return True
+    return bool(tags.extract_hashtags(prompt or ""))

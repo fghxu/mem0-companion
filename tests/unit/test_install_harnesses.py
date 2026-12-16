@@ -130,12 +130,16 @@ def test_merge_claude_block_preserves_foreign_hooks(tmp_path):
 
 
 def test_remove_claude_block_leaves_foreign_hooks(tmp_path):
+    # TDD §0 item 18: the Stop group must be a genuine managed group (surgical
+    # group-level removal keeps unmarked foreign groups on shared events).
+    managed = install.render_claude_hooks("py", "dispatcher.py",
+                                          coverage="minimum")["hooks"]["Stop"]
     settings = {
         "hooks": {
             "PreToolUse": [
                 {"matcher": "*", "hooks": [{"type": "command", "command": "user-hook"}]}
             ],
-            "Stop": [{"hooks": [{"type": "command", "command": "mine"}]}],
+            "Stop": managed,
         },
         "_mem0_companion": {"events": ["Stop"]},
     }
@@ -446,3 +450,319 @@ def test_cli_upgrade_scope(tmp_path, capsys):
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "upgraded"
+
+
+# ------------------------------------------------ HP-5/6/7: Claude/Codex parity (T-INS-CC)
+
+
+def test_remove_claude_block_preserves_foreign_hook_on_same_event():
+    """T-INS-CC-01: surgical group-level removal."""
+    block = install.render_claude_hooks("py", "dispatcher.py", coverage="medium")
+    settings = {
+        "hooks": {
+            "Stop": [
+                {"matcher": "*", "hooks": [{"type": "command", "command": "user-stop-hook"}]},
+            ],
+            "PreToolUse": [
+                {"matcher": "*", "hooks": [{"type": "command", "command": "user-hook"}]}
+            ],
+        },
+    }
+    foreign_pre = json.loads(json.dumps(settings["hooks"]["PreToolUse"]))
+    merged = install.merge_claude_block(settings, block)
+    out = install.remove_claude_block(merged)
+    # foreign Stop group survives; managed dispatcher group is gone
+    stop_cmds = [h["command"] for g in out["hooks"]["Stop"] for h in g["hooks"]]
+    assert stop_cmds == ["user-stop-hook"]
+    # PreToolUse byte-identical
+    assert out["hooks"]["PreToolUse"] == foreign_pre
+    assert "_mem0_companion" not in out
+
+
+def test_remove_claude_block_handles_managed_by_marker_group():
+    """T-INS-CC-02: group-level _managed_by marker removal even with odd commands."""
+    settings = {
+        "hooks": {
+            "Stop": [
+                {"_managed_by": "mem0-companion",
+                 "hooks": [{"type": "command", "command": "totally-different wording"}]},
+                {"hooks": [{"type": "command", "command": "keep-me"}]},
+            ],
+            "UserPromptSubmit": [
+                {"_mem0_companion": True,
+                 "hooks": [{"type": "command", "command": "other wording"}]},
+            ],
+        },
+        "_mem0_companion": {"events": ["Stop", "UserPromptSubmit"]},
+    }
+    out = install.remove_claude_block(settings)
+    stop_cmds = [h["command"] for g in out["hooks"]["Stop"] for h in g["hooks"]]
+    assert stop_cmds == ["keep-me"]
+    assert "UserPromptSubmit" not in out["hooks"]
+    assert "_mem0_companion" not in out
+
+
+def test_claude_coverage_includes_session_start_in_medium_and_full():
+    """T-INS-CC-03"""
+    for cov in ("medium", "full"):
+        obj = install.render_claude_hooks("py", "dispatcher.py", coverage=cov)
+        assert "SessionStart" in obj["hooks"], cov
+        entry = obj["hooks"]["SessionStart"][0]["hooks"][0]
+        assert "session-start --harness claude-code" in entry["command"]
+        assert entry["timeout"] == 6
+    minimum = install.render_claude_hooks("py", "dispatcher.py", coverage="minimum")
+    assert "SessionStart" not in minimum["hooks"]
+
+
+def test_detect_claude_conflicts_flags_claude_mem_plugin():
+    """T-INS-CC-04"""
+    on = install.detect_claude_conflicts(
+        {"enabledPlugins": {"claude-mem@thedotmack": True}})
+    assert on and any("claude-mem" in w for w in on)
+    assert install.detect_claude_conflicts(
+        {"enabledPlugins": {"claude-mem@thedotmack": False}}) == []
+    assert install.detect_claude_conflicts({}) == []
+
+
+def test_codex_hooks_render_targets_and_shape(tmp_path):
+    """T-INS-CC-05"""
+    t = install.harness_targets("codex", home=tmp_path, appdata=tmp_path)
+    assert t["hooks"].name == "hooks.json"
+    assert t["hooks"].parent.name == ".codex"
+
+    obj = install.render_codex_hooks(
+        "py", "dispatcher.py", data_dir=str(tmp_path / "codex-plugin"))
+    hooks = obj["hooks"]
+    assert set(hooks) == {"SessionStart", "UserPromptSubmit", "PreCompact", "Stop"}
+    assert hooks["SessionStart"][0]["hooks"][0]["timeout"] == 10
+    assert hooks["UserPromptSubmit"][0]["hooks"][0]["timeout"] == 15
+    assert hooks["PreCompact"][0]["hooks"][0]["timeout"] == 10
+    assert hooks["Stop"][0]["hooks"][0]["timeout"] == 15
+    assert "flush --reason pre-compact" in hooks["PreCompact"][0]["hooks"][0]["command"]
+    for event, groups in hooks.items():
+        cmd = groups[0]["hooks"][0]["command"]
+        assert "--harness codex" in cmd, event
+        assert f'--plugin-data-dir "{tmp_path / "codex-plugin"}"' in cmd, event
+
+
+def test_codex_hooks_merge_remove_preserve_foreign_and_idempotent():
+    """T-INS-CC-06"""
+    block = install.render_codex_hooks("py", "dispatcher.py", data_dir="D:/dd")
+    settings = {
+        "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "user-stop"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "user-prompt"}]}],
+            "PreToolUse": [{"hooks": [{"type": "command", "command": "user-pre"}]}],
+        },
+    }
+    merged = install.merge_codex_hooks(settings, block)
+    merged2 = install.merge_codex_hooks(merged, block)
+    for event in ("Stop", "UserPromptSubmit"):
+        groups = merged2["hooks"][event]
+        cmds = [h["command"] for g in groups for h in g["hooks"]]
+        assert sum(1 for c in cmds if "dispatcher.py" in c) == 1, event
+        assert "user-stop" in cmds or "user-prompt" in cmds
+    assert merged2["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "user-pre"
+
+    out = install.remove_codex_hooks(merged2)
+    for event in ("Stop", "UserPromptSubmit"):
+        cmds = [h["command"] for g in out["hooks"][event] for h in g["hooks"]]
+        assert not any("dispatcher.py" in c for c in cmds), event
+        assert any(c.startswith("user-") for c in cmds), event
+    assert out["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "user-pre"
+
+
+def test_set_codex_feature_flag_matrix():
+    """T-INS-CC-07"""
+    # empty text
+    out = install.set_codex_feature_flag("")
+    assert "[features]" in out and "codex_hooks = true" in out
+    # existing [features] with other keys
+    text = '[features]\nother = false\n\n[mcp_servers.x]\ncmd = "y"\n'
+    out = install.set_codex_feature_flag(text)
+    assert "codex_hooks = true" in out
+    assert "other = false" in out and "[mcp_servers.x]" in out
+    assert out.count("codex_hooks") == 1
+    # existing false -> true
+    out = install.set_codex_feature_flag('[features]\ncodex_hooks = false\n')
+    assert "codex_hooks = true" in out and "false" not in out
+    # existing true -> unchanged
+    text = '[features]\ncodex_hooks = true\n'
+    assert install.set_codex_feature_flag(text) == text
+    # idempotent
+    once = install.set_codex_feature_flag('[features]\nother = 1\n')
+    assert install.set_codex_feature_flag(once) == once
+
+
+def test_codex_mcp_server_args_include_data_dir(tmp_path):
+    """T-INS-CC-08: entry built like the installer carries --data-dir."""
+    dd = tmp_path / "codex-plugin"
+    entry = {"command": "py", "args": ["server.py", "--data-dir", str(dd)]}
+    text = '[mcp_servers.other]\ncmd = "keep"\n'
+    out = install.set_codex_mcp_server(text, "mem0-companion", entry)
+    # TOML basic strings escape backslashes, so compare against the rendered form
+    assert "--data-dir" in out and json.dumps(str(dd)) in out
+    assert '[mcp_servers.other]' in out and 'cmd = "keep"' in out
+
+    # static contract: install.ps1 builds the MCP entry with --data-dir per harness
+    src = (ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    loop = src.split("foreach ($h in $Harnesses)")[-1]
+    assert "--data-dir" in loop
+    assert "$McpEntry, '--data-dir', $dd" in loop or \
+        '$McpEntry, "--data-dir", $dd' in loop
+
+
+def test_upsert_and_remove_instruction_block_preserve_existing_content(tmp_path):
+    """T-INS-CC-09"""
+    path = tmp_path / "CLAUDE.md"
+    path.write_text("# My rules\n\nkeep this exact text.\n", encoding="utf-8")
+    block_a = "<!-- mem0-companion:start -->\n## Memory A\n<!-- mem0-companion:end -->"
+    block_b = "<!-- mem0-companion:start -->\n## Memory B\n<!-- mem0-companion:end -->"
+
+    r1 = install.upsert_instruction_block(path, block_a)
+    assert r1["status"] in ("created", "appended")
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("# My rules\n\nkeep this exact text.")
+    assert "## Memory A" in text
+
+    r2 = install.upsert_instruction_block(path, block_a)
+    assert r2["status"] == "unchanged"
+    assert path.read_text(encoding="utf-8") == text
+
+    r3 = install.upsert_instruction_block(path, block_b)
+    assert r3["status"] in ("replaced", "updated")
+    text3 = path.read_text(encoding="utf-8")
+    assert "## Memory B" in text3 and "## Memory A" not in text3
+    assert text3.startswith("# My rules\n\nkeep this exact text.")
+
+    r4 = install.remove_instruction_block(path)
+    assert r4["status"] == "removed"
+    text4 = path.read_text(encoding="utf-8")
+    assert "mem0-companion" not in text4
+    assert "# My rules" in text4 and "keep this exact text." in text4
+
+    # remove on absent path: no file created
+    missing = tmp_path / "AGENTS.md"
+    r5 = install.remove_instruction_block(missing)
+    assert r5["status"] == "absent"
+    assert not missing.exists()
+
+    # upsert on absent path: creates file with markers
+    r6 = install.upsert_instruction_block(missing, block_a)
+    assert missing.is_file()
+    assert "mem0-companion:start" in missing.read_text(encoding="utf-8")
+
+
+def test_instruction_block_template_contains_verbatim_and_tags_guidance():
+    """T-INS-CC-10"""
+    for rel in ("docs/templates/copilot-instructions-memory.md",
+                ".github/copilot-instructions.md"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "mem0-companion:start" in text and "mem0-companion:end" in text, rel
+        assert "verbatim" in text, rel
+        assert "tag_match" in text, rel
+        assert "tags" in text, rel
+        # no stale instruction telling the agent to USE mem0-local
+        assert "add_memory" not in text or "Do not use" in text, rel
+
+
+def test_codex_render_write_merge_and_uninstall_roundtrip(tmp_path):
+    """T-INS-CC-13: CLI render-write/remove-hooks for codex hooks.json."""
+    import os
+    import subprocess
+
+    hooks = tmp_path / ".codex" / "hooks.json"
+    hooks.parent.mkdir(parents=True)
+    hooks.write_text(json.dumps({
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "user-stop"}]}]}
+    }), encoding="utf-8")
+
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "adapter")}
+    base = [sys.executable, "-m", "mem0_adapter.install"]
+    proc = subprocess.run(
+        base + ["render-write", "--harness", "codex", "--target", str(hooks),
+                "--python", "py", "--dispatcher", "dispatcher.py",
+                "--data-dir", str(tmp_path / "codex-plugin")],
+        capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["status"] == "written"
+    merged = json.loads(hooks.read_text(encoding="utf-8"))
+    assert "SessionStart" in merged["hooks"]
+    stop_cmds = [h["command"] for g in merged["hooks"]["Stop"] for h in g["hooks"]]
+    assert "user-stop" in stop_cmds
+    assert any("dispatcher.py" in c for c in stop_cmds)
+    # backup created because the file pre-existed
+    assert (hooks.parent / "hooks.json.mem0-companion.bak").is_file()
+
+    proc = subprocess.run(
+        base + ["remove-hooks", "--harness", "codex", "--target", str(hooks)],
+        capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(hooks.read_text(encoding="utf-8"))
+    assert "SessionStart" not in out.get("hooks", {})
+    stop_cmds = [h["command"] for g in out["hooks"]["Stop"] for h in g["hooks"]]
+    assert stop_cmds == ["user-stop"]
+
+    # static contract: install.ps1 hooks branch passes --data-dir; config branch
+    # invokes set-codex-features
+    src = (ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    assert "set-codex-features" in src
+    hooks_branch = src.split("if ($t.hooks) {")[-1].split("if (")[0]
+    assert "--data-dir" in hooks_branch
+
+
+# ------------------------------------------------------- HP-7 instruction block CLI (Phase 4 A1)
+
+
+def test_instruction_block_constant_matches_template():
+    """A1: install.INSTRUCTION_BLOCK is canonical and marker-fenced (HP-7)."""
+    block = install.INSTRUCTION_BLOCK
+    assert install.INSTRUCTION_START in block and install.INSTRUCTION_END in block
+    for needle in ("memory_add", "verbatim", "tag_match", "memory_sources",
+                   "conversation_open", "mem0-local"):
+        assert needle in block
+
+
+def test_upsert_and_remove_instruction_cli(tmp_path):
+    """A1: upsert-instruction / remove-instruction CLI verbs over the helpers."""
+    import os
+    import subprocess
+
+    target = tmp_path / "CLAUDE.md"
+    target.write_text("# my rules\n\nkeep me\n", encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "adapter")}
+    base = [sys.executable, "-m", "mem0_adapter.install"]
+
+    proc = subprocess.run(
+        base + ["upsert-instruction", "--path", str(target)],
+        capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["status"] == "appended"
+    text = target.read_text(encoding="utf-8")
+    assert "# my rules" in text and install.INSTRUCTION_START in text
+
+    proc = subprocess.run(
+        base + ["upsert-instruction", "--path", str(target)],
+        capture_output=True, text=True, timeout=60, env=env)
+    assert json.loads(proc.stdout)["status"] == "unchanged"
+
+    proc = subprocess.run(
+        base + ["remove-instruction", "--path", str(target)],
+        capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["status"] == "removed"
+    text = target.read_text(encoding="utf-8")
+    assert install.INSTRUCTION_START not in text
+    assert "# my rules" in text and "keep me" in text
+
+
+def test_install_ps1_upserts_instruction_files_per_harness():
+    """A1 static contract: install.ps1 upserts CLAUDE.md / AGENTS.md; uninstall removes."""
+    src = (ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    assert "upsert-instruction" in src
+    assert "CLAUDE.md" in src
+    assert "AGENTS.md" in src
+    # derived from the harness target dirs, not new params
+    assert "$t.settings" in src and "$t.config" in src
+    uns = (ROOT / "scripts" / "uninstall.ps1").read_text(encoding="utf-8")
+    assert "remove-instruction" in uns

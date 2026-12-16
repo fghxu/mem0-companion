@@ -74,10 +74,14 @@ def parse(target: Path, start_offset: int = 0) -> ParsedSession:
             stats.lines_skipped += 1
             continue
         events.append(obj)
-        session_id = obj.get("session_id") or obj.get("id") or session_id
-        workspace_path = obj.get("cwd") or workspace_path
-        selected_model = obj.get("model") or selected_model
-        session_start = obj.get("timestamp") or session_start
+        # NEW-2: keep the EARLIEST timestamp; extract ids from envelope payloads.
+        if session_start is None and obj.get("timestamp"):
+            session_start = str(obj.get("timestamp"))
+        session_id = (obj.get("session_id") or obj.get("id")
+                      or (obj.get("payload") or {}).get("id") or session_id)
+        payload = obj.get("payload") or {}
+        workspace_path = obj.get("cwd") or payload.get("cwd") or workspace_path
+        selected_model = obj.get("model") or payload.get("model") or selected_model
 
     out = ParsedSession(
         parser=PARSER_ID,
@@ -168,8 +172,21 @@ def _records(events: list[dict]) -> list[Record]:
         elif etype in ("response_item", "event_msg"):
             # Codex wraps payloads in response_item/event_msg envelopes; unwrap
             # a message payload when present, otherwise keep it as raw evidence.
-            inner = ev.get("payload") or {}
+            inner = dict(ev.get("payload") or {})
             if inner.get("type") == "message":
+                # NEW-2: the outer envelope carries the timestamp; propagate it.
+                if not inner.get("timestamp") and ts:
+                    inner["timestamp"] = ts
+                # NEW-2: flatten list content blocks instead of str(list).
+                content = inner.get("content")
+                if isinstance(content, list):
+                    parts = [
+                        str(block.get("text") or "")
+                        for block in content
+                        if isinstance(block, dict)
+                        and block.get("type") in ("input_text", "output_text", "text")
+                    ]
+                    inner["content"] = "\n".join(p for p in parts if p)
                 records.extend(_records([inner]))
         # other event types (token counts, rollouts): evidence only
     return records

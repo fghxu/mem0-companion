@@ -6,6 +6,7 @@ index (no LLM, no Qdrant). The archive index is populated directly.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -317,3 +318,79 @@ def test_f10_audit_failure_does_not_break_call(tmp_path):
         assert resp["result"]["content"][0]["text"]
     finally:
         ctx.close()
+
+
+# ------------------------------------------------ HP-1: --data-dir CLI flag (T-MCP-DIR)
+
+
+def test_hp1_main_parses_data_dir_and_plugin_data_dir(tmp_path, monkeypatch):
+    """T-MCP-DIR-01: both flag spellings reach load_config as data_dir."""
+    import io
+
+    calls = []
+
+    def fake_load_config(**kw):
+        calls.append(kw)
+        return _cfg(tmp_path)
+
+    class _Ctx:
+        def __init__(self, cfg):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("mem0_adapter.config.load_config", fake_load_config)
+    monkeypatch.setattr(mcp, "ConversationContext", _Ctx)
+    monkeypatch.setattr("mem0_adapter.mcp_audit.configure", lambda cfg: None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+    assert mcp.main(["--data-dir", str(tmp_path / "target")]) == 0
+    assert mcp.main(["--plugin-data-dir", str(tmp_path / "target2")]) == 0
+    assert len(calls) == 2
+    assert calls[0].get("data_dir") == str(tmp_path / "target")
+    assert calls[1].get("data_dir") == str(tmp_path / "target2")
+
+
+def test_hp1_explicit_data_dir_precedence_over_env_and_file(tmp_path, monkeypatch):
+    """T-MCP-DIR-03: flag wins over env and config.json; os.environ untouched."""
+    import io
+
+    target = tmp_path / "target"
+    env_dir = tmp_path / "env-dir"
+    file_dir = tmp_path / "file-dir"
+    for d in (target, env_dir, file_dir):
+        d.mkdir()
+    (file_dir / "config.json").write_text(
+        json.dumps({"data_dir": str(file_dir)}), encoding="utf-8")
+
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(env_dir))
+    monkeypatch.setenv("PLUGIN_OPTION_DATA_DIR", str(env_dir))
+    before = dict(os.environ)
+
+    seen = {}
+    from mem0_adapter import config as config_mod
+
+    _real_load = config_mod.load_config
+
+    def spy_load_config(**kw):
+        cfg = _real_load(**kw)
+        seen["cfg_data_dir"] = Path(cfg.data_dir)
+        return cfg
+
+    monkeypatch.setattr(config_mod, "load_config", spy_load_config)
+
+    class _Ctx:
+        def __init__(self, cfg):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mcp, "ConversationContext", _Ctx)
+    monkeypatch.setattr("mem0_adapter.mcp_audit.configure", lambda cfg: None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+    assert mcp.main(["--data-dir", str(target)]) == 0
+    assert seen["cfg_data_dir"] == target.resolve() or seen["cfg_data_dir"] == target
+    assert dict(os.environ) == before

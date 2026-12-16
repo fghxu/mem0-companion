@@ -84,7 +84,7 @@ def status_for(meta: dict, registry: Any = None) -> dict[str, Any]:
     if manual:  # 1. a manual note wins over every host branch
         kind, reason = "none", "manual-session"
     else:
-        if verified and terminal and host != "vscode":
+        if verified and terminal and host != "vscode" and session:
             kind, reopen_command = "terminal-cli", terminal  # 2. CLI host
         elif archive:
             kind = "archive"                                 # 3. archive

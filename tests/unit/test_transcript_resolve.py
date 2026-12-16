@@ -229,3 +229,117 @@ def test_registry_migrates_an_existing_database(tmp_path):
         assert reg.get_session("m", "s")["transcript_kind"] == "payload"
     finally:
         reg.close()
+
+
+# ------------------------------------------------- HP-3 Claude Code / Codex discovery (T-TRA-CC-*)
+
+
+def _claude_dir(tmp_path: Path) -> Path:
+    return tmp_path / "claude-config"
+
+
+def _codex_dir(tmp_path: Path) -> Path:
+    return tmp_path / "codex-home"
+
+
+def test_resolve_discovers_claude_code_projects_transcript(tmp_path, monkeypatch):
+    """T-TRA-CC-01"""
+    cdir = _claude_dir(tmp_path)
+    hit = _write(cdir / "projects" / "-c-git-proj" / f"{SID}.jsonl")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cdir))
+
+    ref = resolve(SID, None, home=tmp_path / "home")
+
+    assert ref is not None
+    assert ref.kind == "claude-code"
+    assert ref.path == hit
+    assert ref.session_id == SID
+
+
+def test_resolve_claude_code_excludes_observer_and_subagents(tmp_path, monkeypatch):
+    """T-TRA-CC-02"""
+    cdir = _claude_dir(tmp_path)
+    _write(cdir / "projects" / "claude-mem-observer-sessions" / f"{SID}.jsonl")
+    good = _write(cdir / "projects" / "good" / f"{SID}.jsonl")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cdir))
+
+    ref = resolve(SID, None, home=tmp_path / "home")
+    assert ref is not None and ref.path == good and ref.kind == "claude-code"
+
+    # subagents component is excluded too
+    (cdir / "projects" / "good").joinpath(f"{SID}.jsonl").unlink()
+    _write(cdir / "projects" / "proj-x" / "subagents" / f"{SID}.jsonl")
+    assert resolve(SID, None, home=tmp_path / "home") is None
+
+    # only observer left -> None
+    (cdir / "projects" / "proj-x" / "subagents").joinpath(f"{SID}.jsonl").unlink()
+    assert resolve(SID, None, home=tmp_path / "home") is None
+
+
+def test_resolve_discovers_codex_sessions_transcript(tmp_path, monkeypatch):
+    """T-TRA-CC-03"""
+    xdir = _codex_dir(tmp_path)
+    hit = _write(xdir / "sessions" / "2026" / "12" / "16"
+                 / f"rollout-2026-12-16T00-00-00-{SID}.jsonl")
+    monkeypatch.setenv("CODEX_HOME", str(xdir))
+
+    ref = resolve(SID, None, home=tmp_path / "home")
+
+    assert ref is not None
+    assert ref.kind == "codex"
+    assert ref.path == hit
+
+
+def test_resolve_precedence_remains_copilot_payload_then_claude_then_codex(
+    tmp_path, monkeypatch
+):
+    """T-TRA-CC-04: steps 1-4 win; Claude beats Codex; both beat None."""
+    home = tmp_path / "home"
+    cdir = _claude_dir(tmp_path)
+    xdir = _codex_dir(tmp_path)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cdir))
+    monkeypatch.setenv("CODEX_HOME", str(xdir))
+    claude = _write(cdir / "projects" / "p" / f"{SID}.jsonl")
+    codex = _write(xdir / "sessions" / "2026" / "12" / "16" / f"rollout-x-{SID}.jsonl")
+
+    # Claude wins over Codex
+    assert resolve(SID, None, home=home).path == claude
+
+    # custom root (step 4) wins over Claude/Codex
+    custom = _write(tmp_path / "backup" / f"{SID}.jsonl")
+    ref = resolve(SID, None, transcript_search_roots=[str(tmp_path / "backup" / "*.jsonl")],
+                  home=home)
+    assert ref.path == custom and ref.kind == "custom"
+
+    # workspaceStorage (step 3) wins over Claude/Codex
+    ws = _write(home / "AppData" / "Roaming" / "Code" / "User" / "workspaceStorage"
+                / "abc" / "GitHub.copilot-chat" / "transcripts" / f"{SID}.jsonl")
+    assert resolve(SID, None, home=home).path == ws
+
+    # payload (step 2) wins over everything below it
+    payload = _write(tmp_path / "payload.jsonl")
+    ref = resolve(SID, {"transcript_path": str(payload)}, home=home)
+    assert ref.kind == "payload"
+
+    # session-state (step 1) wins over all
+    ss = _session_state(home)
+    assert resolve(SID, {"transcript_path": str(payload)}, home=home).path == ss
+
+    # removing copilot candidates falls through to Claude, then Codex
+    ss.unlink()
+    payload.unlink()
+    ws.unlink()
+    assert resolve(SID, None, home=home).path == claude
+    claude.unlink()
+    assert resolve(SID, None, home=home).path == codex
+
+
+def test_transcript_kinds_include_claude_code_and_codex():
+    """T-TRA-CC-05"""
+    from mem0_adapter.transcript import TRANSCRIPT_KINDS
+
+    assert "claude-code" in TRANSCRIPT_KINDS
+    assert "codex" in TRANSCRIPT_KINDS
+    assert {"session-state", "copilot-chat-transcript", "payload", "custom"} <= set(
+        TRANSCRIPT_KINDS
+    )

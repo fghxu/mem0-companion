@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS memories(
   memory_id TEXT PRIMARY KEY,
   machine_id TEXT NOT NULL, session_id TEXT NOT NULL,
   event_range_start INTEGER, event_range_end INTEGER, text_hash TEXT,
+  tags_json TEXT,
   sync_state TEXT NOT NULL DEFAULT 'synced',
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   FOREIGN KEY (machine_id, session_id) REFERENCES sessions(machine_id, session_id));
@@ -86,6 +87,7 @@ class Registry:
         """
         self._ensure_column("sessions", "transcript_kind", "TEXT")
         self._ensure_column("sessions", "title", "TEXT")
+        self._ensure_column("memories", "tags_json", "TEXT")
 
     def _ensure_column(self, table: str, column: str, declaration: str) -> None:
         cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
@@ -190,22 +192,44 @@ class Registry:
     # -- memories ------------------------------------------------------------
     def link_memory(self, memory_id: str, machine: str, session_id: str, *,
                     event_range: tuple[int, int] | list[int] | None = None,
-                    text_hash: str | None = None, sync_state: str = "synced") -> None:
+                    text_hash: str | None = None, sync_state: str = "synced",
+                    tags: list[str] | None = None) -> None:
         start = event_range[0] if event_range else None
         end = event_range[1] if event_range and len(event_range) > 1 else None
         now = _now_iso()
+        tags_json = json.dumps(tags) if tags is not None else None
         self.con.execute(
             # session_id is deliberately NOT in the DO UPDATE set: an UPDATE of a
             # memory born in an earlier session must not steal its provenance (S710).
+            # tags_json=NULL preserves previously stored tags (RF-9).
             "INSERT INTO memories(memory_id, machine_id, session_id, event_range_start, "
-            "event_range_end, text_hash, sync_state, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?) "
+            "event_range_end, text_hash, tags_json, sync_state, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(memory_id) DO UPDATE SET event_range_start=excluded.event_range_start, "
             "event_range_end=excluded.event_range_end, text_hash=excluded.text_hash, "
+            "tags_json=COALESCE(excluded.tags_json, memories.tags_json), "
             "sync_state=excluded.sync_state, updated_at=excluded.updated_at",
-            (memory_id, machine, session_id, start, end, text_hash, sync_state, now, now),
+            (memory_id, machine, session_id, start, end, text_hash, tags_json,
+             sync_state, now, now),
         )
         self.con.commit()
+
+    def update_memory_tags(self, memory_id: str, tags: list[str]) -> None:
+        """Replace a memory's tags (RF-9). An empty list clears them."""
+        self.con.execute(
+            "UPDATE memories SET tags_json=?, updated_at=? WHERE memory_id=?",
+            (json.dumps(tags or []), _now_iso(), memory_id),
+        )
+        self.con.commit()
+
+    @staticmethod
+    def _parse_tags(row: dict) -> dict:
+        try:
+            raw = row.get("tags_json")
+            row["tags"] = json.loads(raw) if raw else []
+        except (TypeError, ValueError):
+            row["tags"] = []
+        return row
 
     def union_event_range(self, memory_id: str, start: int | None, end: int | None) -> None:
         """Widen a survivor's event range to cover a merged-in record (DESIGN §13)."""
@@ -223,7 +247,7 @@ class Registry:
         row = self.con.execute(
             "SELECT * FROM memories WHERE memory_id=? AND sync_state!='tombstoned'", (memory_id,)
         ).fetchone()
-        return dict(row) if row else None
+        return self._parse_tags(dict(row)) if row else None
 
     def memories_for_session(self, machine: str, session_id: str) -> list[dict]:
         rows = self.con.execute(
@@ -232,7 +256,7 @@ class Registry:
             "AND t.memory_id IS NULL ORDER BY m.event_range_start",
             (machine, session_id),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._parse_tags(dict(r)) for r in rows]
 
     def session_for_memory(self, memory_id: str) -> dict | None:
         row = self.con.execute(
@@ -245,7 +269,7 @@ class Registry:
             "WHERE m.memory_id=? AND m.sync_state!='tombstoned' AND t.memory_id IS NULL",
             (memory_id,),
         ).fetchone()
-        return dict(row) if row else None
+        return self._parse_tags(dict(row)) if row else None
 
     def set_sync_state(self, memory_id: str, state: str) -> None:
         if state not in ("synced", "pending", "failed", "tombstoned"):

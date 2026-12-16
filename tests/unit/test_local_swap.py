@@ -6,9 +6,16 @@ filter builder, the ranking formula, and the doctor shape.
 """
 from __future__ import annotations
 
+import sys
 import time
+from pathlib import Path
 
 import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+for path in (ROOT / "adapter", ROOT / "adapter" / "core"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
 import mem0_adapter.local_swap as swp
 
@@ -164,3 +171,145 @@ def test_apply_is_idempotent_and_rebinds():
     swp.apply(ns)  # second call must not re-wrap or error
     assert ns["flush_session"] is first
     assert ns["flush_session"] is swp.local_flush_session
+
+
+# ------------------------------------------------- RF-10/11/15/16 search wiring (T-LSW-01..07)
+
+from mem0_adapter.config import load_config as _load_config
+
+
+def _lsw_cfg(tmp_path):
+    return _load_config(data_dir=tmp_path / "cfg", env={})
+
+
+def _hit(mid, tags=None, *, score=0.8, session_id="sess-1", project="projX"):
+    md = {"project_id": project, "session_id": session_id}
+    if tags is not None:
+        md["tags"] = tags
+    return {"id": mid, "score": score, "memory": "x", "metadata": md,
+            "created_at": "2026-12-03T00:00:00Z"}
+
+
+class _CaptureStore:
+    def __init__(self, unseen_returns=None):
+        self.unseen_calls = []
+        self.mark_calls = []
+        self.op_calls = []
+        self._unseen_returns = unseen_returns
+
+    def unseen(self, session_id, identity, ranked):
+        self.unseen_calls.append((session_id, identity, list(ranked)))
+        return list(ranked) if self._unseen_returns is None else list(self._unseen_returns)
+
+    def mark_injected(self, session_id, identity, returned):
+        self.mark_calls.append((session_id, identity, list(returned)))
+
+    def operation(self, repo, session_id, operation, elapsed, ok, **kw):
+        self.op_calls.append((session_id, operation, ok, kw))
+
+
+def _wire(monkeypatch, hits, captured_filters=None, captured_rank=None):
+    def fake_retrieve(cfg, query, filters, limit):
+        if captured_filters is not None:
+            captured_filters.append(filters)
+        return list(hits)
+
+    monkeypatch.setattr(swp, "_retrieve_hits", fake_retrieve)
+    monkeypatch.setattr(swp, "_attach_reopen_status", lambda cfg, h: h)
+    monkeypatch.setattr(swp, "_dup_marked_ids", lambda cfg: set())
+    if captured_rank is not None:
+        import mem0_adapter.recall as _recall
+        real_rank = _recall.rank
+
+        def spy_rank(memories, **kw):
+            captured_rank.append(kw)
+            return real_rank(memories, **kw)
+
+        monkeypatch.setattr(_recall, "rank", spy_rank)
+
+
+def test_lsw_01_tags_any_filter_and_postfilter(tmp_path, monkeypatch):
+    cfg = _lsw_cfg(tmp_path)
+    captured = []
+    hits = [_hit("A", ["splunk", "upgrade"]), _hit("B", ["splunk"]), _hit("C", ["other"])]
+    _wire(monkeypatch, hits, captured)
+    res = swp.local_search_memories(None, _Repo("projX"), None, "upgrade",
+                                    tags=["#Splunk", "upgrade"], tag_match="any", cfg=cfg)
+    assert captured[0].get("tags") == ["splunk", "upgrade"]
+    ids = {m["id"] for m in res.memories}
+    assert {"A", "B"} <= ids and "C" not in ids
+
+
+def test_lsw_02_tags_all_filter_and_postfilter(tmp_path, monkeypatch):
+    cfg = _lsw_cfg(tmp_path)
+    captured = []
+    hits = [_hit("A", ["splunk", "upgrade"]), _hit("B", ["splunk"]), _hit("C", ["other"])]
+    _wire(monkeypatch, hits, captured)
+    res = swp.local_search_memories(None, _Repo("projX"), None, "upgrade",
+                                    tags=["splunk", "upgrade"], tag_match="all", cfg=cfg)
+    assert "AND" in captured[0]
+    ids = {m["id"] for m in res.memories}
+    assert ids == {"A"}
+
+
+def test_lsw_03_no_tags_no_tag_filter(tmp_path, monkeypatch):
+    cfg = _lsw_cfg(tmp_path)
+    captured = []
+    _wire(monkeypatch, [_hit("A", ["splunk"])], captured)
+    swp.local_search_memories(None, _Repo("projX"), None, "upgrade", cfg=cfg)
+    assert "tags" not in captured[0]
+
+
+def test_lsw_04_rank_receives_query_and_query_tags(tmp_path, monkeypatch):
+    cfg = _lsw_cfg(tmp_path)
+    rank_kw = []
+    _wire(monkeypatch, [_hit("A", ["splunk"])], captured_rank=rank_kw)
+    swp.local_search_memories(None, _Repo("projX"), None, "how to upgrade #splunk", cfg=cfg)
+    assert rank_kw[0]["query"] == "how to upgrade #splunk"
+    assert rank_kw[0]["query_tags"] == ["splunk"]
+    assert "current_project" in rank_kw[0] and "cfg" in rank_kw[0]
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("what is the way to upgrade splunk forwarder that in our memory?", True),
+    ("remember when we installed splunk", True),
+    ("splunk #upgrade", True),
+    ("search memories for splunk", True),
+    ("hello world", False),
+    ("", False),
+])
+def test_lsw_05_is_explicit_recall_query(query, expected, tmp_path):
+    cfg = _lsw_cfg(tmp_path)
+    assert swp.is_explicit_recall_query(query, cfg) is expected
+
+
+def test_lsw_05b_cfg_phrase_case_insensitive(tmp_path):
+    cfg = _lsw_cfg(tmp_path)
+    assert swp.is_explicit_recall_query("please RECALL that", cfg) is True
+
+
+def test_lsw_06_explicit_query_bypasses_unseen(tmp_path, monkeypatch):
+    cfg = _lsw_cfg(tmp_path)
+    hits = [_hit("A", ["splunk"], session_id="sess-1")]
+    _wire(monkeypatch, hits)
+    store = _CaptureStore()
+    res = swp.local_search_memories(store, _Repo("projX", identity="id"), "sess-x",
+                                    "what did we save about splunk?", cfg=cfg)
+    assert res.succeeded is True
+    assert {m["id"] for m in res.memories} == {"A"}
+    assert res.already_shown_count == 0
+    assert store.unseen_calls == []
+    assert store.mark_calls and {m["id"] for m in store.mark_calls[0][2]} == {"A"}
+    assert store.op_calls and store.op_calls[0][2] is True
+
+
+def test_lsw_07_non_explicit_query_uses_unseen(tmp_path, monkeypatch):
+    cfg = _lsw_cfg(tmp_path)
+    hits = [_hit("A", ["splunk"], session_id="sess-1")]
+    _wire(monkeypatch, hits)
+    store = _CaptureStore(unseen_returns=[])
+    res = swp.local_search_memories(store, _Repo("projX", identity="id"), "sess-x",
+                                    "hello world", cfg=cfg)
+    assert store.unseen_calls
+    assert res.memories == []
+    assert res.already_shown_count == 1

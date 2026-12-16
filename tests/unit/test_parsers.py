@@ -220,3 +220,307 @@ def test_plan_par_07_chatsessions_per_line_objects_session_id_none(tmp_path):
     assert p.session_id is None
     kinds = [r.kind for r in p.records]
     assert "user" in kinds and "assistant" in kinds
+
+
+# ============================ HP-4 / NEW-2: Claude Code 2.1.x + Codex rollout =========
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+def _claude_parser():
+    return parsers.get_parser("claude-code-jsonl")
+
+
+def _codex_parser():
+    return parsers.get_parser("codex-jsonl")
+
+
+def write_claude_21x(path: Path, *, include_disconnected: bool = False) -> Path:
+    """Claude Code 2.1.x fixture per TDD §Phase 3 fixture table."""
+    lines = [
+        {"type": "queue-operation", "operation": "enqueue", "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:00Z"},
+        {"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:01Z", "cwd": "/c/git/proj",
+         "message": {"role": "user", "content": "first"}},
+        {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:02Z", "model": "claude-x",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "reply1"}]}},
+        {"type": "attachment", "uuid": "att", "parentUuid": "a1", "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:03Z", "attachment": {"type": "file"}},
+        {"type": "user", "uuid": "u2", "parentUuid": "a1", "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:04Z",
+         "message": {"role": "user", "content": "second"}},
+        {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:05Z", "model": "claude-x",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "reply2"}]}},
+        {"type": "file-history-snapshot", "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:05Z"},
+        {"type": "last-prompt", "leafUuid": "a2", "sessionId": "cc-21x",
+         "timestamp": "2026-12-16T10:00:05Z"},
+        {"type": "atis-latch", "sessionId": "cc-21x", "timestamp": "2026-12-16T10:00:05Z"},
+    ]
+    if include_disconnected:
+        # second disconnected branch inside the same slice: parent before offset
+        lines.append({"type": "user", "uuid": "u3", "parentUuid": None,
+                      "sessionId": "cc-21x", "timestamp": "2026-12-16T10:00:06Z",
+                      "message": {"role": "user", "content": "third"}})
+        lines.append({"type": "assistant", "uuid": "a3", "parentUuid": "u3",
+                      "sessionId": "cc-21x", "timestamp": "2026-12-16T10:00:07Z",
+                      "message": {"role": "assistant",
+                                  "content": [{"type": "text", "text": "reply3"}]}})
+    # trailing attachment with a uuid and the LATEST timestamp (old anchor bug)
+    lines.append({"type": "attachment", "uuid": "tail", "parentUuid": "a2",
+                  "sessionId": "cc-21x", "timestamp": "2026-12-16T10:00:09Z",
+                  "attachment": {"type": "hook_success"}})
+    path.write_text("\n".join(json.dumps(o) for o in lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_claude_parser_preserves_earliest_session_start(tmp_path):
+    """T-PAR-CC-01"""
+    p = write_claude_21x(tmp_path / "t.jsonl")
+    parsed = _claude_parser().parse(p)
+    assert parsed.session_start == "2026-12-16T10:00:00Z"
+
+
+def test_claude_parser_active_branch_ignores_trailing_non_message_uuid_records(tmp_path):
+    """T-PAR-CC-02"""
+    p = write_claude_21x(tmp_path / "t.jsonl")
+    parsed = _claude_parser().parse(p)
+    contents = [r.data.get("content") for r in parsed.records
+                if r.kind in ("user", "assistant")]
+    assert contents == ["first", "reply1", "second", "reply2"]
+
+
+def test_claude_parser_uses_last_prompt_leaf_uuid_when_needed(tmp_path):
+    """T-PAR-CC-03: latest chain referenced by leafUuid; later non-message uuid
+    has an unrelated parent."""
+    lines = [
+        {"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": "cc-lp",
+         "timestamp": "2026-12-16T10:00:01Z",
+         "message": {"role": "user", "content": "first"}},
+        {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "cc-lp",
+         "timestamp": "2026-12-16T10:00:02Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "reply1"}]}},
+        {"type": "user", "uuid": "u2", "parentUuid": "a1", "sessionId": "cc-lp",
+         "timestamp": "2026-12-16T10:00:04Z",
+         "message": {"role": "user", "content": "second"}},
+        {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "sessionId": "cc-lp",
+         "timestamp": "2026-12-16T10:00:05Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "reply2"}]}},
+        {"type": "last-prompt", "leafUuid": "a2", "sessionId": "cc-lp",
+         "timestamp": "2026-12-16T10:00:05Z"},
+        # trailing non-message uuid record with an unrelated parent
+        {"type": "attachment", "uuid": "tail", "parentUuid": "orphan-root",
+         "sessionId": "cc-lp", "timestamp": "2026-12-16T10:00:09Z",
+         "attachment": {"type": "hook_success"}},
+    ]
+    p = tmp_path / "t.jsonl"
+    p.write_text("\n".join(json.dumps(o) for o in lines) + "\n", encoding="utf-8")
+
+    parsed = _claude_parser().parse(p)
+    contents = [r.data.get("content") for r in parsed.records
+                if r.kind in ("user", "assistant")]
+    assert contents == ["first", "reply1", "second", "reply2"]
+
+
+def test_claude_parser_sidechain_nodes_stay_excluded(tmp_path):
+    """T-PAR-CC-04"""
+    lines = []
+    src = write_claude_21x(tmp_path / "src.jsonl").read_text(encoding="utf-8")
+    for ln in src.splitlines():
+        obj = json.loads(ln)
+        if obj.get("uuid") == "u2":
+            lines.append(json.dumps({"type": "assistant", "uuid": "side",
+                                     "parentUuid": "a1", "sessionId": "cc-21x",
+                                     "isSidechain": True,
+                                     "timestamp": "2026-12-16T10:00:04Z",
+                                     "message": {"role": "assistant",
+                                                 "content": [{"type": "text",
+                                                              "text": "SIDECHAIN"}]}}))
+        lines.append(ln)
+    p = tmp_path / "t.jsonl"
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    parsed = _claude_parser().parse(p)
+    texts = [r.data.get("content") for r in parsed.records]
+    assert "SIDECHAIN" not in [t for t in texts if isinstance(t, str)]
+
+
+def test_claude_parser_start_offset_disconnected_parent_subchains(tmp_path):
+    """T-PAR-CC-05"""
+    p = tmp_path / "t.jsonl"
+    first = [
+        {"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": "cc-off",
+         "timestamp": "2026-12-16T10:00:01Z",
+         "message": {"role": "user", "content": "old-turn"}},
+        {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "cc-off",
+         "timestamp": "2026-12-16T10:00:02Z",
+         "message": {"role": "assistant", "content": [{"type": "text",
+                                                       "text": "old-reply"}]}},
+    ]
+    p.write_text("\n".join(json.dumps(o) for o in first) + "\n", encoding="utf-8")
+    offset = p.stat().st_size
+
+    rest = [
+        {"type": "user", "uuid": "u2", "parentUuid": "a1", "sessionId": "cc-off",
+         "timestamp": "2026-12-16T10:00:04Z",
+         "message": {"role": "user", "content": "new-turn"}},
+        {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "sessionId": "cc-off",
+         "timestamp": "2026-12-16T10:00:05Z",
+         "message": {"role": "assistant", "content": [{"type": "text",
+                                                       "text": "new-reply"}]}},
+        # disconnected branch: parentUuid points before the offset
+        {"type": "user", "uuid": "u3", "parentUuid": "a1", "sessionId": "cc-off",
+         "timestamp": "2026-12-16T10:00:06Z",
+         "message": {"role": "user", "content": "branch-turn"}},
+        {"type": "assistant", "uuid": "a3", "parentUuid": "u3", "sessionId": "cc-off",
+         "timestamp": "2026-12-16T10:00:07Z",
+         "message": {"role": "assistant", "content": [{"type": "text",
+                                                       "text": "branch-reply"}]}},
+    ]
+    with open(p, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(json.dumps(o) for o in rest) + "\n")
+
+    parsed = _claude_parser().parse(p, start_offset=offset)
+    contents = [r.data.get("content") for r in parsed.records
+                if r.kind in ("user", "assistant")]
+    assert contents == ["new-turn", "new-reply", "branch-turn", "branch-reply"]
+
+
+def test_claude_parser_does_not_regress_existing_fixture():
+    """T-PAR-CC-06"""
+    parsed = _claude_parser().parse(
+        FIXTURES / "transcripts" / "claude_code_sample.jsonl")
+    assert parsed.session_id == "claude-sess-1"
+    assert parsed.session_start == "2026-12-01T10:00:00Z"
+    contents = [r.data.get("content") for r in parsed.records
+                if r.kind in ("user", "assistant")]
+    assert contents == ["We decided to use exponential backoff.",
+                        "I will cap it at five seconds.",
+                        "Also add jitter."]
+
+
+def test_codex_parser_keeps_earliest_session_start_and_extracts_meta(tmp_path):
+    """T-PAR-CX-01 (NEW-2)"""
+    lines = [
+        {"type": "session_meta", "timestamp": "2026-12-16T09:00:00Z",
+         "payload": {"id": "cx-sess-1", "cwd": "C:\\git\\proj",
+                     "originator": "codex_cli_rs"}},
+        {"type": "turn_context", "timestamp": "2026-12-16T09:00:05Z",
+         "payload": {"cwd": "C:\\git\\proj", "model": "gpt-5-codex"}},
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:06Z",
+         "payload": {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "hello"}]}},
+        {"type": "event_msg", "timestamp": "2026-12-16T09:10:00Z",
+         "payload": {"type": "token_count", "info": {"total": 123}}},
+    ]
+    p = tmp_path / "rollout.jsonl"
+    p.write_text("\n".join(json.dumps(o) for o in lines) + "\n", encoding="utf-8")
+
+    parsed = _codex_parser().parse(p)
+    assert parsed.session_start == "2026-12-16T09:00:00Z"
+    assert parsed.session_id == "cx-sess-1"
+    assert parsed.workspace_path == "C:\\git\\proj"
+    assert parsed.selected_model == "gpt-5-codex"
+
+
+def test_codex_parser_flattens_content_blocks_and_inherits_outer_timestamp(tmp_path):
+    """T-PAR-CX-02 (NEW-2)"""
+    lines = [
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:06Z",
+         "payload": {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "line one"},
+                                 {"type": "input_text", "text": "line two"}]}},
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:09Z",
+         "payload": {"type": "message", "role": "assistant",
+                     "content": [{"type": "output_text", "text": "answer"}]}},
+    ]
+    p = tmp_path / "rollout.jsonl"
+    p.write_text("\n".join(json.dumps(o) for o in lines) + "\n", encoding="utf-8")
+
+    parsed = _codex_parser().parse(p)
+    recs = [r for r in parsed.records if r.kind in ("user", "assistant")]
+    assert len(recs) == 2
+    assert recs[0].data["content"] == "line one\nline two"
+    assert "[{" not in recs[0].data["content"]
+    assert recs[0].timestamp == "2026-12-16T09:00:06Z"
+    assert recs[1].data["content"] == "answer"
+    assert recs[1].timestamp == "2026-12-16T09:00:09Z"
+
+
+def test_codex_parser_existing_fixture_still_parses():
+    """T-PAR-CX-02 regression guard."""
+    parsed = _codex_parser().parse(
+        FIXTURES / "transcripts" / "codex_jsonl_sample.jsonl")
+    contents = [r.data.get("content") for r in parsed.records
+                if r.kind in ("user", "assistant")]
+    assert contents == ["We decided to use exponential backoff.",
+                        "I will cap it at five seconds."]
+
+
+
+def test_claude_parser_captures_leaf_uuid_from_uuidless_last_prompt(tmp_path):
+    """T-PAR-CC-03 / HP-4 (A3): a last-prompt line WITHOUT "uuid" still captures
+    leafUuid, and _active_branch falls back to it when no message anchor exists."""
+    # Direct unit: _active_branch leaf_uuid fallback with anchor=None.
+    nodes = {
+        "u1": {"type": "user", "uuid": "u1", "parentUuid": None},
+        "a1": {"type": "assistant", "uuid": "a1", "parentUuid": "u1"},
+        "u2": {"type": "user", "uuid": "u2", "parentUuid": "a1"},
+        "a2": {"type": "assistant", "uuid": "a2", "parentUuid": "u2"},
+        "a3": {"type": "assistant", "uuid": "a3", "parentUuid": "u1"},
+    }
+    order = ["u1", "a1", "u2", "a2", "a3"]
+    branch = _claude_parser()._active_branch(nodes, order, anchor=None, leaf_uuid="a2")
+    assert [n["uuid"] for n in branch] == ["u1", "a1", "u2", "a2"]
+
+    # Parse regression: a last-prompt line with no "uuid" key must still capture
+    # leafUuid and hand it to _active_branch.
+    lines = [
+        {"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": "cc-lp2",
+         "timestamp": "2026-12-16T10:00:01Z",
+         "message": {"role": "user", "content": "first"}},
+        {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "cc-lp2",
+         "timestamp": "2026-12-16T10:00:02Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "reply1"}]}},
+        {"type": "user", "uuid": "u2", "parentUuid": "a1", "sessionId": "cc-lp2",
+         "timestamp": "2026-12-16T10:00:04Z",
+         "message": {"role": "user", "content": "second"}},
+        {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "sessionId": "cc-lp2",
+         "timestamp": "2026-12-16T10:00:05Z",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "reply2"}]}},
+        {"type": "last-prompt", "leafUuid": "a2", "sessionId": "cc-lp2",
+         "timestamp": "2026-12-16T10:00:05Z"},
+        # sidechain message AFTER the last-prompt: excluded from the branch, but it
+        # would become last_message_uuid if sidechains were (wrongly) counted
+        {"type": "user", "uuid": "sc1", "parentUuid": "a2", "sessionId": "cc-lp2",
+         "isSidechain": True, "timestamp": "2026-12-16T10:00:06Z",
+         "message": {"role": "user", "content": "side"}},
+    ]
+    p = tmp_path / "t.jsonl"
+    p.write_text("\n".join(json.dumps(o) for o in lines) + "\n", encoding="utf-8")
+
+    from mem0_adapter.parsers import claude_code as cc_mod
+
+    seen: dict = {}
+    real = cc_mod._active_branch
+
+    def spy(nodes, order, anchor=None, leaf_uuid=None, multi_chain=False):
+        seen["anchor"] = anchor
+        seen["leaf_uuid"] = leaf_uuid
+        return real(nodes, order, anchor=anchor, leaf_uuid=leaf_uuid,
+                    multi_chain=multi_chain)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(cc_mod, "_active_branch", spy)
+    try:
+        parsed = cc_mod.parse(p)
+    finally:
+        monkeypatch.undo()
+
+    assert seen["leaf_uuid"] == "a2"
+    contents = [r.data.get("content") for r in parsed.records
+                if r.kind in ("user", "assistant")]
+    assert contents == ["first", "reply1", "second", "reply2"]

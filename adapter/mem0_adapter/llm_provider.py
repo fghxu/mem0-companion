@@ -394,6 +394,8 @@ def _build_memory(cfg: Config):
             f"mem0 is required for provider {provider!r}: {exc}",
             reason="llm-provider-missing",
         ) from exc
+    if provider == "aws_bedrock":
+        _suppress_bedrock_test_connection(cfg)
     try:
         instance = Memory.from_config(target)
     except ImportError as exc:
@@ -425,6 +427,8 @@ def build_llm(cfg: Config):
             f"mem0 is required for provider {provider!r}: {exc}",
             reason="llm-provider-missing",
         ) from exc
+    if provider == "aws_bedrock":
+        _suppress_bedrock_test_connection(cfg)
     try:
         llm = LlmFactory.create(section["provider"], section["config"])
     except ImportError as exc:
@@ -432,6 +436,80 @@ def build_llm(cfg: Config):
                                reason="llm-provider-missing") from exc
     _pin_llm(llm, cfg, provider)
     return llm
+
+
+def _wrap_generate_response_messages(llm: Any) -> None:
+    """Normalize the message list mem0 sends to an Anthropic-family backend (LLM-1).
+
+    mem0 emits ``role: "developer"`` messages and can emit several ``role: "system"``
+    messages (its own preamble plus the caller's). The Messages API — and the gateway
+    that fronts it — accepts only a single leading system turn and rejects
+    ``developer``, so extraction fails with a 400 before any memory is written. This
+    wrapper rewrites every ``developer`` turn to ``system`` and coalesces all system
+    turns into one leading system message joined by two newlines in encounter order,
+    leaving every other message (and every keyword argument) untouched. It handles
+    both positional and ``messages=`` keyword calls and forwards the return value.
+    """
+    original = getattr(llm, "generate_response", None)
+    if original is None or getattr(original, "_mem0_companion_wrapped", False):
+        return
+    if getattr(llm, "config", None) is not None and \
+            getattr(llm.config, "_mem0_companion_msg_wrapped", False):
+        return
+
+    def generate_response(messages=None, **kwargs):
+        if messages:
+            normalized: list[Any] = []
+            system_parts: list[str] = []
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    normalized.append(msg)
+                    continue
+                role = msg.get("role")
+                if role in ("system", "developer"):
+                    content = msg.get("content")
+                    system_parts.append(content if isinstance(content, str)
+                                        else str(content if content is not None else ""))
+                    continue
+                normalized.append(msg)
+            if system_parts:
+                normalized.insert(0, {"role": "system", "content": "\n\n".join(system_parts)})
+            messages = normalized
+        return original(messages, **kwargs)
+
+    generate_response._mem0_companion_wrapped = True  # type: ignore[attr-defined]
+    llm.generate_response = generate_response
+    config = getattr(llm, "config", None)
+    if config is not None:
+        try:
+            config._mem0_companion_msg_wrapped = True  # type: ignore[attr-defined]
+        except Exception:  # pragma: no cover - frozen config object
+            pass
+
+
+def _suppress_bedrock_test_connection(cfg: Config) -> None:
+    """Skip AWSBedrockLLM's eager connectivity probe unless explicitly asked for it.
+
+    Upstream ``AWSBedrockLLM.__init__`` calls ``self._test_connection()``
+    unconditionally, which makes a live Bedrock ``invoke_model`` at construction time.
+    That probe is not what we want on every memory build — it is slow, it needs
+    credentials before the first real call, and it fails the whole build when the
+    network is cold. Suppress it by default; ``llm.verify_connection: true`` keeps it.
+    """
+    if cfg.llm.get("verify_connection") is True:
+        return
+    try:
+        from mem0.llms.aws_bedrock import AWSBedrockLLM  # noqa: PLC0415 - lazy by design
+    except Exception:  # pragma: no cover - mem0 not importable in this env
+        return
+    if getattr(AWSBedrockLLM._test_connection, "_mem0_companion_suppressed", False):
+        return
+
+    def _noop(self):  # noqa: ANN001 - mirrors the upstream no-arg method
+        return None
+
+    _noop._mem0_companion_suppressed = True  # type: ignore[attr-defined]
+    AWSBedrockLLM._test_connection = _noop
 
 
 def _pin_llm(llm: Any, cfg: Config, provider: str) -> None:
@@ -442,6 +520,10 @@ def _pin_llm(llm: Any, cfg: Config, provider: str) -> None:
     it) rejects; §22.6 requires ``x-api-key`` + ``anthropic-version: 2023-06-01`` and
     no Bearer header. mem0 gives no way to pass headers, so the client is rebuilt.
     """
+    if provider in ("anthropic", "aws_bedrock"):
+        # LLM-1: normalize developer/system messages before anything else, so the
+        # rewrite applies even when there is no SDK client to rebuild.
+        _wrap_generate_response_messages(llm)
     client = getattr(llm, "client", None)
     if provider == "anthropic":
         _pin_anthropic_sampling(llm)
@@ -691,6 +773,21 @@ def _ops_checks(cfg: Config) -> dict[str, Any]:
         ]
     except Exception:  # noqa: BLE001
         checks["config_warnings"] = ["***"]
+    try:
+        # HP-5: surface a competing claude-mem plugin if ~/.claude/settings.json
+        # exists. Read-only, never raises, warnings carry no secrets by shape.
+        from mem0_adapter import install as _install
+
+        claude_settings = Path.home() / ".claude" / "settings.json"
+        if claude_settings.is_file():
+            data = json.loads(claude_settings.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                conflicts = [_redact_secrets(w)[:300]
+                             for w in _install.detect_claude_conflicts(data)]
+                if conflicts:
+                    checks["claude_conflicts"] = conflicts
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never break doctor
+        checks["claude_conflicts_error"] = str(exc)[:200]
     return checks
 
 

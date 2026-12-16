@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from mem0_adapter.config import load_config
-from mem0_adapter.provenance import Registry, open_registry
+from mem0_adapter.provenance import DDL, Registry, open_registry
 
 
 def cfg(tmp_path):
@@ -285,6 +285,74 @@ def test_f7_update_link_does_not_steal_session(tmp_path):
         row = reg.get_memory("m1")
         assert row["session_id"] == "s-origin"
         assert [row["event_range_start"], row["event_range_end"]] == [5, 9]
+    finally:
+        reg.close()
+
+
+# ---------------------------------------------------------------- RF-9: tags_json
+
+
+def test_registry_migrates_legacy_memories_to_add_tags_json(tmp_path):
+    """T-PRV-TAG-01: legacy DB without memories.tags_json gains it on open."""
+    c = cfg(tmp_path)
+    path = Path(c.registry_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_ddl = DDL.replace("tags_json TEXT,", "")
+    assert "tags_json" not in legacy_ddl
+    con = sqlite3.connect(path)
+    con.executescript(legacy_ddl)
+    con.execute(
+        "INSERT INTO sessions(machine_id, session_id, origin, source_agent, parser,"
+        "parser_version, created_at, updated_at) VALUES('mA','old','live','x',"
+        "'copilot-events','1','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')")
+    con.execute(
+        "INSERT INTO memories(memory_id, machine_id, session_id, created_at, updated_at)"
+        "VALUES('old-1','mA','old','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')")
+    con.commit()
+    con.close()
+
+    reg = Registry(path)
+    with sqlite3.connect(path) as con2:
+        cols = {r[1] for r in con2.execute("PRAGMA table_info(memories)")}
+    assert "tags_json" in cols
+    row = reg.get_memory("old-1")
+    assert row is not None and row["tags"] == []
+    rows = reg.memories_for_session("mA", "old")
+    assert [r["memory_id"] for r in rows] == ["old-1"]
+    assert rows[0]["tags"] == []
+    reg.close()
+
+
+def test_link_memory_persists_tags_and_none_preserves_previous_tags(tmp_path):
+    """T-PRV-TAG-02: tags=None on re-link preserves prior tags; session never stolen."""
+    reg = open_registry(cfg(tmp_path))
+    try:
+        upsert(reg, "mA", "s1")
+        upsert(reg, "mA", "s-other")
+        reg.link_memory("m1", "mA", "s1", event_range=(0, 1), tags=["upgrade"])
+        assert reg.get_memory("m1")["tags"] == ["upgrade"]
+        reg.link_memory("m1", "mA", "s-other", event_range=(2, 3))
+        row = reg.get_memory("m1")
+        assert row["tags"] == ["upgrade"]
+        assert row["session_id"] == "s1"  # never rewritten by conflict update
+        reg.link_memory("m1", "mA", "s-other", event_range=(2, 3), tags=["install"])
+        assert reg.get_memory("m1")["tags"] == ["install"]
+    finally:
+        reg.close()
+
+
+def test_update_memory_tags_and_readers_parse_tags(tmp_path):
+    """T-PRV-TAG-03: update_memory_tags visible in all three readers."""
+    reg = open_registry(cfg(tmp_path))
+    try:
+        upsert(reg, "mA", "s1")
+        reg.link_memory("m1", "mA", "s1", event_range=(0, 1), tags=["a"])
+        before = reg.get_memory("m1")["updated_at"]
+        reg.update_memory_tags("m1", ["b", "c"])
+        assert reg.get_memory("m1")["tags"] == ["b", "c"]
+        assert reg.memories_for_session("mA", "s1")[0]["tags"] == ["b", "c"]
+        assert reg.session_for_memory("m1")["tags"] == ["b", "c"]
+        assert reg.get_memory("m1")["updated_at"] >= before
     finally:
         reg.close()
 

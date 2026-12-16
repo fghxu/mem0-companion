@@ -147,10 +147,11 @@ def test_uni_14_repo_filter_never_adds_legacy_identity_keys(scoping):
 
 
 def test_har_04_resume_command_mapping(scoping):
+    # T-INS-CC-12: claude-code/codex are verified hosts since Phase 3 (HP-8).
     assert scoping.resume_command("vscode", "sess-1") == "copilot --resume sess-1"
     assert scoping.resume_command("copilot-cli", "sess-1") == "copilot --resume sess-1"
-    assert scoping.resume_command("claude-code", "sess-1") is None
-    assert scoping.resume_command("codex", "sess-1") is None
+    assert scoping.resume_command("claude-code", "sess-1") == "claude --resume sess-1"
+    assert scoping.resume_command("codex", "sess-1") == "codex resume sess-1"
     assert (
         scoping.resume_command("claude-code", "sess-1", verified_only=False)
         == "claude --resume sess-1"
@@ -161,6 +162,15 @@ def test_har_04_resume_command_mapping(scoping):
     )
     assert scoping.resume_command("unknown", "sess-1") is None
     assert scoping.resume_command("vscode", None) is None
+
+
+def test_hp8_verified_resume_hosts_include_claude_code_and_codex(scoping):
+    """T-INS-CC-11: HP-8 verified set."""
+    assert {"vscode", "copilot-cli", "claude-code", "codex"} == set(
+        scoping.VERIFIED_RESUME_HOSTS
+    )
+    assert scoping.command_verified("claude-code") is True
+    assert scoping.command_verified("codex") is True
 
 
 def test_create_core_search_filters_matches_builder(scoping):

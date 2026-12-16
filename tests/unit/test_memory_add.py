@@ -35,7 +35,8 @@ class FakeMemory:
         if self.fail:
             raise RuntimeError("simulated LLM down")
         self.add_calls.append({"messages": messages, "user_id": user_id,
-                               "run_id": run_id, "metadata": metadata})
+                               "run_id": run_id, "metadata": metadata,
+                               "prompt": prompt, "infer": infer})
         results = []
         for message in messages:
             self._n += 1
@@ -311,3 +312,178 @@ def test_pi_29_cwd_match_beats_a_newer_unrelated_session(ctx, cfg, fake_memory):
     )
     assert result["session_id"] == "sess-wanted"
     assert result["session_match"]["matched_on"] == "cwd"
+
+
+# ---------------------------------------------------------------- RF-1..RF-3, RF-8, RF-10
+
+
+def tool(name: str) -> dict:
+    for definition in mcp.TOOL_DEFS:
+        if definition["name"] == name:
+            return definition
+    pytest.fail(f"tool {name!r} is not defined on mem0-companion")
+
+
+def test_verbatim_true_calls_add_infer_false_without_llm(ctx, cfg, fake_memory):
+    """T-ADD-01."""
+    seed_session(cfg, "sess-add-v1", r"C:\git\proj-a")
+    result = mcp.call_memory_add(
+        ctx, {"content": "Run `chef-client -o x`", "verbatim": True,
+              "cwd": r"C:\git\proj-a"})
+    assert result["status"] == "ok"
+    call = fake_memory.add_calls[-1]
+    assert call["infer"] is False
+    assert call["prompt"] is None
+    assert call["metadata"]["verbatim"] is True
+    assert result["verbatim"] is True
+    assert result["memory_ids"] == ["mem-add-1"]
+    row = ctx.registry.session_for_memory("mem-add-1")
+    assert row is not None and row["session_id"] == "sess-add-v1"
+
+
+def test_verbatim_false_forces_infer_true_with_instructions(ctx, cfg, fake_memory):
+    """T-ADD-02."""
+    seed_session(cfg, "sess-add-v2", r"C:\git\proj-a")
+    result = mcp.call_memory_add(
+        ctx, {"content": "Run `chef-client -o x`", "verbatim": False,
+              "cwd": r"C:\git\proj-a"})
+    assert result["status"] == "ok"
+    call = fake_memory.add_calls[-1]
+    assert call["infer"] is True
+    assert call["prompt"] == capture.MEMORY_ADD_INSTRUCTIONS
+    assert call["metadata"].get("verbatim") is not True
+    assert result["verbatim"] is False
+
+
+def test_verbatim_omitted_fenced_code_under_4000_auto_selects_verbatim(
+    ctx, cfg, fake_memory
+):
+    """T-ADD-03."""
+    seed_session(cfg, "sess-add-v3", r"C:\git\proj-a")
+    content = "Deploy steps:\n```powershell\nGet-Service SplunkForwarder\n```\n"
+    assert len(content) <= 4000
+    result = mcp.call_memory_add(ctx, {"content": content, "cwd": r"C:\git\proj-a"})
+    assert result["status"] == "ok"
+    call = fake_memory.add_calls[-1]
+    assert call["infer"] is False
+    assert call["metadata"]["verbatim"] is True
+    assert result["verbatim"] is True
+
+
+def test_verbatim_omitted_fenced_code_over_4000_falls_back_to_infer_true(
+    ctx, cfg, fake_memory
+):
+    """T-ADD-04."""
+    seed_session(cfg, "sess-add-v4", r"C:\git\proj-a")
+    filler = "Get-Service SplunkForwarder | Start-Service\n" * 120
+    content = f"```powershell\n{filler}```\n"
+    assert 4000 < len(content) < 20000
+    result = mcp.call_memory_add(ctx, {"content": content, "cwd": r"C:\git\proj-a"})
+    assert result["status"] == "ok"
+    call = fake_memory.add_calls[-1]
+    assert call["infer"] is True
+    assert call["prompt"] == capture.MEMORY_ADD_INSTRUCTIONS
+    assert result["verbatim"] is False
+
+
+def test_verbatim_omitted_plain_prose_falls_back_to_infer_true(ctx, cfg, fake_memory):
+    """T-ADD-05."""
+    seed_session(cfg, "sess-add-v5", r"C:\git\proj-a")
+    result = mcp.call_memory_add(
+        ctx, {"content": "We always use Redis for caching in this project.",
+              "cwd": r"C:\git\proj-a"})
+    assert result["status"] == "ok"
+    call = fake_memory.add_calls[-1]
+    assert call["infer"] is True
+    assert call["prompt"] == capture.MEMORY_ADD_INSTRUCTIONS
+    assert result["verbatim"] is False
+
+
+def test_verbatim_redacts_secrets_but_preserves_commands_and_os_paths(
+    ctx, cfg, fake_memory
+):
+    """T-ADD-06: no home-path replacement on the no-egress verbatim path."""
+    seed_session(cfg, "sess-add-v6", r"C:\git\proj-a")
+    content = (
+        "The staging password: hunter2 is used.\n"
+        "Install from C:\\devops\\bin\\splunk.exe then run "
+        "`splunk forwarder-add tcp://logs:9997`."
+    )
+    result = mcp.call_memory_add(
+        ctx, {"content": content, "verbatim": True, "cwd": r"C:\git\proj-a"})
+    assert result["status"] == "ok"
+    sent = fake_memory.add_calls[-1]["messages"][0]["content"]
+    assert "hunter2" not in sent
+    assert "[REDACTED]" in sent
+    assert "C:\\devops\\bin\\splunk.exe" in sent
+    assert "splunk forwarder-add tcp://logs:9997" in sent
+
+
+def test_memory_add_merges_tags_into_metadata_and_registry(ctx, cfg, fake_memory):
+    """T-ADD-07."""
+    seed_session(cfg, "sess-add-t7", r"C:\git\proj-a")
+    result = mcp.call_memory_add(
+        ctx, {"content": "Upgrade the forwarder #splunk #UniversalForwarder",
+              "tags": ["#Upgrade", "install"], "cwd": r"C:\git\proj-a"})
+    assert result["status"] == "ok"
+    expected = ["upgrade", "install", "splunk", "universalforwarder"]
+    assert result["tags"] == expected
+    assert fake_memory.add_calls[-1]["metadata"]["tags"] == expected
+    row = ctx.registry.get_memory("mem-add-1")
+    assert row is not None and row["tags"] == expected
+
+
+class NoPromptMemory:
+    """T-ADD-08 fake: real mem0 1.x `add` had no `prompt` kwarg -> TypeError."""
+
+    def __init__(self):
+        self.add_calls: list[dict] = []
+
+    def add(self, messages, *, user_id=None, run_id=None, metadata=None,
+            infer=True, **kw):
+        if "prompt" in kw:
+            self.add_calls.append({"prompt": kw["prompt"]})
+            raise TypeError("add() got an unexpected keyword argument 'prompt'")
+        self.add_calls.append({"prompt": None})
+        return {"results": [{"id": "mem-np-1", "event": "ADD", "memory": "x"}]}
+
+
+def test_memory_add_prompt_typeerror_retries_without_prompt(ctx, cfg, monkeypatch):
+    """T-ADD-08."""
+    fake = NoPromptMemory()
+    monkeypatch.setattr(swp, "memory", lambda *_a, **_k: fake)
+    result = mcp.call_memory_add(ctx, {"content": "Plain prose fact.",
+                                       "verbatim": False})
+    assert result["status"] == "ok"
+    assert len(fake.add_calls) == 2
+    assert fake.add_calls[0]["prompt"] == capture.MEMORY_ADD_INSTRUCTIONS
+    assert fake.add_calls[1]["prompt"] is None
+
+
+def test_memory_add_schema_has_verbatim_and_tags():
+    """T-ADD-09."""
+    props = tool("memory_add")["inputSchema"]["properties"]
+    assert props["verbatim"]["type"] == "boolean"
+    assert props["tags"]["type"] == "array"
+    assert props["tags"]["items"]["type"] == "string"
+    assert props["tags"]["maxItems"] == 20
+    assert tool("memory_add")["inputSchema"]["required"] == ["content"]
+    assert "user_id" not in props
+
+
+def test_memory_add_rejects_non_bool_verbatim(ctx, cfg, fake_memory):
+    with pytest.raises(mcp.ToolInputError):
+        mcp.call_memory_add(ctx, {"content": "x", "verbatim": "yes"})
+
+
+def test_memory_add_response_includes_verbatim_and_tags_on_error(
+    ctx, cfg, registry, monkeypatch
+):
+    """T-ADD-10: error response carries the resolved mode best-effort (§0 item 9)."""
+    failing = FakeMemory(fail=True)
+    monkeypatch.setattr(swp, "memory", lambda *_a, **_k: failing)
+    result = mcp.call_memory_add(
+        ctx, {"content": "Plain prose #tagged", "tags": ["#Foo"]})
+    assert result["status"] == "error"
+    assert result["verbatim"] is False
+    assert result["tags"] == ["foo", "tagged"]

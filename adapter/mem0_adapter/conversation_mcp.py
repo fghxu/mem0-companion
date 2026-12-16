@@ -15,6 +15,7 @@ server is light, importable, and testable without the mcp SDK. ``handle_request`
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ for _p in (_HERE.parent, _HERE.parent / "core"):
         sys.path.insert(0, str(_p))
 
 from mem0_adapter import reopen  # module-level so tests can substitute it
+from mem0_adapter import tags as tags_mod
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "mem0-companion"
@@ -125,6 +127,17 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "scope": {"type": "string", "enum": ["global", "mine", "repo", "dir"]},
                 "category": {"type": "string"},
                 "run_id": {"type": "string"},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "maxItems": 20,
+                    "description": "Optional tags to filter memories by.",
+                },
+                "tag_match": {
+                    "type": "string",
+                    "enum": ["any", "all"],
+                    "description": "Match 'any' (default) or 'all' provided tags.",
+                },
                 "cwd": {"type": "string", "description": "Client workspace used for repo/dir scope."},
             },
             "required": ["query"],
@@ -160,6 +173,23 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "properties": {
                 "content": {"type": "string", "minLength": 1, "maxLength": 20000},
                 "category": {"type": "string", "enum": list(CATEGORIES)},
+                "verbatim": {
+                    "type": "boolean",
+                    "description": (
+                        "Store exact text with infer=False (no LLM splitting or rewriting). "
+                        "Pass true for commands, scripts, runbooks, or explicit verbatim requests. "
+                        "When omitted, fenced code blocks <= 4000 chars default to verbatim=true."
+                    ),
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "maxItems": 20,
+                    "description": (
+                        "Optional topic tags (with or without leading #). Inline #hashtags "
+                        "outside code blocks are also extracted automatically."
+                    ),
+                },
                 "cwd": {
                     "type": "string",
                     "description": (
@@ -201,6 +231,15 @@ TOOL_DEFS: list[dict[str, Any]] = [
             "properties": {
                 "memory_id": {"type": "string", "minLength": 1},
                 "text": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "maxItems": 20,
+                    "description": (
+                        "Optional topic tags (with or without leading #). When supplied, "
+                        "they replace the memory's tags; an empty list clears them."
+                    ),
+                },
             },
             "required": ["memory_id", "text"],
             "additionalProperties": False,
@@ -265,7 +304,8 @@ def call_conversation_open(ctx, arguments: Any) -> dict[str, Any]:
     status = reopen.status_for({
         "host": row.get("host"),
         "session_id": session_id,
-        "machine": machine,
+        # HP-2: a federated sibling row carries its own machine_id.
+        "machine": row.get("machine_id") or machine,
         "session_start": row.get("session_start"),
     }, ctx.registry)
     return {
@@ -323,12 +363,22 @@ def call_memory_search(ctx, arguments: Any, params: Any = None) -> dict[str, Any
     from mem0_adapter import local_swap
 
     args = _as_object(arguments)
-    _reject_unknown(args, {"query", "top_k", "scope", "category", "run_id", "cwd"})
+    _reject_unknown(args, {"query", "top_k", "scope", "category", "run_id", "cwd",
+                           "tags", "tag_match"})
     query = _require_str(args, "query")
     top_k = _optional_int(args, "top_k", default=getattr(ctx.cfg, "top_k", 5), lo=1, hi=20)
     scope = _optional_str(args, "scope") or getattr(ctx.cfg, "search_scope", "global")
     run_id = _optional_str(args, "run_id")
     category = _optional_str(args, "category")
+    # RF-10: only an explicit `tags` argument hard-filters; query hashtags are a
+    # ranking signal (Phase 2), never an exclusion.
+    raw_tags = args.get("tags")
+    if raw_tags is not None and not isinstance(raw_tags, list):
+        raise ToolInputError("tags must be an array of strings.")
+    explicit_tags = tags_mod.normalize_tags(raw_tags) or None
+    tag_match = args.get("tag_match", "any")
+    if tag_match not in ("any", "all"):
+        raise ToolInputError("tag_match must be 'any' or 'all'.")
     # repo/dir narrowing uses the CLIENT workspace; never the server cwd, and no
     # fallback to it — without a cwd the scope degrades to global (TC-MCP-13).
     cwd = _optional_str(args, "cwd") or _meta_workspace(params)
@@ -339,6 +389,7 @@ def call_memory_search(ctx, arguments: Any, params: Any = None) -> dict[str, Any
     result = local_swap.local_search_memories(
         None, repo, None, query,
         top_k=top_k, category=category, scope=scope, run_id=run_id,
+        tags=explicit_tags, tag_match=tag_match,
         operation="mcp-memory-search", cfg=ctx.cfg,
     )
     memories = getattr(result, "memories", None) or []
@@ -368,6 +419,8 @@ def _memory_row(m: dict, ctx) -> dict[str, Any]:
         "workspace": meta.get("workspace_path"),
         "project": meta.get("project_id"),
         "session_start": meta.get("session_start"),
+        "tags": list(meta.get("tags") or []),
+        "verbatim": bool(meta.get("verbatim", False)),
         **status,
     }
 
@@ -390,11 +443,23 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
     )
 
     args = _as_object(arguments)
-    _reject_unknown(args, {"content", "category", "cwd"})
+    _reject_unknown(args, {"content", "category", "cwd", "verbatim", "tags"})
     content = _require_str(args, "content")[:20000]
     category = _optional_str(args, "category")
     if category is not None and category not in CATEGORIES:
         raise ToolInputError("Unknown memory category.")
+    raw_verbatim = args.get("verbatim")
+    if raw_verbatim is not None and not isinstance(raw_verbatim, bool):
+        raise ToolInputError("verbatim must be a boolean.")
+    raw_tags = args.get("tags")
+    if raw_tags is not None and not isinstance(raw_tags, list):
+        raise ToolInputError("tags must be an array of strings.")
+    # RF-1: explicit boolean wins; otherwise fenced code <= 4000 chars is verbatim.
+    if raw_verbatim is None:
+        use_verbatim = tags_mod.has_fenced_code(content) and len(content) <= 4000
+    else:
+        use_verbatim = raw_verbatim
+    merged_tags = tags_mod.merge_tags(raw_tags, content)
     # A missing cwd is the known cause of a recency/low match; the description and
     # the instruction block both require it whenever a workspace is open (PI-2.11).
     cwd = _optional_str(args, "cwd") or _meta_workspace(params)
@@ -436,6 +501,10 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
     }
     if category:
         metadata["categories"] = [category]
+    if merged_tags:
+        metadata["tags"] = merged_tags
+    if use_verbatim:
+        metadata["verbatim"] = True
     metadata = capture.strip_identity_keys(metadata)
 
     def _reopen() -> dict[str, Any]:
@@ -451,17 +520,39 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
     match = {"matched_on": ref.matched_on, "confidence": ref.confidence,
              "ambiguous": ref.ambiguous}
 
-    messages = llm_provider.redact_before_egress(
-        [{"role": "user", "content": content}], ctx.cfg
-    )
+    if use_verbatim:
+        # RF-2: infer=False never leaves the machine (local embeddings only), so
+        # only secrets are redacted — commands and OS paths stay byte-identical.
+        import memory_core
+
+        messages = [{"role": "user", "content": memory_core.redact(content)}]
+    else:
+        messages = llm_provider.redact_before_egress(
+            [{"role": "user", "content": content}], ctx.cfg
+        )
     try:
         # llm_provider.memory() honours the configured extraction provider
         # (openai/anthropic/bedrock); for stack/auto it delegates to
         # local_swap.memory(), so the existing test seam still applies (PI-2.10).
-        res = llm_provider.memory(ctx.cfg).add(
-            messages, user_id=ctx.cfg.user_id, run_id=ref.session_id,
-            metadata=metadata, infer=True,
-        )
+        mem = llm_provider.memory(ctx.cfg)
+        try:
+            if use_verbatim:
+                res = mem.add(
+                    messages, user_id=ctx.cfg.user_id, run_id=ref.session_id,
+                    metadata=metadata, infer=False,
+                )
+            else:
+                res = mem.add(
+                    messages, user_id=ctx.cfg.user_id, run_id=ref.session_id,
+                    metadata=metadata, infer=True,
+                    prompt=capture.MEMORY_ADD_INSTRUCTIONS,
+                )
+        except TypeError:
+            # RF-3: an older mem0 add() has no `prompt` kwarg — retry without it.
+            res = mem.add(
+                messages, user_id=ctx.cfg.user_id, run_id=ref.session_id,
+                metadata=metadata, infer=not use_verbatim,
+            )
     except Exception as exc:  # noqa: BLE001 - a provider failure is a result, not an error
         return {
             "status": "error",
@@ -474,6 +565,8 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
             "provenance_quality": quality,
             "archive_path": sync.get("archive_path"),
             "reopen": _reopen(),
+            "verbatim": use_verbatim,
+            "tags": merged_tags,
         }
 
     ids = [item.get("id") for item in (res or {}).get("results", []) if item.get("id")]
@@ -481,7 +574,8 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
         try:
             # link_memory never rewrites session_id on conflict (S710), so an
             # update of an older memory keeps its original provenance.
-            ctx.registry.link_memory(memory_id, ctx.cfg.machine_id, ref.session_id)
+            ctx.registry.link_memory(memory_id, ctx.cfg.machine_id, ref.session_id,
+                                     tags=merged_tags or None)
         except Exception:  # noqa: BLE001 - a link failure must not lose the memory
             pass
 
@@ -494,6 +588,8 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
         "provenance_quality": quality,
         "archive_path": sync.get("archive_path"),
         "reopen": _reopen(),
+        "verbatim": use_verbatim,
+        "tags": merged_tags,
     }
 
 
@@ -520,6 +616,10 @@ def _with_registry_provenance(m: dict, ctx) -> dict:
                             ("session_start", "session_start")):
             if not meta.get(key) and row.get(column):
                 meta[key] = row[column]
+        # RF-10: the registry is the provenance source of truth for tags too —
+        # passive capture writes tags only to tags_json, never to the payload.
+        if not meta.get("tags") and row.get("tags"):
+            meta["tags"] = row["tags"]
     return {**m, "metadata": meta}
 
 
@@ -552,12 +652,18 @@ def call_memory_update(ctx, arguments: Any) -> dict[str, Any]:
     untouched, and ``link_memory`` is never re-issued, so an edit cannot steal
     the session the memory was born in (S710).
     """
-    from mem0_adapter import llm_provider
+    from mem0_adapter import llm_provider, local_swap
 
     args = _as_object(arguments)
-    _reject_unknown(args, {"memory_id", "text"})
+    _reject_unknown(args, {"memory_id", "text", "tags"})
     memory_id = _require_str(args, "memory_id")
     text = _require_str(args, "text")[:20000]
+    norm_tags: list[str] | None = None
+    if "tags" in args:
+        raw_tags = args.get("tags")
+        if not isinstance(raw_tags, list):
+            raise ToolInputError("tags must be an array of strings.")
+        norm_tags = tags_mod.normalize_tags(raw_tags)
     redacted = llm_provider.redact_before_egress(
         [{"role": "user", "content": text}], ctx.cfg)[0]["content"]
     try:
@@ -565,8 +671,22 @@ def call_memory_update(ctx, arguments: Any) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a provider failure is a result
         return {"status": "error", "retryable": True, "reason": str(exc),
                 "memory_id": memory_id}
-    return {"status": "ok", "memory_id": memory_id,
-            "memory": (res or {}).get("memory") or redacted}
+    out = {"status": "ok", "memory_id": memory_id,
+           "memory": (res or {}).get("memory") or redacted}
+    if norm_tags is not None:
+        # RF-5: tags live in the registry (authoritative) and best-effort in the
+        # Qdrant payload. Neither may fail the text update that already succeeded.
+        try:
+            ctx.registry.update_memory_tags(memory_id, norm_tags)
+        except Exception:  # noqa: BLE001 - provenance write is best-effort
+            pass
+        try:
+            local_swap.set_memory_payload_fields(ctx.cfg, memory_id,
+                                                 {"tags": norm_tags})
+        except Exception:  # noqa: BLE001 - payload patch is best-effort
+            pass
+        out["tags"] = norm_tags
+    return out
 
 
 def call_memory_delete(ctx, arguments: Any) -> dict[str, Any]:
@@ -653,6 +773,7 @@ def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
         "session_end": row.get("session_end"),
         "event_range": [row.get("event_range_start"), row.get("event_range_end")],
         "sync_state": row.get("sync_state"),
+        "tags": row.get("tags") or [],
     }
     # Reopen fields ride alongside the provenance row; the row's own archive_path
     # is authoritative (status_for only checks reopen-readiness, not existence).
@@ -695,7 +816,8 @@ class ConversationContext:
     from config and every read is scoped to it (TC-MCP-07).
     """
 
-    def __init__(self, cfg, *, registry=None, archive_index=None, audit=None) -> None:
+    def __init__(self, cfg, *, registry=None, archive_index=None, audit=None,
+                 federate=True) -> None:
         from mem0_adapter import archive_index as ai
         from mem0_adapter import mcp_audit
         from mem0_adapter.provenance import open_registry
@@ -703,11 +825,27 @@ class ConversationContext:
         self.cfg = cfg
         self.machine_id = cfg.machine_id
         self._own_registry = registry is None
-        self.registry = registry if registry is not None else open_registry(cfg)
         self._own_index = archive_index is None
-        # registry enables a one-time auto-rebuild if the index predates the title column (F7).
-        self.archive_index = (archive_index if archive_index is not None
-                              else ai.ArchiveIndex(ai.index_path(cfg), registry=self.registry))
+        # HP-2 (TDD §0 item 4): each AUTO-OPENED slot federates independently with
+        # sibling *-plugin data dirs; injected registry/archive_index slots are
+        # used verbatim (never wrapped).
+        from mem0_adapter import federation
+
+        if registry is not None:
+            self.registry = registry
+        elif federate:
+            self.registry = federation.open_federated_registry(cfg)
+        else:
+            self.registry = open_registry(cfg)
+        if archive_index is not None:
+            self.archive_index = archive_index
+        elif federate:
+            # registry enables a one-time auto-rebuild if the index predates the title column (F7).
+            self.archive_index = federation.open_federated_archive_index(
+                cfg, registry=self.registry)
+        else:
+            self.archive_index = ai.ArchiveIndex(ai.index_path(cfg),
+                                                 registry=self.registry)
         # F10: audit sink; tests inject a collector instead of the file writer.
         self.audit = audit if audit is not None else mcp_audit
         self._initialized_logged = False
@@ -869,11 +1007,31 @@ def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | N
 
 
 def main(argv: list[str] | None = None) -> int:
+    import argparse
+
     from mem0_adapter import mcp_audit
     from mem0_adapter.config import load_config
 
-    del argv
-    cfg = load_config()
+    # HP-1: an explicit --data-dir/--plugin-data-dir wins over inherited env
+    # vars and config.json, without changing load_config's precedence: strip
+    # the data-dir env keys from a per-call copy and set the flag value there.
+    parser = argparse.ArgumentParser(
+        prog="mem0-conversation-mcp",
+        description="mem0-companion conversation/memory MCP server (stdio).",
+    )
+    parser.add_argument("--data-dir", "--plugin-data-dir", dest="data_dir",
+                        default=None,
+                        help="Override the plugin data directory (wins over "
+                             "MEM0_CODE_DATA_DIR / PLUGIN_OPTION_DATA_DIR / config.json).")
+    ns, _unknown = parser.parse_known_args(argv)
+
+    if ns.data_dir:
+        env = {k: v for k, v in os.environ.items()
+               if k.upper() not in ("MEM0_CODE_DATA_DIR", "PLUGIN_OPTION_DATA_DIR")}
+        env["MEM0_CODE_DATA_DIR"] = str(ns.data_dir)
+        cfg = load_config(data_dir=ns.data_dir, env=env)
+    else:
+        cfg = load_config()
     mcp_audit.configure(cfg)
     ctx = ConversationContext(cfg)
     try:

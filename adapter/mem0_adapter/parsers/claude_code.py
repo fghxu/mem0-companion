@@ -78,25 +78,49 @@ def _content_text(content) -> str:
     return "" if content is None else str(content)
 
 
-def _active_branch(nodes: dict[str, dict], order: list[str]) -> list[dict]:
-    """Walk parentUuid from the last node; return the chain oldest-first.
+def _active_branch(
+    nodes: dict[str, dict],
+    order: list[str],
+    anchor: str | None = None,
+    leaf_uuid: str | None = None,
+    multi_chain: bool = False,
+) -> list[dict]:
+    """Walk parentUuid from the anchor; return chain nodes in file order.
 
-    Falls back to file order when the transcript carries no uuid graph.
+    HP-4: the anchor prefers the last non-sidechain ``user``/``assistant`` uuid
+    (so trailing ``attachment``/snapshot records cannot truncate the chain),
+    then ``last-prompt.leafUuid``, then the last uuid line. When ``multi_chain``
+    (incremental ``start_offset > 0``), disconnected sub-chains whose common
+    parent predates the offset are recovered by walking back from every
+    unvisited non-sidechain message node; results stay in file order, without
+    duplicates. Falls back to file order when the transcript has no uuid graph.
     """
     if not nodes or not order:
         return []
-    chain: list[dict] = []
-    seen: set[str] = set()
-    current: str | None = order[-1]
-    while current and current in nodes and current not in seen:
-        seen.add(current)
-        node = nodes[current]
-        if not node.get("isSidechain"):
-            chain.append(node)
-        parent = node.get("parentUuid")
-        current = str(parent) if parent else None
-    chain.reverse()
-    return chain
+    if anchor and anchor in nodes:
+        start: str | None = anchor
+    elif leaf_uuid and leaf_uuid in nodes:
+        start = leaf_uuid
+    else:
+        start = order[-1]
+
+    visited: set[str] = set()
+
+    def walk_back(current: str | None) -> None:
+        while current and current in nodes and current not in visited:
+            visited.add(current)
+            parent = nodes[current].get("parentUuid")
+            current = str(parent) if parent else None
+
+    walk_back(start)
+    if multi_chain:
+        for key in order:
+            if key in visited:
+                continue
+            node = nodes[key]
+            if node.get("type") in ("user", "assistant") and not node.get("isSidechain"):
+                walk_back(key)
+    return [nodes[k] for k in order if k in visited and not nodes[k].get("isSidechain")]
 
 
 def parse(target: Path, start_offset: int = 0) -> ParsedSession:
@@ -111,6 +135,8 @@ def parse(target: Path, start_offset: int = 0) -> ParsedSession:
     workspace_path: str | None = None
     selected_model: str | None = None
     session_start: str | None = None
+    last_message_uuid: str | None = None
+    leaf_uuid: str | None = None
 
     for line in lines:
         line = line.strip()
@@ -127,16 +153,25 @@ def parse(target: Path, start_offset: int = 0) -> ParsedSession:
         session_id = obj.get("sessionId") or session_id
         workspace_path = obj.get("cwd") or workspace_path
         selected_model = obj.get("model") or selected_model
-        session_start = obj.get("timestamp") or session_start
+        # HP-4: keep the EARLIEST timestamp seen, not the last line's.
+        if session_start is None and obj.get("timestamp"):
+            session_start = str(obj.get("timestamp"))
+        # HP-4/A3: a "last-prompt" line carries leafUuid even when it has no
+        # "uuid" of its own — capture it before the uuid branch splits.
+        if obj.get("type") == "last-prompt" and obj.get("leafUuid"):
+            leaf_uuid = str(obj.get("leafUuid"))
         uuid = obj.get("uuid")
         if uuid:
             key = str(uuid)
             nodes[key] = obj
             order.append(key)
+            if obj.get("type") in ("user", "assistant") and not obj.get("isSidechain"):
+                last_message_uuid = key
         else:
             loose.append(obj)
 
-    branch = _active_branch(nodes, order)
+    branch = _active_branch(nodes, order, anchor=last_message_uuid, leaf_uuid=leaf_uuid,
+                            multi_chain=start_offset > 0)
     events = branch + loose
 
     id_source = path.stem if path.name != "events.jsonl" else path.parent.name
