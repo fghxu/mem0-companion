@@ -52,6 +52,7 @@ The document was checked against the current `C:\git\mem0-companion` tree and th
 - **Impact:** after HP-8, a verified CLI host with a session row yields `terminal-cli` and a `claude --resume ...` command even when no archive exists.
 - **Proposed resolution:** update those tests intentionally (either assert the Phase-1 verified CLI behavior, or change the test host to `"unknown"` if its purpose is to test archive/no-command/reopen failure behavior).
 - **Other reopen/scoping tests checked and unaffected:** `tests/unit/test_reopen.py::test_reopen_09_message_only_archive_is_labelled_partial` (`host="codex"`) still passes because `reopen_kind` becomes `terminal-cli` while `reopen_reason` still hits the `partial-archive` branch; `tests/unit/test_harnesses.py::test_codex_profile_is_message_only_capable` (`profile.resume`) does not use `VERIFIED_RESUME_HOSTS`; `tests/unit/test_reopen_contract.py` has no `claude-code`/`codex` assertions.
+- **Response §3.1 adds a latent bug at `reopen.py:87`:** `if verified and terminal and host != "vscode":` omits `and session`; once `claude-code`/`codex` are verified, a verified host with **no registry session row** would be reopenable. Fix to `and session` and add a regression test. Response §1.5 approved updating `test_reopen_04`/`test_reopen_06` to `host="unknown"` and `test_scoping.py:152-153` to expect the commands.
 
 ---
 
@@ -94,7 +95,8 @@ Spec only specifies `--check/--apply/--revert`, `"not-installed"` for `--check`,
 ### 2.5 Gateway generated code helper/alias mapping
 - Spec uses pseudocode `redact(...)`, `flatten(content)`, `vscode.LanguageModelToolCallPart`, etc. Real gateway has `this.redactPromptString`, `this.flattenMessageContent`, `this.injectSystemPrompt`, and vscode alias `de` (from `.LanguageModelChatMessage.User`).
 - Proposed: generated code uses `this.redactPromptString(...)`, `this.flattenMessageContent(...)`, `this.injectSystemPrompt(...)`, and extracted aliases.
-- **Alias semantics (verified against 2.15.2):** the real bundle values are `vscode_ns=de`, `uuid_call=$c`, `http_err=Kt`, `tool_id_fn=oB` (the TDD fixture's `fe`/`Sc`/`Wt` are synthetic). `extract_aliases` captures the **namespace/identifier only** for `uuid_call` (`Sc`/`$c`), not the full `(0,Sc.randomUUID)()` expression — generated code must emit `(0, ${uuid_call}.randomUUID)()`.
+- **Alias semantics (verified against 2.15.2; response also verified 2.15.5):** the real bundle values are `vscode_ns=de`, `uuid_call=$c`, `http_err=Kt`, `tool_id_fn=oB` in 2.15.2 (2.15.5 reported `Ka`/`Bt`), so dynamic extraction is mandatory. The TDD fixture's `fe`/`Sc`/`Wt` are synthetic. `extract_aliases` captures the **namespace/identifier only** for `uuid_call` (`Sc`/`$c`), not the full `(0,Sc.randomUUID)()` expression — generated code must emit `(0, ${uuid_call}.randomUUID)()`.
+- **Corrected `tool_id_fn` regex (verified):** use `r"([A-Za-z0-9_$]+)\([A-Za-z0-9_$]+\.callId,\s*\(?\(\)\s*=>"` — accepts both `,()=>` and `,(()=>`. Note: the regex quoted in the response (`([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+\.callId,\s*\(\)\s*=>`) has an unbalanced group and does not accept `,(()=>`.
 - Note: the spec §0.3 landmark mentions `pin_llm`; the actual function is `_pin_llm` (`llm_provider.py:437`).
 - Also ensure `_pin_llm` applies `_wrap_generate_response_messages` for anthropic and aws_bedrock even if the existing early `if client is None: return` branch could be reached; wrapper placement must precede that return.
 
@@ -129,13 +131,14 @@ Proposed: keep the existing top-level `_mem0_companion` marker (removed on unins
 ### 2.11 Codex `hooks.json` target missing from `HARNESS_TARGETS`
 - TDD T-INS-CC-05 expects `harness_targets("codex")["hooks"].name == "hooks.json"` under `.codex`, but `install.py:HARNESS_TARGETS["codex"]` currently has only `"config": ".codex/config.toml"`.
 - Proposed: add `"hooks": ".codex/hooks.json"` to `HARNESS_TARGETS["codex"]` as part of HP-6 (spec HP-6 does not state this; add it).
+- **Response §3.4 adds wiring gaps:** `install.py:render-write` needs an `elif harness == "codex"` merge branch; `install.ps1` `if ($t.hooks)` must pass `--data-dir $dd` and `if ($t.config)` must call a new `set-codex-features` verb; `uninstall` / `remove-hooks` must handle shared `.codex/hooks.json` via `remove_codex_hooks`; do not add new PowerShell params without `docs/Installation.md` parity (`TC-INS-07`).
 
 ### 2.12 `install.ps1` MCP entry file is built once before the harness loop
 - `scripts/install.ps1` lines 259-261 create `$McpEntry`/`$serverEntry`/`$entryFile` **outside** `foreach ($h in $Harnesses)` and reuse the same entry file for codex `set-mcp-toml` and every `apply-surface` call.
 - HP-1 requires per-harness `"--data-dir", <that harness's data dir>` in `args`. Proposed: move entry creation inside the loop using a per-harness temp filename (e.g. `mcp-entry-$h`), and ensure `install.py:apply_memory_surface`/`register_mcp` receive the per-harness entry file. TDD T-MCP-DIR-02 checks for `--data-dir` in the loop; add an assertion that the entry file/`$serverEntry` is per-harness.
 
 ### 2.13 Parser id / capture setup details used by tests
-- `viewer.render_archive` calls `get_parser(row["parser"])`, so T-FED-08's sibling session row must use a real parser id (`copilot-events`, `codex-jsonl`, `claude-code`, or `local-chatsessions`) with a matching archive layout (e.g. `events.jsonl` for `copilot-events`).
+- `viewer.render_archive` calls `get_parser(row["parser"])`, so T-FED-08's sibling session row must use a real parser id (`copilot-events`, `codex-jsonl`, `local-chatsessions`, or **`claude-code-jsonl`** — NOT `claude-code`, per response §3.2 / `claude_code.py:22`) with a matching archive layout (e.g. `events.jsonl` for `copilot-events`).
 - `capture_session` has no memory-injection parameter; it calls `llm_provider.memory(cfg)` internally (`capture.py:360`). T-CAP-02/T-CAP-03 should monkeypatch that (and observer skip must occur before registry row/archive/parse).
 
 ---
@@ -161,3 +164,9 @@ A second agent should confirm §1 fixes, §2 proposed contracts (especially fede
 - Re-verified every claim above against the live repo and the 2.15.2 bundle; corrected citations/names: RC-9 already uses `anthropicMessagesToLmMessages` (typo is in GW-4/§7.2); `_attach_reopen_status` is private; `_pin_llm` has a leading underscore; `C:\git\github\mem0-oss` exists; added backup-consumed-on-revert contract, config validation bounds, and checked unaffected reopen/harness tests.
 - Added §2.9-§2.13 for hashtag regex edge cases, Claude hook marker convention (`_mem0_companion` vs `_managed_by`), Codex `HARNESS_TARGETS["hooks"]`, `install.ps1` per-harness entry file, and parser/capture test setup details.
 - Minor spec typos for the implementer to fix in the spec text when touching it: HP-3 `` `/subagents//` `` → `/subagents/` (`\subagents\`); LLM-3 `format_messages_anthropic` → `_format_messages_anthropic`; GW-4/§7.2 `anthropicMessagesToLlmMessages` → `anthropicMessagesToLmMessages`.
+
+### Response folded in (2026-12-16)
+
+- `recall-fidelity-review-response.md` confirmed §1/§2 and recorded decisions (federation `open_federated_registry`, `--data-dir` CLI-flag-wins via filtered env, gateway 2.15.5 alias drift, `<MEM0_OSS_ROOT>` candidate list).
+- Response corrections verified against code: `reopen.py:87` missing `and session`; parser id is `claude-code-jsonl`; `test_install_harnesses.py:132-146` contradiction; Codex `hooks.json` wiring gaps; NEW-1..NEW-4 (capture `parsed.records`, codex parser, trigger Turn 2+ `#hashtag`/phrases, stop-path `capture_context`).
+- TDD updated at `tests/acceptance/tdd-test-cases-recall-fidelity.md` with these decisions and new cases `T-CAP-04`, `T-PAR-CX-01/02`, `T-TRG-TAG-01`, `T-CTX-05`, `T-INS-CC-13`, `T-REOPEN-FIX-01`.
