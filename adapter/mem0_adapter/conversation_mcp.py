@@ -393,8 +393,11 @@ def call_memory_search(ctx, arguments: Any, params: Any = None) -> dict[str, Any
         operation="mcp-memory-search", cfg=ctx.cfg,
     )
     memories = getattr(result, "memories", None) or []
+    # EC-4: enrich via the registry like call_memory_list, so registry tags and
+    # sibling session metadata surface when the payload lacks them.
     return {"query": query, "count": len(memories),
-            "memories": [_memory_row(m, ctx) for m in memories]}
+            "memories": [_memory_row(_with_registry_provenance(m, ctx), ctx)
+                         for m in memories]}
 
 
 def _memory_row(m: dict, ctx) -> dict[str, Any]:

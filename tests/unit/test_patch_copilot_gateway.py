@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -406,3 +408,177 @@ def test_cli_apply_on_unpatchable_bundle_fails_without_backup(tmp_path, capsys):
     assert payload["status"] == "error"
     assert bundle2.read_bytes() == before
     assert not bundle2.with_name(bundle2.name + ".mem0-orig.bak").exists()
+
+
+# --------------------------------------------------------------------- T-EC-02
+
+
+def test_responses_patch_coalesces_parallel_tool_calls_and_downgrades_orphans(tmp_path):
+    """T-EC-02a (EC-2): both Responses methods coalesce consecutive
+    function_call/function_call_output runs into one Assistant + one User
+    message, downgrade unpaired calls to [Tool Call ...] text, and no longer
+    track a scalar lastCallId."""
+    once = gw.patch_bundle(FIXTURE)
+    plain = method_src(once, RESPONSES_SIG)
+    stream = method_src(once, STREAM_RESPONSES_SIG)
+    for src in (plain, stream):
+        for token in ("allPaired", "callIds", "outIds", "calls", "outs",
+                      "LanguageModelToolCallPart", "LanguageModelToolResultPart",
+                      "LanguageModelTextPart", "[Tool Call ", "[Tool Output ("):
+            assert token in src, token
+        assert ("for (let idx" in src) or ("for(let idx" in src), "index loop"
+        assert "calls.map" in src and "outs.map" in src
+        assert "lastCallId" not in src
+        # existing T-GW-06 tokens survive
+        for token in ("function_call", "function_call_output", "countTokens",
+                      "Math.ceil("):
+            assert token in src, token
+    # idempotent
+    assert gw.patch_bundle(once) == once
+
+    node = shutil.which("node")
+    if node:
+        patched = tmp_path / "patched.js"
+        patched.write_text(once, encoding="utf-8")
+        r = subprocess.run([node, "--check", str(patched)],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+
+
+def test_responses_patch_parallel_tool_call_execution_node(tmp_path):
+    """T-EC-02b (EC-2, optional runtime check): execute the patched
+    processResponsesApi against a minimal gateway stub and prove parallel
+    paired calls coalesce, orphan/partial groups downgrade to text."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not on PATH")
+
+    once = gw.patch_bundle(FIXTURE)
+    responses_src = method_src(once, RESPONSES_SIG)
+
+    harness = """
+const captured = {};
+class ToolCallPart { constructor(callId, name, input) { this.callId = callId; this.name = name; this.input = input; this.kind = "ToolCallPart"; } }
+class ToolResultPart { constructor(callId, content) { this.callId = callId; this.content = content; this.kind = "ToolResultPart"; } }
+class TextPart { constructor(value) { this.value = value; this.kind = "TextPart"; } }
+const fakeModel = { id: "fake",
+  sendRequest: async (messages, opts) => { captured.messages = messages; captured.opts = opts;
+    return { stream: (async function*(){ yield new TextPart("ok"); })() }; },
+  countTokens: async () => 1 };
+const __VSC__ = {
+  LanguageModelChatMessage: { User: (content) => ({ role: "user", content }),
+                              Assistant: (content) => ({ role: "assistant", content }) },
+  LanguageModelToolCallPart: ToolCallPart,
+  LanguageModelToolResultPart: ToolResultPart,
+  LanguageModelTextPart: TextPart,
+  LanguageModelChatToolMode: { Auto: "auto", Required: "required" },
+  CancellationTokenSource: class { constructor() { this.token = { isCancellationRequested: false }; } dispose() {} },
+  lm: { selectChatModels: async () => [fakeModel] },
+};
+class HttpErr extends Error { constructor(status, message, type, code) { super(message); this.status = status; this.type = type; this.code = code; } }
+const __HTTP__ = HttpErr;
+const __UUID__ = { randomUUID: () => "00000000-0000-4000-8000-000000000000" };
+// the patcher emits the fixture's own minified aliases
+const fe = __VSC__, Wt = __HTTP__, Sc = __UUID__;
+const gw = {
+  redactPromptString: (s) => String(s),
+  flattenMessageContent: (c) => Array.isArray(c) ? c.map(p => p.text || p.value || "").join("\\n") : String(c ?? ""),
+  injectSystemPrompt: () => [],
+  resolveModel: () => "fake",
+  findModel: () => fakeModel,
+  runWithConcurrency: async (fn) => await fn(),
+  logRequest: () => {},
+  extractTextFromPart: () => "",
+  %METHOD%
+};
+const cases = %CASES%;
+const results = [];
+for (const input of cases) {
+  captured.messages = undefined;
+  await gw.processResponsesApi({ model: "fake", input });
+  results.push(captured.messages.map(m => ({
+    role: m.role,
+    content: Array.isArray(m.content)
+      ? m.content.map(p => ({ kind: p.kind, callId: p.callId, value: p.value }))
+      : m.content,
+  })));
+}
+console.log(JSON.stringify(results));
+"""
+    cases = [
+        # 1. parallel paired
+        [
+            {"type": "function_call", "call_id": "call_1", "name": "a",
+             "arguments": '{"x":1}'},
+            {"type": "function_call", "call_id": "call_2", "name": "b",
+             "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "out1"},
+            {"type": "function_call_output", "call_id": "call_2", "output": "out2"},
+        ],
+        # 2. orphan call + mismatched output
+        [
+            {"type": "function_call", "call_id": "call_9", "name": "z",
+             "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_other",
+             "output": "oops"},
+        ],
+        # 3. partial pair (two calls, one output)
+        [
+            {"type": "function_call", "call_id": "call_1", "name": "a",
+             "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_2", "name": "b",
+             "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "out1"},
+        ],
+        # 4. paired group, then a message, then a stray output
+        [
+            {"type": "function_call", "call_id": "call_1", "name": "a",
+             "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "out1"},
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "function_call_output", "call_id": "later", "output": "late"},
+        ],
+    ]
+    js = harness.replace("%METHOD%", responses_src)
+    js = js.replace("%CASES%", json.dumps(cases))
+    script = tmp_path / "run.js"
+    script.write_text(js, encoding="utf-8")
+    r = subprocess.run([node, str(script)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    results = json.loads(r.stdout)
+
+    # case 1: one Assistant with 2 ToolCallParts, then one User with 2 ToolResultParts
+    msgs = results[0]
+    assert [m["role"] for m in msgs] == ["assistant", "user"]
+    assert [p["kind"] for p in msgs[0]["content"]] == ["ToolCallPart", "ToolCallPart"]
+    assert [p["callId"] for p in msgs[0]["content"]] == ["call_1", "call_2"]
+    assert [p["kind"] for p in msgs[1]["content"]] == ["ToolResultPart", "ToolResultPart"]
+    assert [p["callId"] for p in msgs[1]["content"]] == ["call_1", "call_2"]
+
+    # case 2: downgraded call text + orphan output text; zero parts
+    msgs = results[1]
+    assert msgs[0]["role"] == "assistant" and isinstance(msgs[0]["content"], str)
+    assert "[Tool Call z(call_9)]: {}" in msgs[0]["content"]
+    assert msgs[1]["role"] == "user" and isinstance(msgs[1]["content"], str)
+    assert "[Tool Output (call_other)]: oops" in msgs[1]["content"]
+    assert not any(isinstance(m["content"], list) for m in msgs)
+
+    # case 3: both calls downgraded; trailing output falls back to text
+    msgs = results[2]
+    assert not any(isinstance(m["content"], list) for m in msgs)
+    calls = [m for m in msgs if m["role"] == "assistant"]
+    assert len(calls) == 2
+    assert "[Tool Call a(call_1)]" in calls[0]["content"]
+    assert "[Tool Call b(call_2)]" in calls[1]["content"]
+    outs = [m for m in msgs if m["role"] == "user"]
+    assert "[Tool Output (call_1)]: out1" in outs[0]["content"]
+
+    # case 4: pair coalesced, message preserved, stray output as text
+    msgs = results[3]
+    assert msgs[0]["role"] == "assistant" and isinstance(msgs[0]["content"], list)
+    assert [p["kind"] for p in msgs[0]["content"]] == ["ToolCallPart"]
+    assert msgs[1]["role"] == "user" and isinstance(msgs[1]["content"], list)
+    assert [p["kind"] for p in msgs[1]["content"]] == ["ToolResultPart"]
+    assert msgs[2]["role"] == "user" and msgs[2]["content"] == "hi"
+    assert msgs[3]["role"] == "user" and isinstance(msgs[3]["content"], str)
+    assert "[Tool Output (later)]: late" in msgs[3]["content"]

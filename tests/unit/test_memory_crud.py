@@ -364,6 +364,45 @@ def test_memory_search_rejects_invalid_tag_match(ctx, cfg, search_calls):
         mcp.call_memory_search(ctx, {"query": "x", "tag_match": "bogus"})
 
 
+def test_memory_search_enriches_registry_tags(ctx, cfg, registry, monkeypatch):
+    """T-EC-04 (EC-4): call_memory_search enriches rows via
+    _with_registry_provenance, so registry tags/session metadata surface when
+    the payload lacks them; payload tags still win over registry tags."""
+    registry._registry.upsert_session(cfg.machine_id, "sess-old", {
+        "origin": "live", "source_agent": "vscode-copilot", "host": "vscode",
+        "parser": "copilot-events", "parser_version": "1",
+    })
+    registry.link_memory("mem-1", cfg.machine_id, "sess-old", tags=["registrytag"])
+
+    def fake_search(store, repo, session_id, query, **kwargs):
+        return SimpleNamespace(
+            succeeded=True, matched_count=1, already_shown_count=0,
+            memories=[{"id": "mem-1", "memory": "hit", "score": 0.9,
+                       "metadata": {}}],
+        )
+
+    monkeypatch.setattr(swp, "local_search_memories", fake_search)
+    out = mcp.call_memory_search(ctx, {"query": "hit"})
+    assert out["count"] == 1
+    row = out["memories"][0]
+    assert row["id"] == "mem-1"
+    assert row["tags"] == ["registrytag"]
+    assert row["session_id"] == "sess-old"
+    assert row["host"] == "vscode"
+
+    # payload tags win over registry tags
+    def fake_search_payload(store, repo, session_id, query, **kwargs):
+        return SimpleNamespace(
+            succeeded=True, matched_count=1, already_shown_count=0,
+            memories=[{"id": "mem-1", "memory": "hit", "score": 0.9,
+                       "metadata": {"tags": ["payloadtag"]}}],
+        )
+
+    monkeypatch.setattr(swp, "local_search_memories", fake_search_payload)
+    out = mcp.call_memory_search(ctx, {"query": "hit"})
+    assert out["memories"][0]["tags"] == ["payloadtag"]
+
+
 def test_memory_row_and_sources_include_tags_and_verbatim(
     ctx, cfg, fake_memory, registry, monkeypatch
 ):

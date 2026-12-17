@@ -496,11 +496,16 @@ def _suppress_bedrock_test_connection(cfg: Config) -> None:
     credentials before the first real call, and it fails the whole build when the
     network is cold. Suppress it by default; ``llm.verify_connection: true`` keeps it.
     """
-    if cfg.llm.get("verify_connection") is True:
-        return
     try:
         from mem0.llms.aws_bedrock import AWSBedrockLLM  # noqa: PLC0415 - lazy by design
     except Exception:  # pragma: no cover - mem0 not importable in this env
+        return
+    # EC-3: save the original probe once so a later verify_connection=True
+    # build in the same process can restore it (the suppression is class-level).
+    if not hasattr(AWSBedrockLLM, "_orig_test_connection"):
+        AWSBedrockLLM._orig_test_connection = AWSBedrockLLM._test_connection  # type: ignore[attr-defined]
+    if cfg.llm.get("verify_connection") is True:
+        AWSBedrockLLM._test_connection = AWSBedrockLLM._orig_test_connection  # type: ignore[attr-defined]
         return
     if getattr(AWSBedrockLLM._test_connection, "_mem0_companion_suppressed", False):
         return

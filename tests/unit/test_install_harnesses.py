@@ -766,3 +766,54 @@ def test_install_ps1_upserts_instruction_files_per_harness():
     assert "$t.settings" in src and "$t.config" in src
     uns = (ROOT / "scripts" / "uninstall.ps1").read_text(encoding="utf-8")
     assert "remove-instruction" in uns
+
+
+def _ps1_function_body(src: str, name: str) -> str:
+    """Text of a top-level function, from its header to the next `function `."""
+    start = src.index(f"function {name}")
+    nxt = src.find("function ", start + len(f"function {name}"))
+    return src[start:nxt if nxt != -1 else len(src)]
+
+
+def test_install_ps1_passes_base_data_dir_and_preserves_vscode_host_under_all():
+    """T-EC-07 (EC-6): install.ps1 keeps host='vscode'/source_agent=$SourceAgent
+    for copilot-cli when vscode is also installed, and seeds sibling configs
+    with --base-data-dir. No new param(...) switches (TC-INS-07)."""
+    import shutil
+    import subprocess
+
+    src = (ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+
+    assert "function Get-HarnessHost" in src
+    host_body = _ps1_function_body(src, "Get-HarnessHost")
+    assert "'copilot-cli'" in host_body
+    assert "$Harnesses -contains 'vscode'" in host_body
+    assert "'vscode'" in host_body
+    assert "'copilot-cli'" in host_body  # alone-fallback branch
+
+    agent_body = _ps1_function_body(src, "Get-HarnessSourceAgent")
+    assert "$Harnesses -contains 'vscode'" in agent_body
+    assert "$SourceAgent" in agent_body
+    assert "'copilot-cli'" in agent_body  # alone-fallback branch
+
+    assert "host = (Get-HarnessHost $h)" in src
+    assert "source_agent = (Get-HarnessSourceAgent $h)" in src
+
+    # write-config invocation conditionally appends --base-data-dir $DataDir
+    wc_block = src.split("write-config", 1)[1].split("Invoke-AdapterJson", 1)[0]
+    assert "$dd -ne $DataDir" in wc_block or "$dd -ne $DataDir" in src
+    # the conditional and the flag must live in the same config-write region
+    region = src.split("# 4. Write config.json", 1)[1].split("# 5.", 1)[0]
+    assert "$dd -ne $DataDir" in region
+    assert "--base-data-dir" in region
+
+    # optional: still valid PowerShell when pwsh is available
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if pwsh:
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-Command",
+            "$errs=$null; [System.Management.Automation.Language.Parser]"
+            "::ParseFile('" + str(ROOT / "scripts" / "install.ps1") +
+            "',[ref]$null,[ref]$errs); if($errs.Count){$errs|ForEach-Object{Write-Host $_};exit 1}"],
+            capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, proc.stdout + proc.stderr

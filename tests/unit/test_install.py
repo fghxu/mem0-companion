@@ -305,3 +305,68 @@ def test_write_config_survives_corrupt_existing_file(tmp_path):
     assert json.loads((data / "config.json").read_text(encoding="utf-8")) == {
         "hook_coverage": "full"
     }
+
+
+def test_sibling_harness_inherits_base_stack_and_llm_without_stealing_host(tmp_path, capsys):
+    """T-EC-06 (EC-6): a brand-new sibling harness dir inherits the shared
+    stack_topology/llm/user_id from the primary data dir's config.json, but
+    never host/source_agent/machine_id/data_dir/registry_path or other keys.
+    Existing sibling customizations (nested subkeys) win over the base seed."""
+    base = tmp_path / "vscode-copilot-plugin"
+    sibling = tmp_path / "claude-code-plugin"
+    base.mkdir()
+    base_cfg = {
+        "host": "vscode",
+        "source_agent": "vscode-copilot",
+        "machine_id": "m1",
+        "user_id": "alice",
+        "data_dir": str(base),
+        "registry_path": str(base / "provenance.db"),
+        "stack_topology": {"collection": "c1", "port": 6333},
+        "llm": {"provider": "openai", "model": "base-model", "aws_region": "us-east-1"},
+        "top_k": 7,
+    }
+    (base / "config.json").write_text(json.dumps(base_cfg), encoding="utf-8")
+
+    params = json.dumps({"host": "claude-code", "source_agent": "claude-code"})
+    rc = install.main(["write-config", "--data-dir", str(sibling),
+                       "--base-data-dir", str(base), "--params", params])
+    capsys.readouterr()
+    assert rc == 0
+    cfg = json.loads((sibling / "config.json").read_text(encoding="utf-8"))
+    assert cfg["stack_topology"] == base_cfg["stack_topology"]
+    assert cfg["llm"] == base_cfg["llm"]
+    assert cfg["user_id"] == "alice"
+    assert cfg["host"] == "claude-code"
+    assert cfg["source_agent"] == "claude-code"
+    for forbidden in ("machine_id", "data_dir", "registry_path", "top_k"):
+        assert forbidden not in cfg
+
+    # sibling customization survives a re-run (nested subkey wins)
+    cfg["llm"]["model"] = "sibling-model"
+    (sibling / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    rc = install.main(["write-config", "--data-dir", str(sibling),
+                       "--base-data-dir", str(base), "--params", params])
+    capsys.readouterr()
+    assert rc == 0
+    cfg2 = json.loads((sibling / "config.json").read_text(encoding="utf-8"))
+    assert cfg2["llm"] == {"provider": "openai", "model": "sibling-model",
+                           "aws_region": "us-east-1"}
+    assert cfg2["stack_topology"] == base_cfg["stack_topology"]
+    assert cfg2["user_id"] == "alice"
+    assert cfg2["host"] == "claude-code"
+    assert cfg2["source_agent"] == "claude-code"
+    for forbidden in ("machine_id", "data_dir", "registry_path"):
+        assert forbidden not in cfg2
+
+    # direct API has the same merge semantics
+    r = install.write_config(sibling, {"host": "claude-code"}, base_data_dir=base)
+    assert r["status"] == "written"
+
+    # same resolved dir seeds nothing from itself
+    data = tmp_path / "solo"
+    r = install.write_config(data, {"hook_coverage": "full"}, base_data_dir=data)
+    assert r["status"] == "written"
+    assert json.loads(Path(r["path"]).read_text(encoding="utf-8")) == {
+        "hook_coverage": "full"
+    }

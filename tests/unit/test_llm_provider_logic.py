@@ -642,6 +642,36 @@ def test_llm_bed_02_verify_connection_true_keeps_the_probe(tmp_path, monkeypatch
     assert calls["tested"] == 1
 
 
+def test_llm_bed_03_verify_connection_restores_probe_after_suppression(tmp_path, monkeypatch):
+    """T-EC-03 (EC-3): a default build suppresses the probe, a later
+    verify_connection=True build in the SAME process restores the original
+    method, and a following default build suppresses it again."""
+    calls = _install_fake_mem0_bedrock(monkeypatch)
+    off = make_cfg(tmp_path, llm={"provider": "aws_bedrock", "model": "anthropic.x",
+                                  "aws_region": "us-east-1", "allow_cloud_egress": True})
+    on = make_cfg(tmp_path, llm={"provider": "aws_bedrock", "model": "anthropic.x",
+                                 "aws_region": "us-east-1", "verify_connection": True,
+                                 "allow_cloud_egress": True})
+
+    lp.build_llm(off)
+    assert calls["tested"] == 0  # suppressed by default
+
+    lp.build_llm(on)
+    assert calls["tested"] == 1  # restored: the original probe runs once
+
+    lp.build_llm(off)
+    assert calls["tested"] == 1  # suppressed again, no extra probe
+
+    lp.build_llm(on)
+    assert calls["tested"] == 2  # restored again
+
+    # The saved original must exist and must not be the suppression no-op.
+    from mem0.llms.aws_bedrock import AWSBedrockLLM
+    assert getattr(AWSBedrockLLM, "_orig_test_connection", None) is not None
+    assert not getattr(AWSBedrockLLM._orig_test_connection,
+                       "_mem0_companion_suppressed", False)
+
+
 # ------------------------------------------------------------------ LLM-3 (upstream mirror)
 
 

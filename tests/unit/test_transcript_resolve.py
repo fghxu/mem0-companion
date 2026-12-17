@@ -343,3 +343,39 @@ def test_transcript_kinds_include_claude_code_and_codex():
     assert {"session-state", "copilot-chat-transcript", "payload", "custom"} <= set(
         TRANSCRIPT_KINDS
     )
+
+
+def test_resolve_honors_explicit_home_for_claude_and_codex_without_env(
+    tmp_path, monkeypatch
+):
+    """T-EC-05 (EC-5): with CLAUDE_CONFIG_DIR / CODEX_HOME unset, the Claude
+    and Codex lookups must search under the explicit ``home=`` argument, not
+    the real user home. Env vars keep precedence when set."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    home = tmp_path / "home"
+    claude = _write(home / ".claude" / "projects" / "proj-a" / f"{SID}.jsonl")
+    codex = _write(home / ".codex" / "sessions" / "2026" / "12" / "16"
+                   / f"rollout-1-{SID}.jsonl")
+
+    ref = resolve(SID, None, home=home)
+    assert ref is not None
+    assert ref.kind == "claude-code"
+    assert ref.path == claude
+    assert ref.session_id == SID
+
+    claude.unlink()
+    ref2 = resolve(SID, None, home=home)
+    assert ref2 is not None
+    assert ref2.kind == "codex"
+    assert ref2.path == codex
+
+    # env vars still win over the explicit home
+    env_claude = tmp_path / "env-claude"
+    env_hit = _write(env_claude / "projects" / "proj-b" / f"{SID}.jsonl")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(env_claude))
+    ref3 = resolve(SID, None, home=home)
+    assert ref3 is not None
+    assert ref3.kind == "claude-code"
+    assert ref3.path == env_hit

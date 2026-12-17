@@ -81,8 +81,20 @@ function Get-HarnessSourceAgent($h) {
     switch ($h) {
         'claude-code' { 'claude-code' }
         'codex'       { 'codex' }
-        'copilot-cli' { 'copilot-cli' }
+        'copilot-cli' {
+            # EC-6: under -Harness all, copilot-cli shares the vscode data dir;
+            # keep the vscode identity so the dispatcher classifies correctly.
+            if ($Harnesses -contains 'vscode') { $SourceAgent } else { 'copilot-cli' }
+        }
         default       { $SourceAgent }
+    }
+}
+function Get-HarnessHost($h) {
+    switch ($h) {
+        'copilot-cli' {
+            if ($Harnesses -contains 'vscode') { 'vscode' } else { 'copilot-cli' }
+        }
+        default { $h }
     }
 }
 
@@ -275,9 +287,13 @@ foreach ($h in $Harnesses) {
     $entryFile = Write-JsonFile $serverEntry "mcp-entry-$h"
 
     # 4. Write config.json (per-harness data dir; identity-neutral, §10.4).
-    $params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory; source_agent = (Get-HarnessSourceAgent $h); host = $h }
+    $params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory; source_agent = (Get-HarnessSourceAgent $h); host = (Get-HarnessHost $h) }
     $paramsFile = Write-JsonFile $params "params-$h"
-    Invoke-AdapterJson @('-m','mem0_adapter.install','write-config','--data-dir',$dd,'--params-file',$paramsFile)
+    # EC-6: a sibling data dir inherits shared stack_topology/llm/user_id from the
+    # primary $DataDir config so a fresh claude-code/codex dir is fully configured.
+    $wcArgs = @('-m','mem0_adapter.install','write-config','--data-dir',$dd,'--params-file',$paramsFile)
+    if ($dd -ne $DataDir) { $wcArgs += @('--base-data-dir', $DataDir) }
+    Invoke-AdapterJson $wcArgs
 
     # 5. Hooks, per harness shape (DESIGN §10.2/§10.3). render-write resolves the
     #    hook interpreter and reports it.

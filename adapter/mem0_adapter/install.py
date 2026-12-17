@@ -970,25 +970,60 @@ def unregister_mcp(mcp_json_path: Path, server_name: str) -> dict:
 
 # ----------------------------------------------------------------- config write
 
+# EC-6: keys a brand-new sibling harness dir inherits from the primary data dir.
+SHARED_HARNESS_KEYS = ("stack_topology", "llm", "user_id")
 
-def write_config(data_dir: Path, params: dict) -> dict:
+
+def _seed_from_base_data_dir(data_dir: Path,
+                             base_data_dir: Path | str | None) -> dict[str, Any]:
+    """Inherit shared topology/LLM/identity keys from the primary data dir (EC-6).
+
+    Never copies host/source_agent/machine_id/data_dir/registry_path. Missing,
+    unreadable, non-dict, or same-dir config files yield {} (silent fallback).
+    """
+    if not base_data_dir:
+        return {}
+    try:
+        base = Path(base_data_dir)
+        if base.resolve() == Path(data_dir).resolve():
+            return {}
+        cfg_file = base / "config.json"
+        if not cfg_file.is_file():
+            return {}
+        raw = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    seed = {k: raw[k] for k in SHARED_HARNESS_KEYS if k in raw}
+    return json.loads(json.dumps(seed))  # deep copy; JSON-shaped values only
+
+
+def write_config(data_dir: Path, params: dict, *,
+                 base_data_dir: Path | str | None = None) -> dict:
     """Write ``<data_dir>\\config.json`` from install params (DESIGN §17 step 4).
 
     Existing keys are preserved and params win, so hand-added settings the installer
     knows nothing about (``stack_topology``, a tuned ``top_k``) survive a re-install
     instead of being silently reset.
+
+    EC-6: when ``base_data_dir`` names a *different* configured data dir, a
+    brand-new sibling harness inherits the shared ``SHARED_HARNESS_KEYS`` from
+    it (merge order: base seed -> existing sibling config -> params).
     """
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     path = data_dir / "config.json"
-    merged: dict = {}
+    merged: dict = _seed_from_base_data_dir(data_dir, base_data_dir)
     if path.exists():
         try:
             existing = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(existing, dict):
-                merged = existing
+                from mem0_adapter import config as _config  # lazy import
+
+                merged = _config._deep_merge(merged, existing)
         except (OSError, ValueError):
-            pass  # corrupt file: fall back to writing params only
+            pass  # corrupt file: fall back to base seed + params
     merged.update(params)
     path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {"status": "written", "path": str(path)}
@@ -1358,6 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("write-config")
     p.add_argument("--data-dir", required=True)
+    p.add_argument("--base-data-dir", default="")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--params"); g.add_argument("--params-file")
 
@@ -1610,7 +1646,9 @@ def main(argv: list[str] | None = None) -> int:
             cfg_path.write_text(remove_codex_mcp_server(text, args.name), encoding="utf-8")
             res = {"status": "removed", "path": str(cfg_path)}
     elif args.cmd == "write-config":
-        res = write_config(Path(args.data_dir), _json_arg(args.params, args.params_file))
+        res = write_config(Path(args.data_dir),
+                           _json_arg(args.params, args.params_file),
+                           base_data_dir=args.base_data_dir or None)
     elif args.cmd == "write-state":
         res = write_install_state(Path(args.data_dir), version=args.version,
                                   params=_json_arg(args.params, args.params_file))

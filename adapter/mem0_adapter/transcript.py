@@ -66,11 +66,16 @@ def _excluded_transcript(path) -> bool:
     return any(part in _EXCLUDED_TRANSCRIPT_PARTS or part == "subagents" for part in parts)
 
 
-def _claude_code_hit(session_id: str) -> str | None:
-    """``<CLAUDE_CONFIG_DIR|~/.claude>/projects/*/<sid>.jsonl`` (HP-3), newest wins."""
+def _claude_code_hit(session_id: str, *, home_s: str | None = None,
+                     platform: str | None = None) -> str | None:
+    """``<CLAUDE_CONFIG_DIR|~/.claude>/projects/*/<sid>.jsonl`` (HP-3), newest wins.
+
+    EC-5: with the env var unset, honor the caller's explicit home/platform
+    instead of the real user home.
+    """
     try:
         base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(
-            os.path.expanduser("~"), ".claude")
+            platforms._home(home_s, platform), ".claude")
         pattern = os.path.join(base, "projects", "*", f"{session_id}.jsonl")
         candidates = [p for p in _glob.glob(pattern) if not _excluded_transcript(p)]
     except (OSError, ValueError):
@@ -78,15 +83,19 @@ def _claude_code_hit(session_id: str) -> str | None:
     return _newest(candidates)
 
 
-def _codex_hit(session_id: str) -> str | None:
+def _codex_hit(session_id: str, *, home_s: str | None = None,
+               platform: str | None = None) -> str | None:
     """``<CODEX_HOME|~/.codex>/sessions/*/*/*/*<sid>*.jsonl`` (HP-3), newest wins.
 
     Real rollout files are ``rollout-<timestamp>-<uuid>.jsonl``, so the session id
     sits in the middle of the name — the glob must allow a prefix.
+
+    EC-5: with the env var unset, honor the caller's explicit home/platform
+    instead of the real user home.
     """
     try:
         base = os.environ.get("CODEX_HOME") or os.path.join(
-            os.path.expanduser("~"), ".codex")
+            platforms._home(home_s, platform), ".codex")
         pattern = os.path.join(base, "sessions", "*", "*", "*", f"*{session_id}*.jsonl")
         candidates = [p for p in _glob.glob(pattern) if not _excluded_transcript(p)]
     except (OSError, ValueError):
@@ -157,12 +166,12 @@ def resolve(
             return TranscriptRef(path=Path(hit), kind="custom", session_id=session_id)
 
     # 5. Claude Code projects (HP-3): after the Copilot steps, before giving up.
-    hit = _claude_code_hit(session_id)
+    hit = _claude_code_hit(session_id, home_s=home_s, platform=platform)
     if hit:
         return TranscriptRef(path=Path(hit), kind="claude-code", session_id=session_id)
 
     # 6. Codex rollouts (HP-3).
-    hit = _codex_hit(session_id)
+    hit = _codex_hit(session_id, home_s=home_s, platform=platform)
     if hit:
         return TranscriptRef(path=Path(hit), kind="codex", session_id=session_id)
 

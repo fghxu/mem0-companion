@@ -460,6 +460,58 @@ def test_codex_parser_existing_fixture_still_parses():
                         "I will cap it at five seconds."]
 
 
+def test_codex_parser_response_item_id_does_not_overwrite_session_meta_id(tmp_path):
+    """T-EC-01 (EC-1): session_meta.payload.id is authoritative; response_item
+    payload ids (msg_*/fc_*), envelope ids and later top-level ids never
+    overwrite it. Direct type="message" lines flatten block-list content, and
+    non-dict/null payloads must not raise."""
+    lines = [
+        {"type": "session_meta", "timestamp": "2026-12-16T09:00:00Z",
+         "payload": {"id": "019a2730-real-session-uuid", "cwd": "C:\\git\\proj",
+                     "originator": "codex_cli_rs"}},
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:05Z",
+         "payload": {"type": "message", "id": "msg_12345", "role": "user",
+                     "content": [{"type": "input_text", "text": "line one"},
+                                 {"type": "input_text", "text": "line two"}]}},
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:06Z",
+         "payload": {"type": "function_call", "id": "fc_67890", "name": "shell",
+                     "arguments": "{\"cmd\":\"ls\"}"}},
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:07Z",
+         "payload": {"type": "message", "id": "msg_99999", "role": "assistant",
+                     "content": [{"type": "output_text", "text": "answer"}]}},
+        {"type": "message", "timestamp": "2026-12-16T09:00:08Z",
+         "id": "top-after", "role": "user",
+         "content": [{"type": "input_text", "text": "direct one"},
+                     {"type": "input_text", "text": "direct two"}]},
+        {"type": "event_msg", "id": "evt_999",
+         "timestamp": "2026-12-16T09:00:09Z",
+         "payload": {"type": "token_count", "info": {}}},
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:10Z",
+         "payload": "oops"},
+        {"type": "response_item", "timestamp": "2026-12-16T09:00:11Z",
+         "payload": None},
+    ]
+    p = tmp_path / "rollout.jsonl"
+    p.write_text("\n".join(json.dumps(o) for o in lines) + "\n", encoding="utf-8")
+
+    parsed = _codex_parser().parse(p)  # must not raise on non-dict payloads
+    assert parsed.session_id == "019a2730-real-session-uuid"
+    assert parsed.session_start == "2026-12-16T09:00:00Z"
+    assert parsed.workspace_path == "C:\\git\\proj"
+
+    contents = [r.data["content"] for r in parsed.records
+                if r.kind in ("user", "assistant")]
+    assert contents == ["line one\nline two", "answer", "direct one\ndirect two"]
+    for c in contents:
+        assert "[{" not in c and "'type'" not in c
+
+    # non-dict payload lines remain as raw evidence
+    assert {"type": "response_item", "timestamp": "2026-12-16T09:00:10Z",
+            "payload": "oops"} in parsed.events
+    assert {"type": "response_item", "timestamp": "2026-12-16T09:00:11Z",
+            "payload": None} in parsed.events
+
+
 
 def test_claude_parser_captures_leaf_uuid_from_uuidless_last_prompt(tmp_path):
     """T-PAR-CC-03 / HP-4 (A3): a last-prompt line WITHOUT "uuid" still captures
