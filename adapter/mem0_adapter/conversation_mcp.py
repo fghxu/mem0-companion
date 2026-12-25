@@ -30,7 +30,7 @@ for _p in (_HERE.parent, _HERE.parent / "core"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from mem0_adapter import reopen  # module-level so tests can substitute it
+from mem0_adapter import categories, reopen  # module-level so tests can substitute it
 from mem0_adapter import tags as tags_mod
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -40,13 +40,7 @@ SERVER_VERSION = "0.1.0"
 # Mirrors memory_core.CODING_MEMORY_CATEGORIES. Spelled out because memory_core is
 # only importable once adapter/core is on sys.path (llm_provider gap G3), and the
 # tool schema must be importable without it.
-CATEGORIES: tuple[str, ...] = (
-    "project_knowledge",
-    "decisions_and_constraints",
-    "workflows",
-    "problems_and_fixes",
-    "results",
-)
+CATEGORIES: tuple[str, ...] = categories.USER_WRITABLE
 
 
 class ToolInputError(ValueError):
@@ -125,7 +119,11 @@ TOOL_DEFS: list[dict[str, Any]] = [
                 "query": {"type": "string", "minLength": 1, "maxLength": 2000},
                 "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
                 "scope": {"type": "string", "enum": ["global", "mine", "repo", "dir"]},
-                "category": {"type": "string"},
+                "category": {
+                    "type": "string",
+                    "enum": list(categories.SEARCHABLE),
+                    "description": "Allowed categories: " + ", ".join(categories.SEARCHABLE),
+                },
                 "run_id": {"type": "string"},
                 "tags": {
                     "type": "array",
@@ -386,6 +384,9 @@ def call_memory_search(ctx, arguments: Any, params: Any = None) -> dict[str, Any
     if scope in ("repo", "dir") and repo is None:
         # No client workspace -> narrowing is impossible; degrade, never guess.
         scope = "global"
+    from mem0_adapter import session_context
+
+    ref = session_context.resolve_active_session(ctx.cfg, cwd=cwd, meta=params)
     result = local_swap.local_search_memories(
         None, repo, None, query,
         top_k=top_k, category=category, scope=scope, run_id=run_id,
@@ -393,11 +394,35 @@ def call_memory_search(ctx, arguments: Any, params: Any = None) -> dict[str, Any
         operation="mcp-memory-search", cfg=ctx.cfg,
     )
     memories = getattr(result, "memories", None) or []
+    if memories and ref.source != "manual":
+        _record_pull(ctx, ref.session_id, cwd, memories)
     # EC-4: enrich via the registry like call_memory_list, so registry tags and
     # sibling session metadata surface when the payload lacks them.
     return {"query": query, "count": len(memories),
             "memories": [_memory_row(_with_registry_provenance(m, ctx), ctx)
                          for m in memories]}
+
+
+def _record_pull(ctx, session_id: str, cwd: str | None, memories: list[dict]) -> None:
+    """Record MCP pulls for Turn-2 unseen filtering; never fail the search."""
+    import memory_core
+
+    path = Path(ctx.cfg.data_dir) / "evidence.sqlite3"
+    if not path.exists():
+        return
+    store = None
+    try:
+        store = memory_core.EvidenceStore(path)
+        repo = store.repo_for_session(session_id, cwd)
+        store.mark_injected(session_id, repo.identity, memories)
+    except Exception:
+        pass
+    finally:
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
 
 
 def _memory_row(m: dict, ctx) -> dict[str, Any]:
@@ -424,6 +449,16 @@ def _memory_row(m: dict, ctx) -> dict[str, Any]:
         "session_start": meta.get("session_start"),
         "tags": list(meta.get("tags") or []),
         "verbatim": bool(meta.get("verbatim", False)),
+        "origin": meta.get("origin"),
+        "dream_kind": meta.get("dream_kind"),
+        "category": meta.get("category"),
+        "categories": list(meta.get("categories") or []) if meta.get("categories") is not None else None,
+        "first_seen_at": meta.get("first_seen_at"),
+        "last_seen_at": meta.get("last_seen_at"),
+        "encounter_count": meta.get("encounter_count"),
+        "epistemic_status": meta.get("epistemic_status"),
+        "dream_state": meta.get("dream_state"),
+        "scope_qualifier": meta.get("scope_qualifier"),
         **status,
     }
 
@@ -450,7 +485,12 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
     content = _require_str(args, "content")[:20000]
     category = _optional_str(args, "category")
     if category is not None and category not in CATEGORIES:
-        raise ToolInputError("Unknown memory category.")
+        if category in categories.RESERVED:
+            raise ToolInputError(
+                "Category 'synthesized_knowledge' is reserved for Dream. Allowed categories: "
+                + ", ".join(CATEGORIES)
+            )
+        raise ToolInputError("Unknown memory category. Allowed categories: " + ", ".join(CATEGORIES))
     raw_verbatim = args.get("verbatim")
     if raw_verbatim is not None and not isinstance(raw_verbatim, bool):
         raise ToolInputError("verbatim must be a boolean.")
@@ -496,6 +536,9 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
         "git_remote": getattr(repo, "identity", None) if repo else None,
         "branch": getattr(repo, "branch", None) if repo else None,
         "session_start": session_start,
+        "first_seen_at": session_start,
+        "last_seen_at": session_start,
+        "encounter_count": 1,
         "origin": "live",
         "machine": ctx.cfg.machine_id,
         "capture_version": capture.CAPTURE_VERSION,
@@ -639,12 +682,19 @@ def call_memory_list(ctx, arguments: Any) -> dict[str, Any]:
     limit = _optional_int(args, "limit", default=20, lo=1, hi=100)
     try:
         res = llm_provider.memory(ctx.cfg).get_all(
-            filters={"user_id": ctx.cfg.user_id}, top_k=limit)
+            filters={"user_id": ctx.cfg.user_id}, top_k=min(300, limit * 3))
     except Exception as exc:  # noqa: BLE001 - a provider failure is a result
         return {"status": "error", "retryable": True, "reason": str(exc),
                 "count": 0, "memories": []}
-    items = (res or {}).get("results") or []
-    rows = [_memory_row(_with_registry_provenance(m, ctx), ctx) for m in items]
+    items = [
+        item for item in (res or {}).get("results") or []
+        if not (item.get("metadata") or {}).get("archived")
+    ]
+    items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    rows = [
+        _memory_row(_with_registry_provenance(item, ctx), ctx)
+        for item in items[:limit]
+    ]
     return {"status": "ok", "count": len(rows), "memories": rows}
 
 
@@ -669,27 +719,41 @@ def call_memory_update(ctx, arguments: Any) -> dict[str, Any]:
         norm_tags = tags_mod.normalize_tags(raw_tags)
     redacted = llm_provider.redact_before_egress(
         [{"role": "user", "content": text}], ctx.cfg)[0]["content"]
+    from mem0_adapter import locks
+
     try:
-        res = llm_provider.memory(ctx.cfg).update(memory_id, text=redacted)
-    except Exception as exc:  # noqa: BLE001 - a provider failure is a result
-        return {"status": "error", "retryable": True, "reason": str(exc),
+        with locks.qdrant_write_lock(ctx.cfg, 5.0):
+            try:
+                res = llm_provider.memory(ctx.cfg).update(memory_id, text=redacted)
+            except Exception as exc:  # noqa: BLE001 - a provider failure is a result
+                return {"status": "error", "retryable": True, "reason": str(exc),
+                        "memory_id": memory_id}
+            out = {"status": "ok", "memory_id": memory_id,
+                   "memory": (res or {}).get("memory") or redacted}
+            if norm_tags is not None:
+                # RF-5: tags live in the registry (authoritative) and best-effort in the
+                # Qdrant payload. Neither may fail the text update that already succeeded.
+                try:
+                    ctx.registry.update_memory_tags(memory_id, norm_tags)
+                except Exception:  # noqa: BLE001 - provenance write is best-effort
+                    pass
+                try:
+                    import inspect
+
+                    patch = local_swap.set_memory_payload_fields
+                    supports_lock_held = "lock_held" in inspect.signature(patch).parameters
+                    if supports_lock_held:
+                        patch(ctx.cfg, memory_id, {"tags": norm_tags}, lock_held=True)
+                    else:
+                        # Legacy test doubles predate the lock_held keyword.
+                        patch(ctx.cfg, memory_id, {"tags": norm_tags})
+                except Exception:  # noqa: BLE001 - payload patch is best-effort
+                    pass
+                out["tags"] = norm_tags
+            return out
+    except locks.LockTimeout:
+        return {"status": "error", "retryable": True, "reason": "write-lock-timeout",
                 "memory_id": memory_id}
-    out = {"status": "ok", "memory_id": memory_id,
-           "memory": (res or {}).get("memory") or redacted}
-    if norm_tags is not None:
-        # RF-5: tags live in the registry (authoritative) and best-effort in the
-        # Qdrant payload. Neither may fail the text update that already succeeded.
-        try:
-            ctx.registry.update_memory_tags(memory_id, norm_tags)
-        except Exception:  # noqa: BLE001 - provenance write is best-effort
-            pass
-        try:
-            local_swap.set_memory_payload_fields(ctx.cfg, memory_id,
-                                                 {"tags": norm_tags})
-        except Exception:  # noqa: BLE001 - payload patch is best-effort
-            pass
-        out["tags"] = norm_tags
-    return out
 
 
 def call_memory_delete(ctx, arguments: Any) -> dict[str, Any]:
@@ -703,17 +767,30 @@ def call_memory_delete(ctx, arguments: Any) -> dict[str, Any]:
     args = _as_object(arguments)
     _reject_unknown(args, {"memory_id"})
     memory_id = _require_str(args, "memory_id")
+    from mem0_adapter import locks, orientation
+
     try:
-        llm_provider.memory(ctx.cfg).delete(memory_id)
-    except Exception as exc:  # noqa: BLE001 - a provider failure is a result
-        return {"status": "error", "retryable": True, "reason": str(exc),
+        with locks.qdrant_write_lock(ctx.cfg, 5.0):
+            try:
+                llm_provider.memory(ctx.cfg).delete(memory_id)
+            except Exception as exc:  # noqa: BLE001 - a provider failure is a result
+                return {"status": "error", "retryable": True, "reason": str(exc),
+                        "memory_id": memory_id}
+            try:
+                ctx.registry.tombstone(memory_id, reason="memory_delete")
+            except Exception as exc:  # noqa: BLE001 - the memory is gone either way
+                return {"status": "ok", "memory_id": memory_id,
+                        "tombstoned": False, "reason": f"tombstone failed: {exc}"}
+            if orientation.index_path(ctx.cfg).exists() and not orientation.rewrite_without(
+                ctx.cfg, {memory_id}, lock_held=True
+            ):
+                return {"status": "error", "retryable": True,
+                        "reason": "cascade-incomplete", "memory_id": memory_id,
+                        "deleted": True}
+            return {"status": "ok", "memory_id": memory_id, "tombstoned": True}
+    except locks.LockTimeout:
+        return {"status": "error", "retryable": True, "reason": "write-lock-timeout",
                 "memory_id": memory_id}
-    try:
-        ctx.registry.tombstone(memory_id, reason="memory_delete")
-    except Exception as exc:  # noqa: BLE001 - the memory is gone either way
-        return {"status": "ok", "memory_id": memory_id,
-                "tombstoned": False, "reason": f"tombstone failed: {exc}"}
-    return {"status": "ok", "memory_id": memory_id, "tombstoned": True}
 
 
 def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:

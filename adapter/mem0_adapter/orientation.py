@@ -226,25 +226,32 @@ def pop_post_compact_flag(store, session_id: str) -> bool:
     return True
 
 
-def rewrite_without(cfg, memory_ids: set[str]) -> bool:
+def rewrite_without(cfg, memory_ids: set[str], *, lock_held: bool = False) -> bool:
     from mem0_adapter import locks
 
     index = load_index(cfg)
     if index is None:
         return False
     removed = {str(value) for value in memory_ids}
+
+    def _rewrite() -> None:
+        for key in ("user_profile", "standing_constraints", "active_projects"):
+            index[key] = [
+                item for item in index.get(key) or []
+                if not (_citations(item) & removed)
+            ]
+        path = index_path(cfg)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+
     try:
-        with locks.qdrant_write_lock(cfg, 5.0):
-            for key in ("user_profile", "standing_constraints", "active_projects"):
-                index[key] = [
-                    item for item in index.get(key) or []
-                    if not (_citations(item) & removed)
-                ]
-            path = index_path(cfg)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_name(path.name + ".tmp")
-            temporary.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temporary, path)
+        if lock_held:
+            _rewrite()
+        else:
+            with locks.qdrant_write_lock(cfg, 5.0):
+                _rewrite()
         return True
     except (locks.LockTimeout, OSError, ValueError):
         return False

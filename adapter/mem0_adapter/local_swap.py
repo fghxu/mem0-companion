@@ -427,7 +427,9 @@ def local_search_memories(
 
         cfg = _config.load_config_safe()
 
-    if category is not None and category not in memory_core.CODING_MEMORY_CATEGORY_NAMES:
+    from mem0_adapter import categories
+
+    if category is not None and category not in categories.SEARCHABLE:
         raise ValueError(f"Unknown memory category: {category}")
 
     result_limit = min(max(top_k if top_k is not None else cfg.top_k, 1), 20)
@@ -451,18 +453,24 @@ def local_search_memories(
         # Retrieval: warm bridge when enabled (DESIGN §12.2), else the cold path
         # (§12.1). Both return the same memory-dict shape; over-fetch, then rank
         # (§5.5) -> same-session dedup -> take top_k.
+        fetch_limit = result_limit * 3
+        if category:
+            fetch_limit = min(100, result_limit * 10)
         if retrieval == "bridge_only":
             hits = _retrieve_hits(
-                cfg, query, filters, result_limit * 3, mode="bridge_only",
+                cfg, query, filters, fetch_limit, mode="bridge_only",
                 timeout=bridge_timeout,
             )
         else:
-            hits = _retrieve_hits(cfg, query, filters, result_limit * 3)
+            hits = _retrieve_hits(cfg, query, filters, fetch_limit)
         hits = _attach_reopen_status(cfg, hits)
         # v1 never writes categories -> category searches return empty (SPEC §8.6 gap).
         if category:
-            hits = [m for m in hits
-                    if category in ((m.get("metadata") or {}).get("categories") or [])]
+            hits = [
+                item for item in hits
+                if (item.get("metadata") or {}).get("category") == category
+                or category in ((item.get("metadata") or {}).get("categories") or [])
+            ]
         if norm_tags:
             wanted = set(norm_tags)
             if tag_match == "all":

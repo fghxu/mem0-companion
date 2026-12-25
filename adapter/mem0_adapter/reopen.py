@@ -59,6 +59,18 @@ def status_for(meta: dict, registry: Any = None) -> dict[str, Any]:
     CLI command, then an existing archive, then nothing.
     """
     meta = meta or {}
+    if str(meta.get("origin") or "").strip().lower() == "dream":
+        return {
+            "source_harness": "dream", "provenance_quality": "dream",
+            "reopen_kind": "none", "reopenable": False, "actionable": False,
+            "reopen_command": None, "terminal_cli_resume": None,
+            "terminal_cli_only": False, "ui_steps": [], "title": None,
+            "archive_path": None, "reopen_reason": "dream-artifact",
+            "agent_instruction": (
+                "This is synthesized knowledge. Call memory_sources with this memory id "
+                "to see the supporting chat sessions."
+            ),
+        }
     host = str(meta.get("host") or meta.get("source_harness") or "unknown").lower()
     sid = meta.get("session_id")
     quality = meta.get("provenance_quality") or ("metadata-only" if sid else "none")

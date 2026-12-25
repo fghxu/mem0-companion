@@ -146,7 +146,7 @@ def test_pi_50_memory_list_returns_provenance(ctx, cfg, fake_memory, registry):
     assert "reopen_kind" in row
     call = fake_memory.calls[0][1]
     assert call["filters"] == {"user_id": cfg.user_id}
-    assert call["top_k"] == 5
+    assert call["top_k"] == 15  # DRM-10.2: over-fetch min(300, limit * 3)
     assert "user_id" not in call             # mem0 2.x rejects a top-level entity kwarg
 
 

@@ -236,7 +236,7 @@ def test_tc_drm_15_search_records_retrievals_for_active_session(
     try:
         repo = store.repo_for_session(sid, cwd)
         rows = store.injected_memories(sid, repo.identity)
-        assert [r["memory_id"] for r in rows] == ["mem-pull-1"]
+        assert [r["id"] for r in rows] == ["mem-pull-1"]
     finally:
         store.close()
 
@@ -257,7 +257,7 @@ def test_tc_drm_15_search_records_retrievals_for_cwd_resolved_session(
     store = _store(mcp_cfg)
     try:
         rows = store.injected_memories(sid, store.repo_for_session(sid, cwd).identity)
-        assert [r["memory_id"] for r in rows] == ["mem-pull-hook"]
+        assert [r["id"] for r in rows] == ["mem-pull-hook"]
     finally:
         store.close()
 

@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN, steps 1-5 implemented and targeted tests green; step 6 next.
+- Phase 1A GREEN, steps 1-6 implemented and targeted tests green; step 7 next.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -31,6 +31,10 @@ Done
 - Phase 1A GREEN step 5: orientation index/rendering/budgets, post-compact flags, automatic recall and dispatcher precedence, delete propagation, and installer topic guidance.
 - Step 5 targeted tests passed; existing dispatcher/trigger/recall/install tests passed; pre-existing suite passed.
 - Orientation test corrections: pin fixtures now respect the 300-character validation limit; long index bullets use index data rather than invalid pins; fresh-header assertion uses the seeded generated_at date; missing make_cfg fixture and subprocess semicolon fixed; compact assertion checks the seeded Jenkins topic. No assertions were weakened.
+- MCP test correction: two pull-logging assertions now use the existing EvidenceStore.injected_memories `id` field instead of the nonexistent `memory_id` field. Production behavior was not changed for this correction.
+- Existing test_memory_crud.py::test_pi_50_memory_list_returns_provenance now expects top_k=15 for limit=5 because DRM-10.2 explicitly requires over-fetch min(300, limit*3). The production payload-helper call remains compatible with legacy doubles that lack lock_held.
+- Phase 1A GREEN step 6: MCP categories and validation, pull logging, lifecycle metadata/rows, Dream reopen branch, memory_list filtering/sorting, write locks and delete-time index rewrite.
+- Step 6 targeted tests and existing MCP/CRUD/reopen suites passed; full pre-existing suite passed.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.
