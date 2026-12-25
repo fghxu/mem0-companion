@@ -150,8 +150,8 @@ Each gap below was verified against `mem0-companion-online` at `4e05bb9` and, wh
    - The `sessions.origin` CHECK constraint and all other DDL stay unchanged.
 6. DRM-0.6 A cross-process lock module `mem0_adapter/locks.py` MUST implement exclusive file locks with the standard library only (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX). The OS releases a lock when its holder dies. Lock files live in `<shared_dir>/locks/`.
 7. DRM-0.7 Every code path that modifies or deletes an existing Qdrant point MUST hold `<shared_dir>/locks/qdrant-write.lock` for its whole read-modify-write. That covers:
-   - capture reinforcement and recall-observed refresh;
 
+   - capture reinforcement and recall-observed refresh;
    - the legacy dedupe merge band's `mem.update` and `mem.delete` pair (`dedupe.py:127-147`), with no other change to dedupe semantics;
    - MCP `memory_update`, including the tag patch;
    - MCP `memory_delete`, including its cascade;
@@ -316,7 +316,7 @@ It MUST NOT carry `session_id`, `run_id`, `agent_id`, `actor_id` or `role`.
 2. DRM-4.2 The verdict MUST be UNVERIFIABLE, without an LLM call, when:
    - the memory has no capture span (legacy rows, message-only sessions, `memory_add`);
    - the archive file is missing or shorter than `capture_cursor_end`;
-   - the SHA-256 of archive bytes `[capture_cursor_start, capture_cursor_end)` differs from `capture_span_sha256`, or the stored hash is `NULL`. A transcript rotation leaves an older generation's bytes at those offsets, the archive cursor alone cannot detect that; 
+   - the SHA-256 of archive bytes `[capture_cursor_start, capture_cursor_end)` differs from `capture_span_sha256`, or the stored hash is `NULL`. A transcript rotation leaves an older generation's bytes at those offsets, and the archive cursor alone cannot detect that; 
    - parsing yields no messages for the window.
 
 Legacy memories without a span MAY be located by text similarity over the whole session. If the best window's similarity is below 0.80, the verdict stays UNVERIFIABLE.
@@ -1059,7 +1059,7 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
     - `memory_add(category="personal_profile")` succeeds.
     - `memory_add(category="synthesized_knowledge")` raises `ToolInputError`.
     - `memory_search(category="synthesized_knowledge")` is accepted.
-26. TC-DRM-26 (DRM-7.10, DRM-11.4). `status` reports `auto_recall: inactive (warm-bridge=false)` and the ledger summary.
+26. TC-DRM-26 (DRM-7.10, DRM-11.4). `status` reports `auto_recall: inactive (warm_bridge=false)` and the ledger summary.
 
 ### 8.2 Phase 1B tests
 
@@ -1074,7 +1074,7 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
    - With `llm_smart.base_config` pointing at a different stack template, the smart tier uses that template's endpoint.
    - A stack with no resolvable endpoint fails with `llm-config`.
 3. TC-DRM-29 (DRM-1.7).
-   - A fake server that rejects tool_choice causes a fallback to the next rung, and the run remembers it.
+   - A fake server that rejects `tool_choice` causes a fallback to the next rung, and the run remembers it.
    - With `reasoning=true`, no `temperature` and no forced tool choice are sent.
 4. TC-DRM-30 (DRM-1.9). With a recording fake LLM, Stage 2B and 7A calls use the fast tier, and Stages 2C, 3, 4, 5, 6 and 7B use the smart tier.
 5. TC-DRM-31 (DRM-4.1). For a session captured in three flushes, re-parsing the second flush's span reproduces exactly the normalized messages that capture saw.
