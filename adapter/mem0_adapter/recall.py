@@ -153,6 +153,23 @@ def build_qdrant_filter(filters: dict) -> dict | None:
     return out
 
 
+def with_exclusions(
+    flt: dict | None, *, exclude_archived: bool = True,
+    exclude_origins: tuple[str, ...] = (),
+) -> dict | None:
+    """Append lifecycle exclusions without mutating the caller's filter."""
+    extra = []
+    if exclude_archived:
+        extra.append({"key": "archived", "match": {"value": True}})
+    for origin in exclude_origins:
+        extra.append({"key": "origin", "match": {"value": origin}})
+    if not extra:
+        return flt
+    out = dict(flt or {})
+    out["must_not"] = list(out.get("must_not") or []) + extra
+    return out
+
+
 # ----------------------------------------------------------------- scoring port
 
 
@@ -203,7 +220,10 @@ def score_and_rank(semantic_results: list[dict], *, bm25_scores: dict[str, float
         mid = str(mem_id)
         raw_combined = semantic_score + bm25_scores.get(mid, 0.0) + entity_boosts.get(mid, 0.0)
         combined = min(raw_combined / max_possible, 1.0)
-        scored.append({"id": mid, "score": combined, "payload": result.get("payload")})
+        scored.append({
+            "id": mid, "score": combined, "semantic": semantic_score,
+            "payload": result.get("payload"),
+        })
 
     scored.sort(key=lambda x: x["score"], reverse=True)
     return scored[:top_k]
@@ -212,17 +232,25 @@ def score_and_rank(semantic_results: list[dict], *, bm25_scores: dict[str, float
 # ----------------------------------------------------------------- §5.5 ranking
 
 
-def _age_days(meta: dict, created_at: str | None) -> float:
-    raw = meta.get("session_start") or created_at
+def _parse_iso(raw) -> datetime | None:
     if not raw:
-        return 3650.0
+        return None
     try:
         when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
+    except (TypeError, ValueError):
+        return None
+    return when.replace(tzinfo=timezone.utc) if when.tzinfo is None else when
+
+
+def _age_days(meta: dict, created_at: str | None) -> float:
+    best = None
+    for raw in (meta.get("last_seen_at"), meta.get("session_start") or created_at):
+        when = _parse_iso(raw)
+        if when is not None and (best is None or when > best):
+            best = when
+    if best is None:
         return 3650.0
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max(0.0, (datetime.now(timezone.utc) - when).total_seconds() / 86400.0)
+    return max(0.0, (datetime.now(timezone.utc) - best).total_seconds() / 86400.0)
 
 
 def rank(
@@ -263,7 +291,19 @@ def rank(
         mem_tags = set(tags_mod.normalize_tags(meta.get("tags")))
         ht_bonus = min(0.24, 0.12 * len(mem_tags & explicit_ht))
         kw_bonus = min(0.12, 0.05 * len(mem_tags & query_words))
-        scored.append((min(1.0, base + ht_bonus + kw_bonus), m))
+        try:
+            count = int(meta.get("encounter_count") or 1)
+        except (TypeError, ValueError):
+            count = 1
+        recurrence = min(0.06, 0.02 * math.log2(count)) if count >= 2 else 0.0
+        try:
+            decay = min(1.0, max(0.40, float(meta.get("decay_factor") or 1.0)))
+        except (TypeError, ValueError):
+            decay = 1.0
+        status = meta.get("epistemic_status")
+        weight = 0.95 if status == "inferred" else 0.97 if status == "unverifiable" else 1.0
+        final = min(1.0, (base + ht_bonus + kw_bonus + recurrence) * decay * weight)
+        scored.append((final, m))
     scored.sort(key=lambda t: t[0], reverse=True)
     return [m for _, m in scored]
 
@@ -356,14 +396,17 @@ def _recall_footer(full_id: str | None, command, archive, reason,
     return ""
 
 
-def format_recall(memories: list[dict], cfg) -> str:
+def format_recall(memories: list[dict], cfg, *, budget=None) -> str:
     """Render the §6.2 contract within ``max_context_chars`` (footer included).
 
     The footer describes the memory that supplied ``full_id`` — never mix a
     session id from one memory with another's host/command/archive, and never
     fabricate a resume command (DESIGN §6.1).
     """
-    budget = min(max(getattr(cfg, "max_context_chars", 4000), 1000), 10000)
+    budget = (
+        min(max(getattr(cfg, "max_context_chars", 4000), 1000), 10000)
+        if budget is None else max(0, int(budget))
+    )
     if not memories:
         return ""
     full_id: str | None = None
@@ -387,14 +430,42 @@ def format_recall(memories: list[dict], cfg) -> str:
         # RF-12: render tags inline on the bullet.
         tag_list = tags_mod.normalize_tags(meta.get("tags"))
         tag_suffix = f" [tags: {' '.join('#' + t for t in tag_list)}]" if tag_list else ""
-        bullet = f"• {text}{tag_suffix}"
+        qualifier = meta.get("scope_qualifier")
+        prefix = f"CONFLICT [{qualifier}]: " if qualifier else ""
+        bullet = f"• {prefix}{text}{tag_suffix}"
+        if meta.get("origin") == "dream":
+            count = int(meta.get("source_memory_count") or 0)
+            sessions = int(meta.get("source_session_count") or 0)
+            first = str(meta.get("first_seen_at") or "")[:10] or "unknown"
+            last = str(meta.get("last_seen_at") or "")[:10] or "unknown"
+            header = (
+                f"[synthesized_knowledge · {meta.get('dream_kind') or 'unknown'} · "
+                f"{count} memories / {sessions} sessions · first {first} · last {last} · "
+                f"id={m.get('id')}]"
+            )
+            new_lines = [header, bullet]
+            tentative = "\n".join([RECALL_HEADING, *body_lines, *new_lines])
+            if len(tentative) > budget:
+                break
+            body_lines.extend(new_lines)
+            prev_sid = None
+            continue
         # RF-15 grouping: consecutive memories from the same session share one
         # header line; the header is emitted only above the first of the run.
         if sid and sid == prev_sid:
             new_lines = [bullet]
         else:
+            try:
+                encounters = int(meta.get("encounter_count") or 1)
+            except (TypeError, ValueError):
+                encounters = 1
+            encounter_suffix = ""
+            if encounters >= 2:
+                first = str(meta.get("first_seen_at") or "")[:10] or "unknown"
+                last = str(meta.get("last_seen_at") or "")[:10] or "unknown"
+                encounter_suffix = f" · seen {encounters}x · first {first} · last {last}"
             header = (f"  [session {short} · {date} · {host} · {workspace} · project {project}"
-                      f"{f' · “{title}”' if title else ''}]")
+                      f"{f' · “{title}”' if title else ''}{encounter_suffix}]")
             new_lines = [header, bullet]
         tentative = "\n".join([RECALL_HEADING, *body_lines, *new_lines])
         if full_id is None and sid:
@@ -489,6 +560,7 @@ class Searcher:
             "created_at": payload.get("created_at"),
             "updated_at": payload.get("updated_at"),
             "score": scored["score"],
+            "semantic_score": scored.get("semantic", scored["score"]),
         }
         for key in _PROMOTED_KEYS:
             if key in payload:
@@ -499,8 +571,10 @@ class Searcher:
             mem["metadata"] = extra
         return mem
 
-    def search(self, query: str, *, filters: dict, limit: int,
-               threshold: float = 0.1) -> list[dict]:
+    def search(
+        self, query: str, *, filters: dict, limit: int, threshold: float = 0.1,
+        exclude_archived: bool = True,
+    ) -> list[dict]:
         """Hybrid retrieval mirroring ``Memory._search_vector_store``.
 
         Returns memory dicts (id/memory/score/metadata/...), already threshold-gated and
@@ -509,7 +583,9 @@ class Searcher:
         deadline = time.monotonic() + self.timeout
         try:
             self._load_models()
-            flt = build_qdrant_filter(filters)
+            flt = with_exclusions(
+                build_qdrant_filter(filters), exclude_archived=exclude_archived
+            )
             internal = max(limit * 4, 60)
             dense_vec = self._embed_dense(query)
             sem = self._rest(
@@ -540,8 +616,10 @@ class Searcher:
         except Exception:
             return []
 
-    def search_similar(self, text: str, *, filters: dict, limit: int,
-                       threshold: float = 0.0) -> list[dict]:
+    def search_similar(
+        self, text: str, *, filters: dict, limit: int, threshold: float = 0.0,
+        exclude_archived: bool = True, exclude_origins: tuple[str, ...] = (),
+    ) -> list[dict]:
         """Dense-cosine neighbours of ``text`` (DESIGN §13 dedupe scan).
 
         Unlike :meth:`search`, the score is the raw **cosine** similarity (no BM25 blend),
@@ -551,7 +629,10 @@ class Searcher:
         deadline = time.monotonic() + self.timeout
         try:
             self._load_models()
-            flt = build_qdrant_filter(filters)
+            flt = with_exclusions(
+                build_qdrant_filter(filters), exclude_archived=exclude_archived,
+                exclude_origins=exclude_origins,
+            )
             sem = self._rest(
                 {"vector": self._embed_dense(text), "filter": flt,
                  "limit": max(limit, 1), "with_payload": True},

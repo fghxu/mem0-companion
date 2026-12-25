@@ -211,16 +211,9 @@ def _build_search_filters(user: str, repo: Any, *, scope: str, run_id: str | Non
 
 
 def _age_days(meta: dict, created_at: str | None) -> float:
-    raw = meta.get("session_start") or created_at
-    if not raw:
-        return 3650.0
-    try:
-        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
-        return 3650.0
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max(0.0, (datetime.now(timezone.utc) - when).total_seconds() / 86400.0)
+    from mem0_adapter import recall
+
+    return recall._age_days(meta, created_at)
 
 
 def _rank(memories: list[dict], *, current_project: str | None) -> list[dict]:
@@ -288,7 +281,10 @@ def _dup_marked_ids(cfg) -> set[str]:
         return set()
 
 
-def _retrieve_hits(cfg, query: str, filters: dict, limit: int) -> list[dict]:
+def _retrieve_hits(
+    cfg, query: str, filters: dict, limit: int, *, mode: str = "auto",
+    timeout: float | None = None,
+) -> list[dict]:
     """Warm-bridge-first retrieval with cold-path fallback (DESIGN §12.2).
 
     When ``warm_bridge`` is off, this is exactly the cold path. When on, we try the
@@ -298,20 +294,45 @@ def _retrieve_hits(cfg, query: str, filters: dict, limit: int) -> list[dict]:
     """
     from mem0_adapter import bridge
 
+    if mode == "bridge_only":
+        if not cfg.warm_bridge:
+            return []
+        if not bridge.bridge_alive_fast(cfg):
+            bridge.spawn_bridge_async(cfg)
+            return []
+        return bridge.bridge_search(
+            cfg, query, filters=filters, limit=limit, threshold=0.1,
+            timeout=0.12 if timeout is None else timeout,
+        ) or []
+
     if not cfg.warm_bridge:
         return searcher(cfg).search(query, filters=filters, limit=limit, threshold=0.1)
 
-    if not bridge.ensure_bridge(cfg):
+    wait = float(getattr(cfg, "bridge_spawn_wait_seconds", 4.0))
+    if wait > 0:
+        if not bridge.ensure_bridge(cfg):
+            bridge.spawn_bridge_async(cfg)
+            if cfg.bridge_fallback:
+                return searcher(cfg).search(
+                    query, filters=filters, limit=limit, threshold=0.1
+                )
+            return []
+    elif not bridge.bridge_alive_fast(cfg):
+        bridge.spawn_bridge_async(cfg)
         if cfg.bridge_fallback:
             return searcher(cfg).search(query, filters=filters, limit=limit, threshold=0.1)
         return []
 
-    hits = bridge.bridge_search(cfg, query, filters=filters, limit=limit, threshold=0.1)
-    if hits is None:
-        if cfg.bridge_fallback:
-            return searcher(cfg).search(query, filters=filters, limit=limit, threshold=0.1)
+    budget = float(getattr(cfg, "bridge_search_timeout_ms", 1500)) / 1000.0
+    started = time.monotonic()
+    hits = bridge.bridge_search(
+        cfg, query, filters=filters, limit=limit, threshold=0.1, timeout=budget
+    )
+    if hits is not None:
+        return hits
+    if time.monotonic() - started >= budget or not cfg.bridge_fallback:
         return []
-    return hits
+    return searcher(cfg).search(query, filters=filters, limit=limit, threshold=0.1)
 
 
 def _attach_reopen_status(cfg: Any, hits: list[dict]) -> list[dict]:
@@ -391,6 +412,9 @@ def local_search_memories(
     operation: str = "search",
     timeout: float = 5,
     cfg: Any = None,
+    retrieval: str = "auto",
+    bridge_timeout: float | None = None,
+    min_semantic: float | None = None,
 ) -> Any:
     import memory_core
     from mem0_adapter import recall
@@ -427,7 +451,13 @@ def local_search_memories(
         # Retrieval: warm bridge when enabled (DESIGN §12.2), else the cold path
         # (§12.1). Both return the same memory-dict shape; over-fetch, then rank
         # (§5.5) -> same-session dedup -> take top_k.
-        hits = _retrieve_hits(cfg, query, filters, result_limit * 3)
+        if retrieval == "bridge_only":
+            hits = _retrieve_hits(
+                cfg, query, filters, result_limit * 3, mode="bridge_only",
+                timeout=bridge_timeout,
+            )
+        else:
+            hits = _retrieve_hits(cfg, query, filters, result_limit * 3)
         hits = _attach_reopen_status(cfg, hits)
         # v1 never writes categories -> category searches return empty (SPEC §8.6 gap).
         if category:
@@ -453,6 +483,12 @@ def local_search_memories(
             query=query,
             query_tags=tags_mod.extract_hashtags(query),
         )
+        if min_semantic is not None:
+            ranked = [
+                item for item in ranked
+                if float(item.get("semantic_score", item.get("score", 0.0)) or 0.0)
+                >= min_semantic
+            ]
         ranked = recall.dedupe_same_session(
             ranked,
             max_per_session=getattr(cfg, "max_per_session", 2),

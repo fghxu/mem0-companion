@@ -155,7 +155,17 @@ def search_payload(searcher, body: dict) -> list[dict]:
     filters = body.get("filters") or {}
     limit = int(body.get("limit") or 10)
     threshold = float(body.get("threshold") or 0.1)
-    return searcher.search(query, filters=filters, limit=limit, threshold=threshold)
+    exclude_archived = bool(body.get("exclude_archived", True))
+    if not exclude_archived:
+        return searcher.search(
+            query, filters=filters, limit=limit, threshold=threshold,
+            exclude_archived=False,
+        )
+    results = searcher.search(query, filters=filters, limit=limit, threshold=threshold)
+    return [
+        {**item, "semantic_score": item.get("semantic_score", item.get("score"))}
+        for item in results
+    ]
 
 
 # ----------------------------------------------------------------- HTTP handler
@@ -192,7 +202,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
-            results = search_payload(srv.searcher, body)
+            with srv.search_lock:
+                results = search_payload(srv.searcher, body)
             self._send(200, {"results": results})
         except ValueError as exc:
             self._send(400, {"ok": False, "error": str(exc)})
@@ -206,6 +217,7 @@ class BridgeServer(ThreadingHTTPServer):
 
     def __init__(self, addr, searcher, *, idle_minutes: float):
         self.searcher = searcher
+        self.search_lock = threading.Lock()
         self.started_monotonic = time.monotonic()
         self.last_activity = self.started_monotonic
         self.idle_seconds = max(1.0, idle_minutes * 60)
@@ -235,12 +247,16 @@ def bridge_health(cfg, *, timeout: float = 0.5) -> dict | None:
         return None
 
 
-def bridge_search(cfg, query: str, *, filters: dict, limit: int,
-                  threshold: float = 0.1, timeout: float = 5.0) -> list[dict] | None:
+def bridge_search(
+    cfg, query: str, *, filters: dict, limit: int, threshold: float = 0.1,
+    timeout: float = 5.0, exclude_archived: bool = True,
+) -> list[dict] | None:
     """POST /search. Returns the memory list, or None on any transport/HTTP failure
     (caller then falls back to the cold path)."""
-    payload = json.dumps({"query": query, "filters": filters, "limit": limit,
-                          "threshold": threshold}).encode()
+    payload = json.dumps({
+        "query": query, "filters": filters, "limit": limit, "threshold": threshold,
+        "exclude_archived": exclude_archived,
+    }).encode()
     req = urlrequest.Request(_url(cfg, "/search"), data=payload,
                              headers={"Content-Type": "application/json"}, method="POST")
     try:
@@ -271,6 +287,36 @@ def spawn_bridge(cfg) -> bool:
         return True
     except OSError:
         return False
+
+
+def bridge_alive_fast(cfg, *, now: float | None = None) -> bool:
+    """Check the local lock and pid without making a network request."""
+    now = time.time() if now is None else now
+    path = lock_path(cfg)
+    try:
+        stat = path.stat()
+        pid = int(path.read_text(encoding="utf-8").strip() or "0")
+    except (OSError, ValueError):
+        return False
+    return pid > 0 and now - stat.st_mtime < 3 and _pid_alive(pid)
+
+
+def spawn_bridge_async(cfg) -> bool:
+    """Start at most one detached spawn attempt every 30 seconds per data dir."""
+    stamp = Path(cfg.data_dir) / "bridge.spawn"
+    now = time.time()
+    try:
+        previous = float(stamp.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        previous = 0.0
+    if now - previous < 30:
+        return False
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(repr(now), encoding="utf-8")
+    except OSError:
+        return False
+    return spawn_bridge(cfg)
 
 
 def ensure_bridge(cfg) -> bool:
@@ -304,8 +350,12 @@ def serve(cfg, *, searcher=None) -> int:
         _log_to(cfg, f"model warm failed: {exc}")
 
     idle_minutes = float(cfg.bridge_idle_minutes or DEFAULT_IDLE_MINUTES)
-    httpd = BridgeServer(("127.0.0.1", int(cfg.bridge_port)), searcher,
-                         idle_minutes=idle_minutes)
+    try:
+        httpd = BridgeServer(("127.0.0.1", int(cfg.bridge_port)), searcher,
+                             idle_minutes=idle_minutes)
+    except BaseException:
+        release_lock(cfg)
+        raise
     _log_to(cfg, f"serving on 127.0.0.1:{cfg.bridge_port} idle={idle_minutes}m pid={os.getpid()}")
 
     stop = threading.Event()

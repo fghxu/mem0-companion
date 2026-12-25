@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN, steps 1-2 implemented and targeted tests green; step 3 next.
+- Phase 1A GREEN, steps 1-3 implemented and targeted tests green; step 4 next.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -23,6 +23,8 @@ Done
 - Phase 1A GREEN steps 1-2: config defaults/validation, ledger, locks, payload_ops, qdrant_rest, categories/entities, provenance capture spans and capture metadata stamping.
 - Targeted foundation tests: 70 passed.
 - Pre-existing suite: only the known flaky test_mcp_audit.py::test_two_writers_no_interleaving failed once and passed alone; no production change made for it.
+- Phase 1A GREEN step 3: archived/origin exclusions, semantic_score, lifecycle ranking, recall badges/budget, bridge liveness/rate limiting/search serialization, retrieval budgets and bridge_only retrieval.
+- Step 3 targeted tests: 42 passed; existing recall/bridge/local_swap/dedupe/scoping tests passed; pre-existing suite passed.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.
