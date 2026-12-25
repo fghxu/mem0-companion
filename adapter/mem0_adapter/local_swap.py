@@ -181,18 +181,16 @@ def payload_for_memory(cfg, memory_id: str) -> dict | None:
     return meta
 
 
-def set_memory_payload_fields(cfg, memory_id: str, fields: dict) -> bool:
-    """Best-effort Qdrant payload patch for one memory (RF-5, TDD §0 item 5).
+def set_memory_payload_fields(
+    cfg, memory_id: str, fields: dict, *, lock_held: bool = False
+) -> bool:
+    """Best-effort CAS payload patch; never raises into a text update."""
+    from mem0_adapter import payload_ops
 
-    Writes ``fields`` directly onto the stored payload (bypassing mem0's text
-    update path). Returns True on success, False on any failure — never raises,
-    so a test double or an unsupported vector store cannot fail a text update.
-    """
-    try:
-        memory(cfg).vector_store.update(vector_id=memory_id, payload=dict(fields))
-        return True
-    except Exception:  # noqa: BLE001 - payload patch is always best-effort
-        return False
+    result = payload_ops.patch_payload(
+        cfg, memory_id, fields, lock_held=lock_held
+    )
+    return result.status == "ok"
 
 
 # ---------------------------------------------------------------- §5.4 filter builder
@@ -654,8 +652,11 @@ def _local_forget_repo(repo: Any, *, include_project_memory: bool = False) -> di
         mem = memory(cfg)
         found = mem.search("", filters=filters, top_k=200)
         ids = [m.get("id") for m in found.get("results", []) if m.get("id")]
-        for mid in ids:
-            mem.delete(mid)
+        from mem0_adapter import locks
+
+        with locks.qdrant_write_lock(cfg, 5.0):
+            for mid in ids:
+                mem.delete(mid)
         try:
             from mem0_adapter.provenance import open_registry
 

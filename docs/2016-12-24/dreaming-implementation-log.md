@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN, step 1.
+- Phase 1A GREEN, steps 1-2 implemented and targeted tests green; step 3 next.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -20,6 +20,9 @@ Done
 - Phase 1A RED tests and shared doubles are complete.
 - TC-DRM-01..26 have initial coverage in the Phase 1A test files.
 - The MCP fixture now satisfies existing registry validation without relaxing it.
+- Phase 1A GREEN steps 1-2: config defaults/validation, ledger, locks, payload_ops, qdrant_rest, categories/entities, provenance capture spans and capture metadata stamping.
+- Targeted foundation tests: 70 passed.
+- Pre-existing suite: only the known flaky test_mcp_audit.py::test_two_writers_no_interleaving failed once and passed alone; no production change made for it.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.
@@ -33,6 +36,7 @@ Decisions
 Deviations
 - The overnight document names C:\git\github\mem0-companion-online; the active repository is C:\git\mem0-companion.
 - The requested test-only parser_version correction was committed separately before GREEN work.
+- tests/unit/test_config.py::test_cfg_01_defaults now includes the spec-required exclude.memory_tool_results=True key; the old exact dictionary contradicted SPEC 6.2.
 
 Open items
 - Calibrate min_dense_cosine on evaluation scenario S15; no dataset is available.

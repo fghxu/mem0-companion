@@ -11,6 +11,7 @@ module never imports the networked vendored core at import time.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 import time
@@ -170,6 +171,11 @@ def resolve_transcript(cfg, session_id: str, hook_input: dict | None,
 
 
 def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -> dict[str, Any]:
+    start = (
+        getattr(parsed, "session_start", None)
+        or row.get("session_start")
+        or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    )
     md: dict[str, Any] = {
         "source_agent": row.get("source_agent") or live_source_agent(cfg),
         "host": resolve_host(cfg, parsed),
@@ -180,7 +186,10 @@ def build_metadata(cfg, repo, row: dict, parsed, event_range: tuple[int, int]) -
         "git_remote": getattr(repo, "identity", None) if repo else None,
         "branch": getattr(repo, "branch", None) if repo else None,
         "git_sha": getattr(repo, "head_sha", None) if repo else None,
-        "session_start": parsed.session_start,
+        "session_start": start,
+        "first_seen_at": start,
+        "last_seen_at": start,
+        "encounter_count": 1,
         "origin": row["origin"],
         "machine": cfg.machine_id,
         "capture_version": CAPTURE_VERSION,
@@ -266,6 +275,7 @@ def capture_session(
         origin = (row or {}).get("origin") or "live"
         parser = resolve_parser(parser_name, origin)
         cursor = int((row or {}).get("cursor") or 0)
+        span_start = cursor
 
         ref = resolve_transcript(cfg, session_id, hook_input, row)
         if ref is None and parser_name == "codex-jsonl":
@@ -312,6 +322,14 @@ def capture_session(
             # The transcript was truncated/rotated under the cursor: the parser
             # restarted from byte 0, so the archive range must start there too.
             cursor = 0
+            span_start = 0
+        span_end = parsed.new_offset
+        try:
+            raw = Path(transcript).read_bytes()
+            span_sha256 = hashlib.sha256(raw[span_start:span_end]).hexdigest()
+        except (OSError, ValueError):
+            span_sha256 = None
+        capture_span = (span_start, span_end, span_sha256)
 
         # 2. merge derived metadata into the registry row (PI-3.5b).
         #    The stop-time sync usually created this row already, so the old
@@ -453,6 +471,7 @@ def capture_session(
                         event_range=list(event_range),
                         text_hash=item.get("hash"),
                         tags=batch_tags or None,
+                        capture_span=capture_span if event == "ADD" else None,
                     )
                 if event == "ADD" and item.get("id"):
                     memory_ids.append(item["id"])

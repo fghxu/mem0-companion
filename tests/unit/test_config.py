@@ -53,7 +53,10 @@ def test_cfg_01_defaults(tmp_path):
     assert cfg.search_scope_source == "default"
     assert cfg.min_query_chars == 20
     assert cfg.archive == {"enabled": True, "compress": False, "retention_days": None}
-    assert cfg.exclude == {"reasoning_text": False, "tool_results": False, "injected_spans": True}
+    assert cfg.exclude == {
+        "reasoning_text": False, "tool_results": False, "injected_spans": True,
+        "memory_tool_results": True,
+    }
     assert cfg.backfill == {"batch_size": 1, "llm_concurrency": 1}
     assert cfg.eval["question_files"] == ["mini.jsonl", "full-50.jsonl"]
     assert cfg.on_demand_recall["enabled"] is True

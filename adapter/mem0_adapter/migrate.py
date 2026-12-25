@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from mem0_adapter import platforms
+from mem0_adapter.qdrant_rest import QdrantRest, _request
 
 TARGET_USER_ID = "default"
 TEST_SCOPES = ("smoke-test-", "test-", "install-check", "alex", "conc")
@@ -229,123 +230,7 @@ def apply_actions(
 # Qdrant REST adapter (stdlib urllib, loopback only — DESIGN §9.3)
 # ---------------------------------------------------------------------------
 
-def _request(method: str, url: str, body: dict | None = None, timeout: float = 30.0) -> dict:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (loopback)
-        return json.loads(resp.read().decode("utf-8", "replace"))
-
-
-class QdrantRest:
-    def __init__(self, base_url: str, collection: str) -> None:
-        self.base = base_url.rstrip("/")
-        self.collection = collection
-
-    def points_count(self) -> int:
-        out = _request("GET", f"{self.base}/collections/{self.collection}")
-        return int((out.get("result") or {}).get("points_count") or 0)
-
-    def scroll(self, limit: int = 256) -> Iterable[dict]:
-        """Yield every record ``{"id", "payload"}`` (vectors excluded)."""
-        offset = None
-        while True:
-            body: dict[str, Any] = {
-                "limit": limit,
-                "with_payload": True,
-                "with_vector": False,
-            }
-            if offset is not None:
-                body["offset"] = offset
-            out = _request(
-                "POST", f"{self.base}/collections/{self.collection}/points/scroll", body
-            )
-            result = out.get("result") or {}
-            for rec in result.get("points") or []:
-                yield {"id": str(rec.get("id")), "payload": rec.get("payload") or {}}
-            offset = result.get("next_page_offset")
-            if offset is None:
-                return
-
-    def scroll_ids(self, point_ids: Sequence[str]) -> list[dict]:
-        if not point_ids:
-            return []
-        out = _request(
-            "POST",
-            f"{self.base}/collections/{self.collection}/points",
-            {"ids": list(point_ids), "with_payload": True},
-        )
-        return [
-            {"id": str(rec.get("id")), "payload": rec.get("payload") or {}}
-            for rec in out.get("result") or []
-        ]
-
-    def set_payload(self, payload: dict, point_ids: Sequence[str]) -> None:
-        if not point_ids:
-            return
-        _request(
-            "POST",
-            f"{self.base}/collections/{self.collection}/points/payload",
-            {"payload": payload, "points": list(point_ids)},
-        )
-
-    def delete_payload(self, keys: Sequence[str], point_ids: Sequence[str]) -> None:
-        if not point_ids:
-            return
-        _request(
-            "POST",
-            f"{self.base}/collections/{self.collection}/points/payload/delete",
-            {"keys": list(keys), "points": list(point_ids)},
-        )
-
-    def collection_params(self) -> dict:
-        out = _request("GET", f"{self.base}/collections/{self.collection}")
-        return ((out.get("result") or {}).get("params") or {}).get("vectors") or {}
-
-    def create(self, vectors: dict) -> None:
-        _request("PUT", f"{self.base}/collections/{self.collection}",
-                 {"vectors": vectors or {"size": 4, "distance": "Cosine"}})
-
-    def drop(self) -> None:
-        _request("DELETE", f"{self.base}/collections/{self.collection}")
-
-    def scroll_all_with_vectors(self, limit: int = 64) -> list[dict]:
-        """Full copy support: every point including its vector."""
-        records: list[dict] = []
-        offset = None
-        while True:
-            body: dict[str, Any] = {
-                "limit": limit,
-                "with_payload": True,
-                "with_vector": True,
-            }
-            if offset is not None:
-                body["offset"] = offset
-            out = _request(
-                "POST", f"{self.base}/collections/{self.collection}/points/scroll", body
-            )
-            result = out.get("result") or {}
-            records.extend(result.get("points") or [])
-            offset = result.get("next_page_offset")
-            if offset is None:
-                return records
-
-    def upsert(self, points: Sequence[dict]) -> None:
-        if not points:
-            return
-        _request(
-            "PUT",
-            f"{self.base}/collections/{self.collection}/points?wait=true",
-            {"points": list(points)},
-        )
-
-    def snapshot(self) -> bool:
-        """Best-effort server snapshot; caller falls back to file backups."""
-        try:
-            _request("POST", f"{self.base}/collections/{self.collection}/snapshots", {}, timeout=120.0)
-            return True
-        except (urllib.error.URLError, OSError):
-            return False
+# QdrantRest and _request are re-exported from qdrant_rest (DESIGN §15.1.6).
 
 
 # ---------------------------------------------------------------------------

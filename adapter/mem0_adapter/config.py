@@ -56,6 +56,64 @@ DEFAULTS: dict[str, Any] = {
     "bridge_port": 8791,
     "bridge_idle_minutes": 30,
     "bridge_fallback": True,
+    "shared_dir": "",
+    "bridge_spawn_wait_seconds": 4.0,
+    "bridge_search_timeout_ms": 1500,
+    "reinforce": {
+        "enabled": False,
+        "cosine": 0.90,
+        "scope": "user",
+        "max_candidates": 10,
+        "recall_observed": True,
+        "lock_timeout_seconds": 10,
+    },
+    "recall_mid_session": {
+        "enabled": True,
+        "min_prompt_chars": 25,
+        "min_dense_cosine": 0.78,
+        "top_k": 3,
+        "max_chars": 1800,
+        "bridge_timeout_ms": 120,
+        "max_injections_per_session": 8,
+        "reinject_orientation_after_compact": True,
+        "ack_phrases": [
+            "ok", "okay", "k", "yes", "y", "no", "thanks", "thank you", "thx", "ty",
+            "continue", "go ahead", "go on", "proceed", "next", "looks good", "lgtm",
+            "sounds good", "great", "nice", "sure", "yep", "done", "cool",
+        ],
+    },
+    "llm_smart": {
+        "provider": None, "model": None, "base_url": None, "base_config": None,
+        "api_key": None, "api_key_env": None, "aws_region": None, "aws_profile": None,
+        "max_tokens": None, "temperature": None, "timeout_ms": None, "max_retries": None,
+        "concurrency": None, "redact_home_paths": None, "allow_cloud_egress": None,
+        "reasoning": False, "structured_mode": "auto",
+    },
+    "dream": {
+        "enabled": False, "mode": "plan", "commit_mode": "staged_journal",
+        "instructions": "", "orientation_enabled": True,
+        "orientation_max_chars": 1800, "orientation_compact_chars": 900,
+        "orientation_max_age_days": 30,
+        "orientation_pins": {"user_profile": [], "standing_constraints": []},
+        "active_project_window_days": 30, "schedule_local_time": "02:30",
+        "idle_trigger_enabled": True, "volume_trigger_count": 40,
+        "min_interval_hours": 6, "idle_quiet_seconds": 300,
+        "scheduled_quiet_seconds": 60, "session_cooldown_seconds": 900,
+        "slice_tail_chars": 3000, "max_verifications_per_run": 40,
+        "tight_cosine_threshold": 0.88, "theme_cosine_threshold": 0.80,
+        "synthesis_min_sources": 3, "synthesis_min_sessions": 2,
+        "max_cluster_size": 20, "max_clusters_per_run": 25,
+        "max_mutations_per_run": 50, "max_archive_fraction": 0.25,
+        "max_dream_to_atomic_char_ratio": 0.65, "max_wall_seconds": 600,
+        "max_input_tokens_per_run": 60000, "max_output_tokens_per_run": 15000,
+        "max_smart_input_tokens_per_run": 40000, "min_free_ram_mb": 4096,
+        "cpu_threads": 2, "inter_call_delay_ms": 250, "decay_after_days": 90,
+        "decay_floor": 0.40, "derivable_decay_days": 14,
+        "derivable_archive_days": 30, "stale_archive_days": 180,
+        "snapshot_retention_count": 5, "allow_hard_delete": False,
+        "hard_delete_retention_days": 90, "wiki_enabled": False,
+        "wiki_max_lines_per_page": 600,
+    },
     "dedupe": 0,
     "dedupe_similarity_threshold": None,
     "user_id": "",  # resolved at load: OS username, lower-cased
@@ -102,7 +160,10 @@ DEFAULTS: dict[str, Any] = {
         ],
     },
     "archive": {"enabled": True, "compress": False, "retention_days": None},
-    "exclude": {"reasoning_text": False, "tool_results": False, "injected_spans": True},
+    "exclude": {
+        "reasoning_text": False, "tool_results": False, "injected_spans": True,
+        "memory_tool_results": True,
+    },
     # Extra transcript globs, R-TRA-01 step 4.
     "transcript_search_roots": [],
     # Extraction-only LLM provider (SPEC §6, DESIGN §22.2). Embeddings and recall never
@@ -373,6 +434,131 @@ def _validate(raw: Mapping[str, Any]) -> None:
             "config: memory_live_transcript_window_seconds must be an integer >= 60"
         )
     _validate_llm(raw.get("llm"))
+    _validate_reinforce(raw.get("reinforce"))
+    _validate_recall_mid_session(raw.get("recall_mid_session"))
+    _validate_dream(raw.get("dream"))
+    _validate_llm_smart(raw)
+    wait = raw.get("bridge_spawn_wait_seconds")
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or wait < 0:
+        raise ConfigError("config: bridge_spawn_wait_seconds must be a number >= 0")
+    timeout = raw.get("bridge_search_timeout_ms")
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+        raise ConfigError("config: bridge_search_timeout_ms must be an integer >= 1")
+    if not isinstance(raw.get("shared_dir"), str):
+        raise ConfigError("config: shared_dir must be a string")
+    if not isinstance(raw.get("exclude"), dict) or not isinstance(
+        raw["exclude"].get("memory_tool_results"), bool
+    ):
+        raise ConfigError("config: exclude.memory_tool_results must be a boolean")
+
+
+def _positive_int(value: Any, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigError(f"config: {name} must be a positive integer")
+
+
+def _unit_number(value: Any, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+        raise ConfigError(f"config: {name} must be a number in [0, 1]")
+
+
+def _validate_reinforce(block: Any) -> None:
+    if not isinstance(block, dict):
+        raise ConfigError("config: reinforce must be a JSON object")
+    if not isinstance(block.get("enabled"), bool) or not isinstance(
+        block.get("recall_observed"), bool
+    ):
+        raise ConfigError("config: reinforce enabled/recall_observed must be booleans")
+    if block.get("scope") not in ("user", "project"):
+        raise ConfigError("config: reinforce.scope must be 'user' or 'project'")
+    _unit_number(block.get("cosine"), "reinforce.cosine")
+    _positive_int(block.get("max_candidates"), "reinforce.max_candidates")
+    _positive_int(block.get("lock_timeout_seconds"), "reinforce.lock_timeout_seconds")
+
+
+def _validate_recall_mid_session(block: Any) -> None:
+    if not isinstance(block, dict):
+        raise ConfigError("config: recall_mid_session must be a JSON object")
+    if not isinstance(block.get("enabled"), bool) or not isinstance(
+        block.get("reinject_orientation_after_compact"), bool
+    ):
+        raise ConfigError("config: recall_mid_session switches must be booleans")
+    for key in (
+        "min_prompt_chars", "top_k", "max_chars", "bridge_timeout_ms",
+        "max_injections_per_session",
+    ):
+        _positive_int(block.get(key), f"recall_mid_session.{key}")
+    _unit_number(block.get("min_dense_cosine"), "recall_mid_session.min_dense_cosine")
+    phrases = block.get("ack_phrases")
+    if not isinstance(phrases, list) or not all(isinstance(p, str) for p in phrases):
+        raise ConfigError("config: recall_mid_session.ack_phrases must be a string list")
+
+
+def _validate_dream(block: Any) -> None:
+    if not isinstance(block, dict):
+        raise ConfigError("config: dream must be a JSON object")
+    if block.get("mode") not in ("plan", "apply"):
+        raise ConfigError("config: dream.mode must be 'plan' or 'apply'")
+    if block.get("commit_mode") not in ("staged_journal", "shadow_alias"):
+        raise ConfigError("config: dream.commit_mode must be 'staged_journal' or 'shadow_alias'")
+    for key in ("enabled", "orientation_enabled", "idle_trigger_enabled",
+                "allow_hard_delete", "wiki_enabled"):
+        if not isinstance(block.get(key), bool):
+            raise ConfigError(f"config: dream.{key} must be a boolean")
+    if not isinstance(block.get("instructions"), str) or len(block["instructions"]) > 2000:
+        raise ConfigError("config: dream.instructions must be a string of at most 2000 characters")
+    pins = block.get("orientation_pins")
+    if not isinstance(pins, dict):
+        raise ConfigError("config: dream.orientation_pins must be a JSON object")
+    for key in ("user_profile", "standing_constraints"):
+        values = pins.get(key)
+        if not isinstance(values, list) or len(values) > 5 or not all(
+            isinstance(value, str) and len(value) <= 300 for value in values
+        ):
+            raise ConfigError(
+                f"config: dream.orientation_pins.{key} must contain at most 5 strings of at most 300 characters"
+            )
+    for key in (
+        "orientation_max_chars", "orientation_compact_chars", "orientation_max_age_days",
+        "active_project_window_days", "volume_trigger_count", "min_interval_hours",
+        "idle_quiet_seconds", "scheduled_quiet_seconds", "session_cooldown_seconds",
+        "slice_tail_chars", "max_verifications_per_run", "synthesis_min_sources",
+        "synthesis_min_sessions", "max_cluster_size", "max_clusters_per_run",
+        "max_mutations_per_run", "max_wall_seconds", "max_input_tokens_per_run",
+        "max_output_tokens_per_run", "max_smart_input_tokens_per_run", "min_free_ram_mb",
+        "cpu_threads", "inter_call_delay_ms", "decay_after_days", "derivable_decay_days",
+        "derivable_archive_days", "stale_archive_days", "snapshot_retention_count",
+        "hard_delete_retention_days", "wiki_max_lines_per_page",
+    ):
+        _positive_int(block.get(key), f"dream.{key}")
+    for key in (
+        "tight_cosine_threshold", "theme_cosine_threshold", "max_archive_fraction",
+        "max_dream_to_atomic_char_ratio", "decay_floor",
+    ):
+        _unit_number(block.get(key), f"dream.{key}")
+    if not isinstance(block.get("schedule_local_time"), str):
+        raise ConfigError("config: dream.schedule_local_time must be a string")
+
+
+def _validate_llm_smart(raw: Mapping[str, Any]) -> None:
+    block = raw.get("llm_smart")
+    if not isinstance(block, dict):
+        raise ConfigError("config: llm_smart must be a JSON object")
+    if not isinstance(block.get("reasoning"), bool):
+        raise ConfigError("config: llm_smart.reasoning must be a boolean")
+    if block.get("structured_mode") not in (
+        "auto", "tool_forced", "tool_auto", "json_schema", "json_object"
+    ):
+        raise ConfigError("config: llm_smart.structured_mode is invalid")
+    core = (
+        "provider", "model", "base_url", "base_config", "api_key", "api_key_env",
+        "aws_region", "aws_profile", "max_tokens", "temperature", "timeout_ms",
+        "max_retries", "concurrency", "redact_home_paths", "allow_cloud_egress",
+    )
+    if any(block.get(key) is not None for key in core):
+        merged = dict(raw.get("llm") or {})
+        merged.update({key: block[key] for key in core if block.get(key) is not None})
+        _validate_llm(merged)
 
 
 def _validate_llm(llm: Any) -> None:
@@ -482,6 +668,16 @@ class Config:
         self.bridge_port: int = raw["bridge_port"]
         self.bridge_idle_minutes: int = raw["bridge_idle_minutes"]
         self.bridge_fallback: bool = raw["bridge_fallback"]
+        self.bridge_spawn_wait_seconds: float = float(raw["bridge_spawn_wait_seconds"])
+        self.bridge_search_timeout_ms: int = int(raw["bridge_search_timeout_ms"])
+        shared = str(raw.get("shared_dir") or "").strip()
+        self.shared_dir: Path = (
+            Path(shared) if shared else Path(data_dir).parent / "shared"
+        )
+        self.reinforce: dict = raw["reinforce"]
+        self.recall_mid_session: dict = raw["recall_mid_session"]
+        self.llm_smart: dict = raw["llm_smart"]
+        self.dream: dict = raw["dream"]
         self.dedupe: int = raw["dedupe"]
         self.dedupe_similarity_threshold = raw["dedupe_similarity_threshold"]
         self.top_k: int = raw["top_k"]
@@ -724,6 +920,12 @@ def load_config(
 
     # 3. validate domains (fail loud)
     _validate(raw)
+    shared = str(raw.get("shared_dir") or "").strip()
+    raw["shared_dir"] = str(_expand(Path(shared)) if shared else data.parent / "shared")
+    if raw["reinforce"].get("enabled") and raw["dedupe"] >= 80:
+        warnings.append(
+            "config: reinforce.enabled=true with dedupe >= 80 can hard-delete duplicates"
+        )
 
     # 4. normalize paths
     install = str(raw["mem0_install"] or DEFAULT_MEM0_INSTALL)

@@ -88,6 +88,9 @@ class Registry:
         self._ensure_column("sessions", "transcript_kind", "TEXT")
         self._ensure_column("sessions", "title", "TEXT")
         self._ensure_column("memories", "tags_json", "TEXT")
+        self._ensure_column("memories", "capture_cursor_start", "INTEGER")
+        self._ensure_column("memories", "capture_cursor_end", "INTEGER")
+        self._ensure_column("memories", "capture_span_sha256", "TEXT")
 
     def _ensure_column(self, table: str, column: str, declaration: str) -> None:
         cols = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
@@ -193,9 +196,11 @@ class Registry:
     def link_memory(self, memory_id: str, machine: str, session_id: str, *,
                     event_range: tuple[int, int] | list[int] | None = None,
                     text_hash: str | None = None, sync_state: str = "synced",
-                    tags: list[str] | None = None) -> None:
+                    tags: list[str] | None = None,
+                    capture_span: tuple[int, int, str | None] | None = None) -> None:
         start = event_range[0] if event_range else None
         end = event_range[1] if event_range and len(event_range) > 1 else None
+        capture_start, capture_end, capture_sha = capture_span or (None, None, None)
         now = _now_iso()
         tags_json = json.dumps(tags) if tags is not None else None
         self.con.execute(
@@ -203,14 +208,18 @@ class Registry:
             # memory born in an earlier session must not steal its provenance (S710).
             # tags_json=NULL preserves previously stored tags (RF-9).
             "INSERT INTO memories(memory_id, machine_id, session_id, event_range_start, "
-            "event_range_end, text_hash, tags_json, sync_state, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "event_range_end, text_hash, tags_json, sync_state, created_at, updated_at, "
+            "capture_cursor_start, capture_cursor_end, capture_span_sha256) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(memory_id) DO UPDATE SET event_range_start=excluded.event_range_start, "
             "event_range_end=excluded.event_range_end, text_hash=excluded.text_hash, "
             "tags_json=COALESCE(excluded.tags_json, memories.tags_json), "
+            "capture_cursor_start=COALESCE(memories.capture_cursor_start, excluded.capture_cursor_start), "
+            "capture_cursor_end=COALESCE(memories.capture_cursor_end, excluded.capture_cursor_end), "
+            "capture_span_sha256=COALESCE(memories.capture_span_sha256, excluded.capture_span_sha256), "
             "sync_state=excluded.sync_state, updated_at=excluded.updated_at",
             (memory_id, machine, session_id, start, end, text_hash, tags_json,
-             sync_state, now, now),
+             sync_state, now, now, capture_start, capture_end, capture_sha),
         )
         self.con.commit()
 
