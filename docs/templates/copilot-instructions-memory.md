@@ -18,7 +18,8 @@ equivalent instructions file for another host) after installing
   outside code blocks) so future searches can filter or boost by tag.
 - Search with `memory_search` (supports `tags` and `tag_match: "any" | "all"`).
   Default scope is universal; do not narrow to a project or session unless the
-  user asks.
+  user asks. When an orientation topic appears in tool output, call
+  `memory_search` with that topic's tags and your workspace `cwd`.
 - Trace a recalled memory with `memory_sources` to get the source session,
   title, host, workspace, and the reopen contract.
 - Search past conversations with `conversation_search`; render one with

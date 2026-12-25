@@ -299,7 +299,7 @@ def test_drm_6_2_pins_never_dropped_and_truncated_at_budget(make_cfg):
 
     cfg = make_cfg(config_json={"dream": {
         "orientation_max_chars": 120,
-        "orientation_pins": {"user_profile": ["P" * 500], "standing_constraints": []},
+        "orientation_pins": {"user_profile": ["P" * 300], "standing_constraints": []},
     }})
     lines = orientation.build_block(cfg, None, compact=False)
     block = "\n".join(lines)
@@ -313,9 +313,10 @@ def test_drm_6_2_bullet_lines_truncated_to_600_chars_with_ellipsis(make_cfg):
     from mem0_adapter import orientation
 
     pin = "LONG-PIN-" + "x" * 900
-    cfg = make_cfg(config_json={"dream": {
-        "orientation_pins": {"user_profile": [pin], "standing_constraints": []}}})
-    lines = orientation.build_block(cfg, None, compact=False)
+    cfg = make_cfg()
+    idx = _index(cfg, user_profile=[{"text": pin, "citations": []}],
+                 standing_constraints=[], active_projects=[], topic_triggers=[])
+    lines = orientation.build_block(cfg, idx, compact=False)
     user_lines = [line for line in lines if line.startswith("- User:")]
     assert user_lines
     for line in user_lines:
@@ -480,7 +481,7 @@ def test_drm_6_9_fresh_index_header_has_no_stale_flag(make_cfg):
         out = dispatcher.run("user-prompt", _prompt_payload("s-fresh", "hi"), cfg=cfg,
                              store=store, search_fn=_SpySearch())
         first_line = out["additionalContext"].splitlines()[0]
-        assert first_line == f"{HEADER_PREFIX}{iso(now_utc())[:10]}):"
+        assert first_line == f"{HEADER_PREFIX}{iso(now_utc() - timedelta(days=5))[:10]}):"
         assert "stale" not in first_line
     finally:
         store.close()
@@ -545,7 +546,7 @@ def test_tc_drm_19_turn1_registers_orientation_ids_in_retrievals(make_cfg):
         store.close()
 
 
-def test_drm_2_12_register_lines_ids_are_sha1_prefixes():
+def test_drm_2_12_register_lines_ids_are_sha1_prefixes(make_cfg):
     """DRM-2.12: register_lines marks each line with orientation:<first 8 hex of sha1>."""
     from mem0_adapter import orientation
 
@@ -612,7 +613,7 @@ def test_tc_drm_19_turn1_orientation_runs_in_fresh_process_without_heavy_imports
         "bad = sorted(m for m in sys.modules if m == 'mem0' or m.startswith('mem0.')"
         " or m == 'fastembed' or m.startswith('fastembed.'));"
         "ok = bool(out and out.get('additionalContext'))"
-        "print(('BAD:' + ','.join(bad)) if bad else 'CLEAN', ok)"
+        ";print(('BAD:' + ','.join(bad)) if bad else 'CLEAN', ok)"
     )
     res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
                          timeout=60)
@@ -725,7 +726,7 @@ def test_drm_6_5_orientation_counts_against_orientation_budget_not_max_context(m
     """§6.6 rule 4: the orientation block is bounded by orientation_max_chars; recall budget stays."""
     from mem0_adapter import dispatcher, recall
 
-    long_pin = "P" * 800
+    long_pin = "P" * 300
     cfg = make_cfg(config_json={
         "max_context_chars": 4000,
         "dream": {"orientation_max_chars": 200,
@@ -856,7 +857,7 @@ def test_tc_drm_20_next_prompt_injects_compact_block_exactly_once(make_cfg):
         assert len(ctx) <= cfg.dream["orientation_compact_chars"] == 900
         assert "PROJ-1" in ctx and "PROJ-2" in ctx
         assert "PROJ-3" not in ctx and "PROJ-4" not in ctx
-        assert "topic-1" in ctx  # topic names kept in compact mode
+        assert "jenkins crumb 403" in ctx  # topic names kept in compact mode
         assert store.setting(f"mem0.post_compact:{sid}") == "", "flag must be cleared"
 
         # the following prompt must not inject orientation again

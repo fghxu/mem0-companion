@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN, steps 1-4 implemented and targeted tests green; step 5 next.
+- Phase 1A GREEN, steps 1-5 implemented and targeted tests green; step 6 next.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -28,6 +28,9 @@ Done
 - Phase 1A GREEN step 4: reinforcement, conflict guard, encounter arithmetic, recall-observed refresh, dedupe write lock and MCP tool-result elision.
 - Step 4 targeted tests: 115 passed; existing capture/dedupe/normalizer/provenance/memory_add tests passed; pre-existing suite passed.
 - Test corrections: reinforce fixture project_id override no longer duplicates a keyword; lock timeout fixtures use the spec-required positive integer 1 second.
+- Phase 1A GREEN step 5: orientation index/rendering/budgets, post-compact flags, automatic recall and dispatcher precedence, delete propagation, and installer topic guidance.
+- Step 5 targeted tests passed; existing dispatcher/trigger/recall/install tests passed; pre-existing suite passed.
+- Orientation test corrections: pin fixtures now respect the 300-character validation limit; long index bullets use index data rather than invalid pins; fresh-header assertion uses the seeded generated_at date; missing make_cfg fixture and subprocess semicolon fixed; compact assertion checks the seeded Jenkins topic. No assertions were weakened.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.

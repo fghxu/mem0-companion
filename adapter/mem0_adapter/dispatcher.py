@@ -170,19 +170,92 @@ def _default_search(store, repo, session_id, query, *, cfg):
     )
 
 
+def _emit(text: str, dialect: str) -> dict | None:
+    if not text:
+        return None
+    if dialect == "local":
+        return {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": text,
+        }}
+    return {"additionalContext": text}
+
+
+def _auto_search(store, repo, session_id, query, *, cfg):
+    from mem0_adapter import local_swap
+
+    rms = cfg.recall_mid_session
+    return local_swap.local_search_memories(
+        store, repo, session_id, query, cfg=cfg, top_k=int(rms.get("top_k", 3)),
+        operation="auto-recall", retrieval="bridge_only",
+        bridge_timeout=int(rms.get("bridge_timeout_ms", 120)) / 1000.0,
+        min_semantic=float(rms.get("min_dense_cosine", 0.78)),
+    )
+
+
+def _auto_recall_budget_ok(store, session_id, cfg) -> bool:
+    key = f"mem0.auto_recall:{session_id}"
+    try:
+        return int(store.setting(key) or 0) < int(cfg.recall_mid_session.get("max_injections_per_session", 8))
+    except (TypeError, ValueError):
+        return True
+
+
+def _auto_recall_budget_consume(store, session_id) -> None:
+    key = f"mem0.auto_recall:{session_id}"
+    try:
+        count = int(store.setting(key) or 0) + 1
+    except (TypeError, ValueError):
+        count = 1
+    store.set_setting(key, str(count))
+
+
 def _handle_user_prompt(store, payload, cfg, search_fn, *, dialect: str = "copilot") -> dict | None:
+    from mem0_adapter import orientation
+
     repo, session_id, prompt, is_first = memory_core.record_user_prompt(store, payload)
-    if not trigger.should_search(prompt, is_first=is_first, cfg=cfg):
+    blocks: list[str] = []
+    index = None
+    dream_cfg = getattr(cfg, "dream", None) or {}
+    rms = getattr(cfg, "recall_mid_session", None) or {}
+    compact = False
+    want = bool(is_first and dream_cfg.get("orientation_enabled", True))
+    if not is_first and rms.get("reinject_orientation_after_compact", True):
+        if orientation.pop_post_compact_flag(store, session_id):
+            want, compact = True, True
+    if want:
+        index = orientation.load_index(cfg)
+        lines = orientation.build_block(cfg, index, compact=compact)
+        if lines:
+            orientation.register_lines(store, session_id, repo.identity, lines[1:])
+            blocks.append("\n".join(lines))
+    memories: list[dict] = []
+    budget = None
+    if trigger.should_search(prompt, is_first=is_first, cfg=cfg):
+        result = search_fn(store, repo, session_id, bounded(prompt, 6000), cfg=cfg)
+        memories = getattr(result, "memories", None) or []
+    elif not is_first:
+        if index is None and len(prompt.strip()) < int(rms.get("min_prompt_chars", 25)):
+            index = orientation.load_index(cfg)
+        if (
+            trigger.should_auto_recall(
+                prompt, cfg=cfg, topic_keywords=orientation.topic_keywords(index)
+            )
+            and _auto_recall_budget_ok(store, session_id, cfg)
+        ):
+            result = _auto_search(store, repo, session_id, bounded(prompt, 6000), cfg=cfg)
+            memories = getattr(result, "memories", None) or []
+            budget = int(rms.get("max_chars", 1800))
+        if memories:
+            _auto_recall_budget_consume(store, session_id)
+    if memories:
+        memories = [
+            {**m, "memory": memory_core.redact(m.get("memory") or m.get("text") or "")}
+            for m in memories
+        ]
+        blocks.append(_recall.format_recall(memories, cfg, budget=budget))
+    if not any(blocks):
         return None
-    query = prompt
-    result = search_fn(store, repo, session_id, bounded(query, 6000), cfg=cfg)
-    memories = getattr(result, "memories", None) or []
-    if not memories:
-        return None
-    # Redact memory text at the boundary (the cold path reads raw Qdrant payloads).
-    memories = [{**m, "memory": memory_core.redact(m.get("memory") or m.get("text") or "")}
-                for m in memories]
-    return recall_output(memories, cfg, dialect=dialect)
+    return _emit("\n\n".join(block for block in blocks if block), dialect)
 
 
 # ----------------------------------------------------------------- archive sync
@@ -237,6 +310,10 @@ def run(action: str, payload: dict, *, cfg, store=None,
             handoff.reconcile(store)  # F3 stale reaper (S308)
             hook_runner.recover_pending_handoffs()
             memory_core.record_session_start(store, payload)
+            if str(payload.get("source") or "") == "compact":
+                from mem0_adapter import orientation
+
+                orientation.set_post_compact_flag(store, session_id)
             return None
 
         if action == "user-prompt":
@@ -286,6 +363,10 @@ def run(action: str, payload: dict, *, cfg, store=None,
                 # terminal line instead of handing off a doomed worker.
                 _log_failure(cfg, RuntimeError(f"flush without session id ({reason})"))
                 return None
+            if reason == "pre-compact":
+                from mem0_adapter import orientation
+
+                orientation.set_post_compact_flag(store, session_id)
             if reason == "session-end":
                 hook_runner.default_record_stop(store, payload)
             repo = store.repo_for_session(session_id, payload.get("cwd"))

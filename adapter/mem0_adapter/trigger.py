@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import re
 
-from mem0_adapter import tags
+from mem0_adapter import entities, tags
+
+_ACK_STRIP = re.compile(r"^[\s\W_]+|[\s\W_]+$")
 
 
 def matches(prompt: str, cfg) -> bool:
@@ -40,3 +42,21 @@ def should_search(prompt: str, *, is_first: bool, cfg) -> bool:
     if matches(prompt, cfg):
         return True
     return bool(tags.extract_hashtags(prompt or ""))
+
+
+def should_auto_recall(prompt: str, *, cfg, topic_keywords=()) -> bool:
+    """Decide whether a non-first prompt should use automatic bridge recall."""
+    rms = getattr(cfg, "recall_mid_session", None) or {}
+    if not rms.get("enabled", True):
+        return False
+    text = (prompt or "").strip()
+    normalized = _ACK_STRIP.sub("", text.lower())
+    acknowledgements = {str(value).lower() for value in rms.get("ack_phrases") or ()}
+    if not normalized or normalized in acknowledgements:
+        return False
+    if len(text) >= int(rms.get("min_prompt_chars", 25)):
+        return True
+    if entities.error_tokens(text):
+        return True
+    lowered = text.lower()
+    return any(keyword and str(keyword).lower() in lowered for keyword in topic_keywords)
