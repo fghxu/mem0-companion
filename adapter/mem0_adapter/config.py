@@ -556,9 +556,25 @@ def _validate_llm_smart(raw: Mapping[str, Any]) -> None:
         "max_retries", "concurrency", "redact_home_paths", "allow_cloud_egress",
     )
     if any(block.get(key) is not None for key in core):
-        merged = dict(raw.get("llm") or {})
-        merged.update({key: block[key] for key in core if block.get(key) is not None})
-        _validate_llm(merged)
+        from mem0_adapter import llm_provider
+
+        class _RawView:
+            def __init__(self, raw_mapping):
+                self._raw = raw_mapping
+                self.llm = dict(raw_mapping.get("llm") or {})
+                self.llm_smart = dict(raw_mapping.get("llm_smart") or {})
+
+            def get(self, key, default=None):
+                return self._raw.get(key, default)
+
+        resolved = llm_provider.resolve_section(_RawView(raw), "llm_smart")
+        if resolved.get("provider") in ("openai", "anthropic") and not str(
+            resolved.get("base_url") or ""
+        ).strip() and not resolved.get("allow_cloud_egress"):
+            raise ConfigError(
+                "config: llm_smart vendor cloud origin requires allow_cloud_egress=true"
+            )
+        _validate_llm(resolved)
 
 
 def _validate_llm(llm: Any) -> None:
@@ -595,7 +611,7 @@ def _validate_llm(llm: Any) -> None:
         )
     base_url = str(llm.get("base_url") or "").strip()
     host = _url_host(base_url)
-    if host and host not in LOOPBACK_HOSTS and not llm.get("allow_cloud_egress"):
+    if host and host not in LOOPBACK_HOSTS and not llm.get("allow_cloud_egress"): 
         raise ConfigError(
             f"config: llm.allow_cloud_egress is false but base_url host is {host}; "
             f"set llm.allow_cloud_egress=true to permit egress"

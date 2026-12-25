@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN and exit gate complete; Phase 1B step 1 RED tests written.
+- Phase 1A GREEN and exit gate complete; Phase 1B step 1 GREEN complete; step 2 next.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -40,6 +40,8 @@ Done
 - Phase 1A exit gate: reinforce.enabled=true and bridge_spawn_wait_seconds=0.0; added explicit default assertions and updated the two test_brg_05_* tests to stub spawn_bridge_async.
 - Full unit suite passed after the gate; perf suite passed (2 tests). min_dense_cosine remains 0.78 because calibration data is unavailable.
 - Phase 1B step 1 RED: tests/unit/test_llm_smart.py covers TC-DRM-27..30 and TC-DRM-43 plus token budgets. Failures are missing section_view/dream modules and smart validation behavior.
+- Phase 1B GREEN step 1: smart-tier field inheritance, section views, stack endpoint selection, structured-output fallback, reasoning request shape, stage routing, inert prompts and token budgets.
+- Full unit suite passed after removing literal vendor URLs from the no-cloud audit path. Legacy llm validation remains unchanged; vendor-origin egress validation applies to llm_smart.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.

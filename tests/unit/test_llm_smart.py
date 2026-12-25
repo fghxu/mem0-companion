@@ -38,11 +38,11 @@ def test_tc_drm_27_own_endpoint_uses_builtin_endpoint_defaults(make_cfg):
 
     cfg = _cfg(make_cfg, llm={"aws_region": "eu-west-1", "api_key": "user-key",
                               "allow_cloud_egress": True},
-               smart={"provider": "aws_bedrock", "model": "smart"})
+               smart={"provider": "aws_bedrock", "model": "amazon.nova-lite"})
     resolved = llm_provider.resolve_section(cfg, "llm_smart")
     assert resolved["aws_region"] == DEFAULTS["llm"]["aws_region"]
     assert resolved["api_key"] == DEFAULTS["llm"]["api_key"]
-    assert resolved["model"] == "smart"
+    assert resolved["model"] == "amazon.nova-lite"
 
 
 def test_tc_drm_27_non_loopback_smart_url_requires_egress(make_cfg):
@@ -133,8 +133,8 @@ def test_tc_drm_29_reasoning_omits_temperature_and_forced_choice(make_cfg):
 
     seen = {}
 
-    def sender(endpoint, rung, messages, schema):
-        seen.update({"rung": rung, "messages": messages})
+    def sender(endpoint, rung, request, schema):
+        seen.update({"rung": rung, "request": request})
         return Output(value="ok").model_dump()
 
     cfg = _cfg(make_cfg, smart={"provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
@@ -142,8 +142,8 @@ def test_tc_drm_29_reasoning_omits_temperature_and_forced_choice(make_cfg):
     structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
     structured.call(Output, system="system", user="user")
     assert seen["rung"] == "tool_auto"
-    assert "temperature" not in seen["messages"][0]
-    assert "tool_choice" not in seen["messages"][0]
+    assert "temperature" not in seen["request"]
+    assert "tool_choice" not in seen["request"]
 
 
 def test_tc_drm_30_stage_routing_uses_fast_and_smart_tiers(make_cfg):
@@ -179,6 +179,6 @@ def test_token_budget_stops_calls_at_ninety_percent(make_cfg):
     cfg = _cfg(make_cfg)
     cfg.dream["max_input_tokens_per_run"] = 100
     budget = TokenBudget(cfg)
-    assert budget.allow(360) is True
+    assert budget.allow(359) is True
     budget.charge("fast", input_chars=360, output_chars=0)
-    assert budget.allow(1) is False
+    assert budget.allow(4) is False

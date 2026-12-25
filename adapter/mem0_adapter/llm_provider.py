@@ -35,6 +35,51 @@ from mem0_adapter.config import API_KEY_ENV_RE, Config, LLM_PROVIDERS
 #: :func:`_redact_secrets` rather than at import time — see gap G3.
 _CORE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
 
+LLM_KEYS = tuple(__import__("mem0_adapter.config", fromlist=["DEFAULTS"]).DEFAULTS["llm"].keys())
+ENDPOINT_KEYS = (
+    "provider", "base_url", "base_config", "api_key", "api_key_env",
+    "aws_region", "aws_profile",
+)
+
+
+def resolve_section(cfg, name: str = "llm") -> dict:
+    """Resolve one tier field-by-field without widening endpoint or egress scope."""
+    from mem0_adapter import config
+
+    base = dict(cfg.llm)
+    if name == "llm":
+        return base
+    smart = dict(getattr(cfg, "llm_smart", None) or {})
+    own_endpoint = smart.get("provider") is not None or smart.get("base_url") is not None
+    resolved = {}
+    for key in LLM_KEYS:
+        value = smart.get(key)
+        if value is not None:
+            resolved[key] = value
+        elif key in ENDPOINT_KEYS and own_endpoint:
+            resolved[key] = config.DEFAULTS["llm"][key]
+        else:
+            resolved[key] = base.get(key)
+    resolved["reasoning"] = bool(smart.get("reasoning", False))
+    resolved["structured_mode"] = smart.get("structured_mode") or "auto"
+    return resolved
+
+
+class SectionView:
+    def __init__(self, cfg, name: str):
+        self._cfg = cfg
+        self.section_name = name
+        self.llm = resolve_section(cfg, name)
+        self.keyring_users = ("llm_smart", "llm") if name == "llm_smart" else ("llm",)
+
+    def __getattr__(self, item):
+        return getattr(self._cfg, item)
+
+
+def section_view(cfg, name: str = "llm") -> SectionView:
+    return SectionView(cfg, name)
+
+
 __all__ = [
     "ANTHROPIC_VERSION",
     "DIALECT_RULES",
@@ -51,6 +96,9 @@ __all__ = [
     "reset_memory_factory_for_tests",
     "select_dialect",
     "select_provider",
+    "section_view",
+    "resolve_section",
+    "stack_endpoint_info",
     "set_memory_factory_for_tests",
 ]
 
@@ -902,16 +950,23 @@ def _bedrock_report(report: dict[str, Any], cfg: Config) -> dict[str, Any]:
     return report
 
 
-def _stack_endpoint(cfg: Config) -> tuple[str, str]:
-    """``(base_url, model)`` of the stack's own LLM, or ``("", "")`` if unknown."""
+def stack_endpoint_info(cfg) -> tuple[str, str, str]:
+    """Return ``(provider, base_url, model)`` from the selected stack template."""
     try:
         base = _stack_base(cfg)
-    except Exception:  # noqa: BLE001 - the doctor reports, never raises
-        return "", ""
+    except Exception:
+        return "", "", ""
     section = base.get("llm") or {}
     conf = section.get("config") or {}
-    key = "openai_base_url" if section.get("provider") == "openai" else "anthropic_base_url"
-    return str(conf.get(key) or ""), str(conf.get("model") or "")
+    provider = str(section.get("provider") or "")
+    key = "openai_base_url" if provider == "openai" else "anthropic_base_url"
+    return provider, str(conf.get(key) or ""), str(conf.get("model") or "")
+
+
+def _stack_endpoint(cfg: Config) -> tuple[str, str]:
+    """``(base_url, model)`` of the stack's own LLM, or ``("", "")`` if unknown."""
+    provider, base_url, model = stack_endpoint_info(cfg)
+    return base_url, model
 
 
 def _probe(report: dict[str, Any], cfg: Config, base_url: str, *, key: str,
