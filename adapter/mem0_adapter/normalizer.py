@@ -23,7 +23,11 @@ MAX_EPISODE_CHARS = 12000
 MAX_EXTRACTION_INPUT_TOKENS = 24000
 
 ELIDED = "[mem0-recall elided]"
+ELIDED_TOOL_RESULT = "[mem0 tool result elided]"
 MIN_INJECTED_SPAN_CHARS = 30
+_MEM0_TOOL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(memory_(?:search|list|sources)|conversation_(?:search|open|list))$"
+)
 
 
 def _bounded(value: Any, limit: int) -> str:
@@ -43,6 +47,10 @@ def _tool_line(rec: dict, cfg) -> str:
         outcome = "<success>" if success else f"<error: {rec.get('error') or 'unknown'}>"
         return f"[tool {name}] args: {args} -> {outcome}"
     result = _bounded(rec.get("result") or "", MAX_RESULT_CHARS)
+    if (getattr(cfg, "exclude", None) or {}).get("memory_tool_results", True) and _MEM0_TOOL_RE.search(
+        str(name).lower()
+    ):
+        result = ELIDED_TOOL_RESULT
     arrow = "-> success" if success else f"-> error ({rec.get('error') or 'unknown'})"
     return f"[tool {name}] args: {args} {arrow} result: {result}"
 

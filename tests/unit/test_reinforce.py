@@ -183,10 +183,12 @@ def _seed_survivor(fake_qdrant, registry, cfg, *, mid="survivor-1", text=FACT,
     session_start = session_start or iso(now - timedelta(days=60))
     created_at = created_at or session_start
     machine = machine or cfg.machine_id
+    extra = dict(extra or {})
+    project_id = extra.pop("project_id", project_id)
     payload = _add_point(
         fake_qdrant, cfg, mid, text, created_at=created_at, session_id=session_id,
         session_start=session_start, first_seen_at=session_start,
-        last_seen_at=session_start, project_id=project_id, **(extra or {}))
+        last_seen_at=session_start, project_id=project_id, **extra)
     payload["machine"] = machine
     if register and registry is not None:
         seed_session_row(registry, machine, session_id, session_start=session_start,
@@ -1602,7 +1604,7 @@ def test_tc_drm_16_dedupe_merge_lock_timeout_marks_dup_instead_of_merging(
     """DRM-2.14/§7.6: on lock timeout the merge pair is skipped and marked in the 40-79 band."""
     from mem0_adapter import dedupe, locks  # noqa: F401 - RED import fails until locks exists
 
-    cfg, reg = _dedupe_merge_setup(make_cfg, lock_timeout=0.3)
+    cfg, reg = _dedupe_merge_setup(make_cfg, lock_timeout=1)
     lock_path = Path(cfg.data_dir).parent / "shared" / "locks" / "qdrant-write.lock"
     lock_holder(lock_path)
     mem = _DedupeMem()
@@ -1660,7 +1662,7 @@ def test_drm_0_11_lock_timeout_skips_reinforcement_and_logs_once(
     lock_holder(lock_path)
     s = _duplicate_scenario(
         make_cfg, fake_qdrant, copilot_transcript, monkeypatch,
-        cfg_json={"reinforce": {"enabled": True, "lock_timeout_seconds": 0.3}})
+        cfg_json={"reinforce": {"enabled": True, "lock_timeout_seconds": 1}})
     assert s.res["status"] == "semantic-succeeded", s.res
     assert s.qdrant.points["new-1"].get("archived") is not True
     assert s.qdrant.points["survivor-1"]["encounter_count"] == 1

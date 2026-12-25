@@ -126,20 +126,26 @@ def run_post_pass(
             # merge: survivor (older) absorbs the newer text; loser deleted + tombstoned.
             survivor_text = best.get("memory") or ""
             merged_text = _consolidated(survivor_text, text)
+            from mem0_adapter import locks
+
             try:
-                mem.update(survivor_id, text=merged_text)
-            except Exception as exc:
-                _log(f"update failed for {survivor_id}: {exc}")
+                with locks.qdrant_write_lock(
+                    cfg, cfg.reinforce.get("lock_timeout_seconds", 10)
+                ):
+                    mem.update(survivor_id, text=merged_text)
+                    registry.union_event_range(
+                        survivor_id, row["event_range_start"], row["event_range_end"]
+                    )
+                    mem.delete(mid)
+            except locks.LockTimeout:
                 registry.mark_dup(mid, dup_of=survivor_id, similarity=best["score"])
                 marked += 1
                 continue
-            # union event ranges onto the survivor (both provenance spans attached).
-            registry.union_event_range(survivor_id, row["event_range_start"],
-                                       row["event_range_end"])
-            try:
-                mem.delete(mid)
             except Exception as exc:
-                _log(f"delete failed for {mid}: {exc}")
+                _log(f"merge failed for {mid}: {exc}")
+                registry.mark_dup(mid, dup_of=survivor_id, similarity=best["score"])
+                marked += 1
+                continue
             registry.tombstone(mid, reason="dedupe-merge", replaced_by=survivor_id,
                                provenance={"session_id": row["session_id"],
                                            "machine_id": row["machine_id"],

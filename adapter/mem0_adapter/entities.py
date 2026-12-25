@@ -32,9 +32,10 @@ def extract(text: str) -> set[str]:
     found.update(match.group(0).lower() for match in _FLAG_RE.finditer(text))
     found.update(match.group(0).lower() for match in _VERSION_RE.finditer(text))
     found.update(match.group(0).lower() for match in _PORT_RE.finditer(text))
-    found.update(match.group(0) for match in _ENV_RE.finditer(text))
+    found.update(match.group(0).lower() for match in _ENV_RE.finditer(text))
     found.update(match.group(0).lower() for match in _FILE_RE.finditer(text))
     found.update(match.group(0).lower() for match in _ERROR_RE.finditer(text))
+    found.update(match.group(0).lower() for match in _PORT_RE.finditer(text))
     return {value for value in found if value}
 
 
@@ -48,7 +49,12 @@ def negations(text: str) -> set[str]:
 
 
 def error_tokens(text: str) -> set[str]:
-    return {match.group(0) for match in _ERROR_RE.finditer(str(text or ""))}
+    tokens = {match.group(0).lower() for match in _ERROR_RE.finditer(str(text or ""))}
+    for match in _ERROR_RE.finditer(str(text or "")):
+        value = match.group(0)
+        if value.upper().startswith("HTTP "):
+            tokens.add(value.split()[-1])
+    return tokens
 
 
 def conflicts(a: str, b: str) -> bool:

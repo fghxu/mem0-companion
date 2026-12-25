@@ -485,16 +485,41 @@ def capture_session(
             status="suspect" if parsed.suspect else "ok",
         )
 
-        # 8. dedupe post-pass over this flush's memories (DESIGN §13, ADR-007).
-        #      Runs only when cfg.dedupe >= 40; never fails the capture.
+        # 8. reinforcement, recall-observed refresh, then legacy dedupe.
+        reinforced_ids: set[str] = set()
+        archived_ids: set[str] = set()
+        if (getattr(cfg, "reinforce", {}) or {}).get("enabled", False):
+            try:
+                from mem0_adapter import reinforce
+
+                if new_memories:
+                    result = reinforce.run_pass(
+                        cfg, new_memories=new_memories, session_id=session_id,
+                        machine_id=cfg.machine_id, session_start=row.get("session_start"),
+                        messages=messages, store=store, repo=repo,
+                        searcher=local_swap.searcher(cfg),
+                    )
+                    archived_ids = set(result.get("archived_ids") or [])
+                    reinforced_ids = set(result.get("reinforced_ids") or [])
+                reinforce.observe_recalls(
+                    cfg, session_id=session_id, machine_id=cfg.machine_id,
+                    session_start=row.get("session_start"), messages=messages,
+                    store=store, repo=repo, skip_ids=reinforced_ids,
+                )
+            except Exception as exc:
+                _log(f"reinforce pass failed for {session_id}: {exc}")
+
         dedupe_stats = {"marked": 0, "merged": 0, "dup_rate": 0.0, "band": cfg.dedupe}
-        if new_memories:
+        active_new_memories = [
+            item for item in new_memories if str(item["id"]) not in archived_ids
+        ]
+        if active_new_memories:
             try:
                 from mem0_adapter import dedupe as dedupe_mod
 
                 dedupe_stats = dedupe_mod.run_post_pass(
                     cfg, registry,
-                    new_memories=new_memories,
+                    new_memories=active_new_memories,
                     searcher=local_swap.searcher(cfg),
                     mem=mem,
                     user_id=cfg.user_id,
@@ -589,6 +614,7 @@ def _capture_message_only(cfg, registry, row, session_id, reason, repo, store,
         registry.log(reason_code, _provider_detail(cfg, reason_code, exc)[:500])
         return {"status": "error", "reason": f"add-failed: {reason_code}: {exc}"}
     memory_ids: list[str] = []
+    new_memories: list[dict[str, Any]] = []
     msg_index = 0
     for batch in normalizer.chunk_messages(messages):
         event_range = (msg_index, msg_index + len(batch) - 1)
@@ -609,6 +635,18 @@ def _capture_message_only(cfg, registry, row, session_id, reason, repo, store,
                 )
                 if item["event"] == "ADD":
                     memory_ids.append(item["id"])
+                    new_memories.append({"id": item["id"], "text": item.get("memory") or ""})
+    if (getattr(cfg, "reinforce", {}) or {}).get("enabled", False):
+        try:
+            from mem0_adapter import reinforce
+
+            reinforce.observe_recalls(
+                cfg, session_id=session_id, machine_id=cfg.machine_id,
+                session_start=row.get("session_start"), messages=messages,
+                store=store, repo=repo, skip_ids=(),
+            )
+        except Exception as exc:
+            _log(f"reinforce recall-observed failed for {session_id}: {exc}")
     registry.advance_cursor(
         cfg.machine_id, session_id, cursor=0, bytes_read=0,
         event_count=len(parsed.records), lines_skipped=0,
