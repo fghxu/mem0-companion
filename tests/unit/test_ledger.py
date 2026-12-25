@@ -79,7 +79,7 @@ EXPECTED_DREAM_DEFAULTS = {
     "wiki_max_lines_per_page": 600,
 }
 EXPECTED_REINFORCE = {
-    "enabled": False, "cosine": 0.90, "scope": "user", "max_candidates": 10,
+    "enabled": True, "cosine": 0.90, "scope": "user", "max_candidates": 10,
     "recall_observed": True, "lock_timeout_seconds": 10,
 }
 EXPECTED_RECALL_MID_SESSION = {
@@ -484,7 +484,7 @@ def test_spec_6_2_config_exposes_new_defaults_and_attributes(make_cfg):
     assert cfg.reinforce == EXPECTED_REINFORCE
     assert cfg.recall_mid_session == EXPECTED_RECALL_MID_SESSION
     assert cfg.dream == EXPECTED_DREAM_DEFAULTS
-    assert cfg.bridge_spawn_wait_seconds == 4.0
+    assert cfg.bridge_spawn_wait_seconds == 0.0
     assert cfg.bridge_search_timeout_ms == 1500
     assert cfg.exclude["memory_tool_results"] is True
     assert cfg.exclude["tool_results"] is False

@@ -116,13 +116,20 @@ def test_spec_6_2_bridge_spawn_wait_zero_is_valid(make_cfg):
 
 
 def test_tc_drm_23_phase_1a_development_defaults(make_cfg):
-    """TC-DRM-23: development defaults are 4.0 s spawn wait and 1500 ms search budget."""
+    """TC-DRM-23: exit-gate defaults are 0 s spawn wait and 1500 ms search budget."""
     from mem0_adapter import bridge
 
     cfg = make_cfg()
-    assert cfg.bridge_spawn_wait_seconds == 4.0
+    assert cfg.bridge_spawn_wait_seconds == 0.0
     assert cfg.bridge_search_timeout_ms == 1500
     assert callable(bridge.ensure_bridge)  # stays available for CLI and doctor use
+
+
+def test_tc_drm_23_exit_gate_defaults_enable_reinforcement_and_async_spawn(make_cfg):
+    """Phase 1A exit gate: reinforcement and non-blocking bridge spawn are enabled."""
+    cfg = make_cfg()
+    assert cfg.reinforce["enabled"] is True
+    assert cfg.bridge_spawn_wait_seconds == 0.0
 
 
 def test_tc_drm_23_bridge_down_zero_wait_takes_cold_path_without_waiting(make_cfg, monkeypatch):

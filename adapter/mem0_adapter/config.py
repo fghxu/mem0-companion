@@ -57,10 +57,10 @@ DEFAULTS: dict[str, Any] = {
     "bridge_idle_minutes": 30,
     "bridge_fallback": True,
     "shared_dir": "",
-    "bridge_spawn_wait_seconds": 4.0,
+    "bridge_spawn_wait_seconds": 0.0,
     "bridge_search_timeout_ms": 1500,
     "reinforce": {
-        "enabled": False,
+        "enabled": True,
         "cosine": 0.90,
         "scope": "user",
         "max_candidates": 10,

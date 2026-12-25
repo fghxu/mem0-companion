@@ -44,10 +44,10 @@ REQUIRED_REINFORCE_KEYS = (
 
 
 def test_drm_2_3_reinforce_block_defaults_and_development_enabled_false(make_cfg):
-    """DRM-2.3: reinforce block exists; enabled defaults to false during Phase 1A development."""
+    """DRM-2.3: reinforce block exists; enabled defaults to true after the Phase 1A gate."""
     cfg = make_cfg()
     assert set(cfg.reinforce) == set(REQUIRED_REINFORCE_KEYS)
-    assert cfg.reinforce["enabled"] is False
+    assert cfg.reinforce["enabled"] is True
     assert cfg.reinforce["cosine"] == 0.90
     assert cfg.reinforce["scope"] == "user"
     assert cfg.reinforce["max_candidates"] == 10

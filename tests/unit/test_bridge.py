@@ -137,6 +137,7 @@ def test_brg_05_bridge_down_falls_back_to_cold(cfg, monkeypatch):
     cold = FakeSearcher(hits=[{"id": "cold", "memory": "cold hit", "score": 0.5}])
     monkeypatch.setattr(swp, "searcher", lambda c=None: cold)
     monkeypatch.setattr(bridge, "ensure_bridge", lambda c: False)  # spawn failed
+    monkeypatch.setattr(bridge, "spawn_bridge_async", lambda c: True)
     hits = swp._retrieve_hits(cfg2, "q", {"user_id": "u"}, 15)
     assert hits and hits[0]["id"] == "cold"  # cold path used
 
@@ -147,6 +148,7 @@ def test_brg_05_bridge_search_none_falls_back(cfg, monkeypatch):
     cold = FakeSearcher(hits=[{"id": "cold", "memory": "cold hit", "score": 0.5}])
     monkeypatch.setattr(swp, "searcher", lambda c=None: cold)
     monkeypatch.setattr(bridge, "ensure_bridge", lambda c: True)
+    monkeypatch.setattr(bridge, "spawn_bridge_async", lambda c: True)
     monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: None)  # transport failed
     hits = swp._retrieve_hits(cfg2, "q", {"user_id": "u"}, 15)
     assert hits[0]["id"] == "cold"
