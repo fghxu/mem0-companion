@@ -174,7 +174,7 @@ def test_drm_2_1_memory_add_stamps_lifecycle_keys_from_resolved_session(
     mcp_ctx.registry.upsert_session(
         mcp_cfg.machine_id, sid,
         {"origin": "live", "host": "vscode", "parser": "copilot-events",
-         "source_agent": "copilot", "session_start": stamp,
+         "parser_version": "1", "source_agent": "copilot", "session_start": stamp,
          "workspace_path": cwd})
     out = mcp.call_memory_add(
         mcp_ctx, {"content": "Stamped fact.", "cwd": cwd},
