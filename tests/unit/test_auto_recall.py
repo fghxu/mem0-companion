@@ -510,3 +510,635 @@ def test_drm_7_8_serve_releases_lock_when_binding_fails(make_cfg, monkeypatch):
         rc = None
     assert rc is None or rc != 0
     assert not bridge.lock_path(cfg).exists(), "bridge.lock left behind after bind failure"
+
+
+# ================================================================ TC-DRM-21 (DRM-7.1, DRM-7.2)
+
+
+def test_tc_drm_21_should_auto_recall_rejects_ack_phrases(make_cfg):
+    """TC-DRM-21 (DRM-7.2): acknowledgements (case/punctuation insensitive) never auto-recall."""
+    from mem0_adapter import trigger
+
+    cfg = make_cfg()
+    for phrase in cfg.recall_mid_session["ack_phrases"]:
+        assert trigger.should_auto_recall(phrase, cfg=cfg) is False, phrase
+        assert trigger.should_auto_recall(f"  {phrase.upper()}!  ", cfg=cfg) is False, phrase
+    for text in ("", "   ", "!!!", "..."):
+        assert trigger.should_auto_recall(text, cfg=cfg) is False, repr(text)
+    # an ack word inside a real sentence is not an acknowledgement
+    assert trigger.should_auto_recall(
+        "ok please look at the production deployment failure now", cfg=cfg) is True
+
+
+def test_tc_drm_21_should_auto_recall_length_threshold(make_cfg):
+    """DRM-7.2: stripped prompt length >= min_prompt_chars (25) triggers auto recall."""
+    from mem0_adapter import trigger
+
+    cfg = make_cfg()
+    assert trigger.should_auto_recall("a" * 24, cfg=cfg) is False
+    assert trigger.should_auto_recall("b" * 25, cfg=cfg) is True
+    assert trigger.should_auto_recall("   " + "a" * 24 + "   ", cfg=cfg) is False
+
+    cfg10 = make_cfg(name="min10", config_json={
+        "recall_mid_session": {"min_prompt_chars": 10}})
+    assert trigger.should_auto_recall("c" * 9, cfg=cfg10) is False
+    assert trigger.should_auto_recall("c" * 10, cfg=cfg10) is True
+
+
+def test_tc_drm_21_should_auto_recall_accepts_short_prompt_with_error_token(make_cfg):
+    """TC-DRM-21: a 15-character prompt holding 403 is accepted even below min_prompt_chars."""
+    from mem0_adapter import trigger
+
+    cfg = make_cfg()
+    short_403 = "fix the 403 now"
+    assert len(short_403) == 15
+    assert trigger.should_auto_recall(short_403, cfg=cfg) is True
+    assert trigger.should_auto_recall("403", cfg=cfg) is True
+    assert trigger.should_auto_recall("Got FileNotFoundError", cfg=cfg) is True
+    assert trigger.should_auto_recall("HTTP 503 on login", cfg=cfg) is True
+    assert trigger.should_auto_recall("short plain remark", cfg=cfg) is False
+
+
+def test_tc_drm_21_should_auto_recall_accepts_topic_keyword(make_cfg):
+    """DRM-7.2: a short prompt containing an orientation topic keyword is accepted."""
+    from mem0_adapter import trigger
+
+    cfg = make_cfg()
+    assert trigger.should_auto_recall(
+        "Jenkins fails", cfg=cfg, topic_keywords={"jenkins", "crumb"}) is True
+    assert trigger.should_auto_recall(
+        "check the crumb", cfg=cfg, topic_keywords={"jenkins", "crumb"}) is True
+    assert trigger.should_auto_recall(
+        "hello there", cfg=cfg, topic_keywords={"jenkins"}) is False
+    assert trigger.should_auto_recall(
+        "Jenkins fails", cfg=cfg, topic_keywords=()) is False
+
+
+def test_tc_drm_21_should_auto_recall_disabled_and_ack_config(make_cfg):
+    """DRM-7.2: recall_mid_session.enabled=false disables everything; ack list is configurable."""
+    from mem0_adapter import trigger
+
+    cfg_off = make_cfg(name="off", config_json={
+        "recall_mid_session": {"enabled": False}})
+    assert trigger.should_auto_recall(
+        "a long enough prompt that would normally trigger", cfg=cfg_off) is False
+    assert trigger.should_auto_recall("HTTP 403", cfg=cfg_off) is False
+    assert trigger.should_auto_recall(
+        "jenkins", cfg=cfg_off, topic_keywords={"jenkins"}) is False
+
+    custom = "that looks good to me right now"
+    cfg_ack = make_cfg(name="ack", config_json={
+        "recall_mid_session": {"ack_phrases": [custom]}})
+    assert trigger.should_auto_recall(custom, cfg=cfg_ack) is False
+    assert trigger.should_auto_recall(custom.upper() + ".", cfg=cfg_ack) is False
+
+
+def test_tc_drm_21_should_search_stays_unchanged_and_disjoint(make_cfg):
+    """TC-DRM-21 (DRM-7.1): should_search is untouched; auto recall is a separate decision."""
+    from mem0_adapter import trigger
+
+    cfg = make_cfg()
+    long_plain = "please help me understand the current retry behaviour"
+    assert trigger.should_search(long_plain, is_first=True, cfg=cfg) is True
+    assert trigger.should_search(long_plain, is_first=False, cfg=cfg) is False
+    assert trigger.should_auto_recall(long_plain, cfg=cfg) is True
+    assert trigger.should_search(
+        "what did we save about splunk?", is_first=False, cfg=cfg) is True
+    assert trigger.should_search(
+        "upgrade #splunk now", is_first=False, cfg=cfg) is True
+
+
+# ================================================================ TC-DRM-22 (DRM-7.3 - 7.6)
+
+
+def _auto_cfg(make_cfg, **rms_overrides):
+    rms = {
+        "enabled": True, "min_prompt_chars": 25, "min_dense_cosine": 0.78,
+        "top_k": 3, "max_chars": 1800, "bridge_timeout_ms": 120,
+        "max_injections_per_session": 8,
+        "reinject_orientation_after_compact": True,
+    }
+    rms.update(rms_overrides)
+    return make_cfg(config_json={
+        "warm_bridge": True,
+        "bridge_spawn_wait_seconds": 0,
+        "bridge_search_timeout_ms": 1500,
+        "dream": {"orientation_enabled": False},
+        "recall_mid_session": rms,
+    })
+
+
+def _hit(mid, text, *, score=0.9, semantic=None, session_start=None):
+    stamp = session_start or utc_iso()
+    return {
+        "id": mid, "memory": text, "score": score,
+        "semantic_score": score if semantic is None else semantic,
+        "created_at": stamp,
+        "metadata": {"session_id": f"sess-{mid}", "project_id": "projX",
+                     "session_start": stamp, "host": "vscode",
+                     "workspace_path": "C:/proj", "reopenable": False,
+                     "reopen_reason": "no-archive"},
+    }
+
+
+def _auto_payload(session_id, prompt, cwd=None):
+    return {"hook_event_name": "userPromptSubmitted", "session_id": session_id,
+            "cwd": str(cwd or Path.cwd()), "prompt": prompt}
+
+
+def _turn2_store(cfg, session_id, cwd):
+    import memory_core
+
+    store = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
+    memory_core.record_user_prompt(store, {"session_id": session_id, "cwd": cwd,
+                                           "prompt": "earlier unrelated question"})
+    return store
+
+
+class _StubSearch:
+    def __init__(self, memories=None):
+        self.calls = []
+        self.memories = list(memories or [])
+
+    def __call__(self, store, repo, session_id, query, *, cfg):
+        import memory_core
+
+        self.calls.append({"query": query, "session_id": session_id})
+        return memory_core.MemorySearchResult(True, len(self.memories), 0,
+                                              list(self.memories))
+
+
+AUTO_PROMPT = "Please explain why the production deployment is failing now"
+
+
+def test_tc_drm_22_auto_path_returns_at_most_top_k_unseen_hits(make_cfg, monkeypatch):
+    """TC-DRM-22 (DRM-7.4-7.5): bridge alive -> at most top_k (3) hits with semantic >= 0.78."""
+    from mem0_adapter import bridge, dispatcher, local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    stamp = utc_iso()
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: True)
+    hits = [_hit(f"h{i}", f"AUTO-HIT-{i} text", score=0.95 - i * 0.02,
+                 session_start=stamp) for i in range(1, 6)]
+    calls = []
+
+    def fake_bridge_search(cfg_, query, *, filters, limit, threshold=0.1, timeout=5.0,
+                           exclude_archived=True):
+        calls.append({"query": query, "filters": filters, "limit": limit,
+                      "threshold": threshold, "timeout": timeout,
+                      "exclude_archived": exclude_archived})
+        return list(hits)
+
+    monkeypatch.setattr(bridge, "bridge_search", fake_bridge_search)
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    cwd = str(Path.cwd())
+    store = _turn2_store(cfg, "s-auto", cwd)
+    try:
+        out = dispatcher.run("user-prompt", _auto_payload("s-auto", AUTO_PROMPT, cwd),
+                             cfg=cfg, store=store)
+        assert out and "additionalContext" in out
+        ctx = out["additionalContext"]
+        for i in (1, 2, 3):
+            assert f"AUTO-HIT-{i} text" in ctx
+        for i in (4, 5):
+            assert f"AUTO-HIT-{i} text" not in ctx
+        assert calls, "bridge_search was never called"
+        assert calls[-1]["timeout"] == pytest.approx(0.12)
+        assert calls[-1]["filters"] == {"user_id": cfg.user_id}
+        assert calls[-1]["limit"] == 9  # top_k=3 over-fetched x3
+        repo = store.repo_for_session("s-auto", cwd)
+        injected = {m["id"] for m in store.injected_memories("s-auto", repo.identity)}
+        assert {"h1", "h2", "h3"} <= injected
+    finally:
+        store.close()
+
+
+def test_tc_drm_22_auto_path_filters_by_semantic_score_not_rank_score(make_cfg, monkeypatch):
+    """DRM-7.5: min_dense_cosine gates on semantic_score, not the blended rank score."""
+    from mem0_adapter import bridge, dispatcher, local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    stamp = utc_iso()
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: True)
+    hits = [
+        _hit("hi-rank", "RANK-HIGH PASS", score=0.9, semantic=0.9, session_start=stamp),
+        _hit("rank-only", "RANK-HIGH SEMANTIC-LOW", score=0.85, semantic=0.5,
+             session_start=stamp),
+        _hit("semantic-only", "SEMANTIC-PASS LOW-RANK", score=0.4, semantic=0.79,
+             session_start=stamp),
+    ]
+    monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: list(hits))
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    cwd = str(Path.cwd())
+    store = _turn2_store(cfg, "s-sem", cwd)
+    try:
+        out = dispatcher.run("user-prompt", _auto_payload("s-sem", AUTO_PROMPT, cwd),
+                             cfg=cfg, store=store)
+        ctx = out["additionalContext"]
+        assert "RANK-HIGH PASS" in ctx
+        assert "SEMANTIC-PASS LOW-RANK" in ctx
+        assert "RANK-HIGH SEMANTIC-LOW" not in ctx
+    finally:
+        store.close()
+
+
+def test_drm_7_5_min_semantic_filter_runs_after_rank_before_dedupe(make_cfg, monkeypatch):
+    """§8.6.3: min_semantic filter runs after recall.rank and before dedupe_same_session."""
+    from mem0_adapter import local_swap
+
+    cfg = make_cfg(config_json={"max_per_session": 1,
+                                "recall_mid_session": {"top_k": 5}})
+    stamp = utc_iso()
+
+    def fake_retrieve(cfg_, query, filters, limit, *, mode="auto", timeout=None):
+        return [
+            {"id": "h1", "memory": "low semantic high rank", "score": 0.99,
+             "semantic_score": 0.5,
+             "metadata": {"session_id": "s1", "project_id": "projX",
+                          "session_start": stamp}},
+            {"id": "h2", "memory": "good semantic", "score": 0.8,
+             "semantic_score": 0.9,
+             "metadata": {"session_id": "s1", "project_id": "projX",
+                          "session_start": stamp}},
+            {"id": "h3", "memory": "other session", "score": 0.7,
+             "semantic_score": 0.8,
+             "metadata": {"session_id": "s2", "project_id": "projX",
+                          "session_start": stamp}},
+        ]
+
+    monkeypatch.setattr(local_swap, "_retrieve_hits", fake_retrieve)
+    monkeypatch.setattr(local_swap, "_attach_reopen_status", lambda cfg_, h: h)
+    monkeypatch.setattr(local_swap, "_dup_marked_ids", lambda cfg_: set())
+    res = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg, top_k=5, operation="auto-recall", retrieval="bridge_only",
+        bridge_timeout=0.12, min_semantic=0.78)
+    ids = {m["id"] for m in res.memories}
+    assert "h1" not in ids
+    assert ids == {"h2", "h3"}
+
+
+def test_tc_drm_22_bridge_down_returns_fast_no_searcher_no_ensure_bridge(
+        make_cfg, monkeypatch):
+    """TC-DRM-22 (DRM-7.4, 7.6): bridge down -> [] fast, spawn async once, no Searcher/ensure."""
+    from mem0_adapter import bridge, dispatcher, local_swap, recall
+
+    cfg = _auto_cfg(make_cfg)
+    spawns = []
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: False)
+    monkeypatch.setattr(bridge, "spawn_bridge_async", lambda c: spawns.append(c) or True)
+    monkeypatch.setattr(bridge, "ensure_bridge",
+                        lambda c: (_ for _ in ()).throw(AssertionError("ensure_bridge called")))
+    monkeypatch.setattr(bridge, "bridge_search",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("bridge_search called")))
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("Searcher built")))
+    monkeypatch.setattr(recall, "Searcher",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("Searcher built")))
+    cwd = str(Path.cwd())
+    store = _turn2_store(cfg, "s-down", cwd)
+    try:
+        started = time.monotonic()
+        out = dispatcher.run("user-prompt", _auto_payload("s-down", AUTO_PROMPT, cwd),
+                             cfg=cfg, store=store)
+        elapsed = time.monotonic() - started
+        assert out is None, "DRM-7.6: no memory passes -> no recall text"
+        assert len(spawns) == 1
+        assert elapsed < 1.0
+    finally:
+        store.close()
+
+
+def test_tc_drm_22_auto_path_warm_bridge_false_returns_no_results(make_cfg, monkeypatch):
+    """DRM-7.4: bridge_only requires warm_bridge=true; no spawn, no bridge call, no cold searcher."""
+    from mem0_adapter import bridge, dispatcher, local_swap
+
+    cfg = make_cfg(config_json={"warm_bridge": False,
+                                "dream": {"orientation_enabled": False}})
+    monkeypatch.setattr(bridge, "bridge_alive_fast",
+                        lambda c: (_ for _ in ()).throw(AssertionError("bridge checked")))
+    monkeypatch.setattr(bridge, "spawn_bridge_async",
+                        lambda c: (_ for _ in ()).throw(AssertionError("spawn attempted")))
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    cwd = str(Path.cwd())
+    store = _turn2_store(cfg, "s-warm-off", cwd)
+    try:
+        out = dispatcher.run("user-prompt",
+                             _auto_payload("s-warm-off", AUTO_PROMPT, cwd),
+                             cfg=cfg, store=store)
+        assert out is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("bridge_result", ["empty", "all_below_threshold", "none"])
+def test_tc_drm_22_auto_path_no_memory_passes_emits_nothing(
+        make_cfg, monkeypatch, bridge_result):
+    """DRM-7.6: no passing memory (or bridge error/timeout) emits no recall text."""
+    from mem0_adapter import bridge, dispatcher, local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: True)
+    if bridge_result == "empty":
+        monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: [])
+    elif bridge_result == "none":
+        monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: None)
+    else:
+        low = [_hit("low", "TOO-LOW-SEMANTIC", score=0.5, semantic=0.5)]
+        monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: list(low))
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    cwd = str(Path.cwd())
+    sid = f"s-empty-{bridge_result}"
+    store = _turn2_store(cfg, sid, cwd)
+    try:
+        out = dispatcher.run("user-prompt", _auto_payload(sid, AUTO_PROMPT, cwd),
+                             cfg=cfg, store=store)
+        assert out is None
+    finally:
+        store.close()
+
+
+def test_tc_drm_22_auto_path_max_chars_budget(make_cfg, monkeypatch):
+    """DRM-7.5: automatic recall output is capped at recall_mid_session.max_chars (1800)."""
+    from mem0_adapter import bridge, dispatcher, local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    stamp = utc_iso()
+    hits = [_hit(f"long{i}", f"HIT-LONG-{i} " + "x" * 900, score=0.95 - i * 0.01,
+                 session_start=stamp) for i in range(1, 4)]
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: True)
+    monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: list(hits))
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    cwd = str(Path.cwd())
+    store = _turn2_store(cfg, "s-maxchars", cwd)
+    try:
+        out = dispatcher.run("user-prompt", _auto_payload("s-maxchars", AUTO_PROMPT, cwd),
+                             cfg=cfg, store=store)
+        ctx = out["additionalContext"]
+        assert len(ctx) <= 1800
+        assert "HIT-LONG-1" in ctx
+        assert "HIT-LONG-3" not in ctx
+    finally:
+        store.close()
+
+
+def test_tc_drm_22_auto_path_excludes_already_injected_ids(make_cfg, monkeypatch):
+    """DRM-7.5: ids already injected or pulled in this session are never auto-recalled again."""
+    from mem0_adapter import bridge, dispatcher, local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    stamp = utc_iso()
+    hit = _hit("dup-1", "ONE-TIME-AUTO-HIT", score=0.9, session_start=stamp)
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: True)
+    monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: [dict(hit)])
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    cwd = str(Path.cwd())
+    store = _turn2_store(cfg, "s-unseen", cwd)
+    try:
+        out1 = dispatcher.run("user-prompt", _auto_payload("s-unseen", AUTO_PROMPT, cwd),
+                              cfg=cfg, store=store)
+        assert "ONE-TIME-AUTO-HIT" in out1["additionalContext"]
+        out2 = dispatcher.run("user-prompt",
+                              _auto_payload("s-unseen", AUTO_PROMPT + " please", cwd),
+                              cfg=cfg, store=store)
+        assert out2 is None
+    finally:
+        store.close()
+
+
+def test_tc_drm_22_max_injections_per_session_counter(make_cfg, monkeypatch):
+    """DRM-7.5: at most max_injections_per_session (8) automatic injections; mem0.auto_recall:<sid>."""
+    from mem0_adapter import bridge, dispatcher, local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    counter = {"n": 0}
+    response = {"hit": []}
+
+    def fake_bridge_search(*a, **k):
+        return list(response["hit"])
+
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: True)
+    monkeypatch.setattr(bridge, "bridge_search", fake_bridge_search)
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    cwd = str(Path.cwd())
+    sid = "s-budget"
+    store = _turn2_store(cfg, sid, cwd)
+    key = f"mem0.auto_recall:{sid}"
+    try:
+        # an empty result does not consume the injection budget
+        out0 = dispatcher.run("user-prompt", _auto_payload(sid, AUTO_PROMPT, cwd),
+                              cfg=cfg, store=store)
+        assert out0 is None
+        assert store.setting(key) == ""
+        for i in range(1, 9):
+            response["hit"] = [_hit(f"b{i}", f"BUDGET-HIT-{i}", score=0.9)]
+            out = dispatcher.run("user-prompt", _auto_payload(sid, AUTO_PROMPT, cwd),
+                                 cfg=cfg, store=store)
+            assert out is not None, i
+            assert f"BUDGET-HIT-{i}" in out["additionalContext"]
+        assert store.setting(key) == "8"
+        response["hit"] = [_hit("b9", "BUDGET-HIT-9", score=0.9)]
+        out9 = dispatcher.run("user-prompt", _auto_payload(sid, AUTO_PROMPT, cwd),
+                              cfg=cfg, store=store)
+        assert out9 is None
+        assert store.setting(key) == "8"
+    finally:
+        store.close()
+
+
+def test_drm_7_4_bridge_only_calls_retrieve_hits_with_mode_and_timeout(make_cfg, monkeypatch):
+    """DRM-7.4: retrieval='bridge_only' -> _retrieve_hits(mode='bridge_only', timeout=...)."""
+    from mem0_adapter import local_swap
+
+    cfg = make_cfg(config_json={"recall_mid_session": {"top_k": 2}})
+    seen = {}
+
+    def fake_retrieve(cfg_, query, filters, limit, *, mode="auto", timeout=None):
+        seen.update({"mode": mode, "timeout": timeout, "limit": limit,
+                     "filters": filters})
+        return []
+
+    monkeypatch.setattr(local_swap, "_retrieve_hits", fake_retrieve)
+    monkeypatch.setattr(local_swap, "_attach_reopen_status", lambda cfg_, h: h)
+    monkeypatch.setattr(local_swap, "_dup_marked_ids", lambda cfg_: set())
+    res = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg, top_k=2, operation="auto-recall", retrieval="bridge_only",
+        bridge_timeout=0.12, min_semantic=0.78)
+    assert res.succeeded
+    assert seen["mode"] == "bridge_only"
+    assert seen["timeout"] == pytest.approx(0.12)
+
+
+def test_drm_7_4_default_retrieval_keeps_legacy_four_arg_call(make_cfg, monkeypatch):
+    """§8.6.3: retrieval='auto' calls _retrieve_hits(cfg, query, filters, limit) unchanged."""
+    from mem0_adapter import local_swap
+
+    cfg = make_cfg()
+    called = []
+
+    def fake_retrieve(cfg_, query, filters, limit):  # old-signature test double
+        called.append((cfg_, query, filters, limit))
+        return []
+
+    monkeypatch.setattr(local_swap, "_retrieve_hits", fake_retrieve)
+    monkeypatch.setattr(local_swap, "_attach_reopen_status", lambda cfg_, h: h)
+    monkeypatch.setattr(local_swap, "_dup_marked_ids", lambda cfg_: set())
+    res = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg)
+    assert res.succeeded
+    assert len(called) == 1
+
+
+def test_drm_7_4_bridge_only_spawns_async_when_down_and_never_uses_cold(make_cfg, monkeypatch):
+    """DRM-7.4: bridge_only spawns async when warm_bridge=true and the bridge is down."""
+    from mem0_adapter import bridge, local_swap
+
+    cfg = make_cfg(config_json={"warm_bridge": True, "bridge_spawn_wait_seconds": 0})
+    spawns = []
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: False)
+    monkeypatch.setattr(bridge, "spawn_bridge_async", lambda c: spawns.append(c) or True)
+    monkeypatch.setattr(bridge, "bridge_search",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("search called")))
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    res = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg, retrieval="bridge_only", bridge_timeout=0.12)
+    assert res.memories == []
+    assert spawns == [cfg]
+
+    cfg_off = make_cfg(name="warm-off", config_json={"warm_bridge": False})
+    spawns.clear()
+    res2 = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg_off, retrieval="bridge_only", bridge_timeout=0.12)
+    assert res2.memories == []
+    assert spawns == []
+
+
+def test_drm_7_4_bridge_only_timeout_or_error_returns_no_results_and_hits_pass(
+        make_cfg, monkeypatch):
+    """DRM-7.4: bridge_only returns [] on error/timeout and returns hits when warm."""
+    from mem0_adapter import bridge, local_swap
+
+    cfg = make_cfg(config_json={"warm_bridge": True, "bridge_spawn_wait_seconds": 0})
+    monkeypatch.setattr(bridge, "bridge_alive_fast", lambda c: True)
+    monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: None)
+    monkeypatch.setattr(local_swap, "searcher",
+                        lambda c=None: (_ for _ in ()).throw(AssertionError("cold searcher built")))
+    res = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg, retrieval="bridge_only", bridge_timeout=0.12)
+    assert res.memories == []
+
+    warm_hit = _hit("warm-1", "WARM-HIT", score=0.9)
+    monkeypatch.setattr(bridge, "bridge_search", lambda *a, **k: [dict(warm_hit)])
+    monkeypatch.setattr(local_swap, "_attach_reopen_status", lambda cfg_, h: h)
+    monkeypatch.setattr(local_swap, "_dup_marked_ids", lambda cfg_: set())
+    res2 = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg, retrieval="bridge_only", bridge_timeout=0.12, min_semantic=0.78)
+    assert [m["id"] for m in res2.memories] == ["warm-1"]
+
+
+def test_drm_7_3_turn2_precedence_explicit_then_auto_then_nothing(make_cfg, monkeypatch):
+    """DRM-7.3: explicit trigger > automatic recall > nothing; auto kwargs per §8.6.2."""
+    from mem0_adapter import local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    explicit = _StubSearch([_hit("explicit-hit", "EXPLICIT-PATH-HIT", score=0.9)])
+    auto_calls = []
+
+    def fake_local_search(store_, repo_, session_id_, query, **kwargs):
+        import memory_core
+
+        auto_calls.append({"query": query, **kwargs})
+        return memory_core.MemorySearchResult(
+            True, 1, 0, [_hit("auto-hit", "AUTO-PATH-HIT", score=0.9)])
+
+    monkeypatch.setattr(local_swap, "local_search_memories", fake_local_search)
+    cwd = str(Path.cwd())
+    store = _turn2_store(cfg, "s-prec", cwd)
+    try:
+        # 1. explicit trigger phrase (long enough for auto too) -> existing path only
+        out1 = dispatcher_run(cfg, store, "s-prec",
+                              "what did we save about the splunk upgrade process?",
+                              cwd, explicit)
+        assert len(explicit.calls) == 1
+        assert auto_calls == []
+        assert "EXPLICIT-PATH-HIT" in out1["additionalContext"]
+
+        # 2. hashtag trigger -> existing path only
+        out2 = dispatcher_run(cfg, store, "s-prec",
+                              "please check the deployment details #splunk now",
+                              cwd, explicit)
+        assert len(explicit.calls) == 2
+        assert auto_calls == []
+        assert "EXPLICIT-PATH-HIT" in out2["additionalContext"]
+
+        # 3. plain long prompt -> automatic path with the design's kwargs
+        out3 = dispatcher_run(cfg, store, "s-prec", AUTO_PROMPT, cwd, explicit)
+        assert len(explicit.calls) == 2
+        assert len(auto_calls) == 1
+        kw = auto_calls[0]
+        assert kw["retrieval"] == "bridge_only"
+        assert kw["operation"] == "auto-recall"
+        assert kw["top_k"] == 3
+        assert kw["bridge_timeout"] == pytest.approx(0.12)
+        assert kw["min_semantic"] == pytest.approx(0.78)
+        assert "AUTO-PATH-HIT" in out3["additionalContext"]
+
+        # 4. short non-ack prompt without error token or topic keyword -> nothing
+        out4 = dispatcher_run(cfg, store, "s-prec", "hi", cwd, explicit)
+        assert out4 is None
+        assert len(explicit.calls) == 2
+        assert len(auto_calls) == 1
+    finally:
+        store.close()
+
+
+def dispatcher_run(cfg, store, session_id, prompt, cwd, search_fn):
+    from mem0_adapter import dispatcher
+
+    return dispatcher.run("user-prompt", _auto_payload(session_id, prompt, cwd),
+                          cfg=cfg, store=store, search_fn=search_fn)
+
+
+def test_drm_7_3_first_prompt_long_uses_existing_path_not_auto(make_cfg, monkeypatch):
+    """DRM-7.3: a long first prompt uses the existing search path, never automatic recall."""
+    from mem0_adapter import local_swap
+
+    cfg = _auto_cfg(make_cfg)
+    explicit = _StubSearch([_hit("first-hit", "FIRST-PROMPT-HIT", score=0.9)])
+    auto_calls = []
+
+    def fake_local_search(*args, **kwargs):
+        auto_calls.append((args, kwargs))
+        import memory_core
+
+        return memory_core.MemorySearchResult(True, 0, 0, [])
+
+    monkeypatch.setattr(local_swap, "local_search_memories", fake_local_search)
+    cwd = str(Path.cwd())
+    from mem0_adapter import dispatcher
+    import memory_core
+
+    store = memory_core.EvidenceStore(Path(cfg.data_dir) / "evidence.sqlite3")
+    try:
+        out = dispatcher.run("user-prompt",
+                             _auto_payload("s-first", AUTO_PROMPT, cwd),
+                             cfg=cfg, store=store, search_fn=explicit)
+        assert len(explicit.calls) == 1
+        assert auto_calls == []
+        assert "FIRST-PROMPT-HIT" in out["additionalContext"]
+    finally:
+        store.close()

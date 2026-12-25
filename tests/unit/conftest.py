@@ -765,7 +765,17 @@ def lock_holder():
         ready = ctx.Queue()
         proc = ctx.Process(target=hold_lock_target, args=(str(path), ready))
         proc.start()
-        status = ready.get(timeout=30)
+        status = None
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if not proc.is_alive():
+                raise AssertionError(
+                    f"lock holder process exited early (exitcode={proc.exitcode})")
+            try:
+                status = ready.get(timeout=0.2)
+                break
+            except Exception:  # noqa: BLE001 - keep polling until ready or dead
+                continue
         assert status == "locked", "child process did not acquire the lock"
         holder = LockHolder(path, proc, ready)
         created.append(holder)
@@ -785,7 +795,16 @@ def wait_for_lock(path: Path, timeout: float) -> tuple[str, float]:
     proc = ctx.Process(target=wait_lock_target, args=(str(path), timeout, queue))
     proc.start()
     try:
-        return queue.get(timeout=max(30.0, timeout + 20.0))
+        deadline = time.monotonic() + max(30.0, timeout + 20.0)
+        while time.monotonic() < deadline:
+            if not proc.is_alive():
+                raise AssertionError(
+                    f"lock waiter process exited early (exitcode={proc.exitcode})")
+            try:
+                return queue.get(timeout=0.2)
+            except Exception:  # noqa: BLE001 - keep polling until a result or death
+                continue
+        raise AssertionError("lock waiter did not report a result")
     finally:
         try:
             if proc.is_alive():
