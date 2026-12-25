@@ -5,7 +5,7 @@
 - Document ID: `DESIGN-DREAM-003` (supersedes `DESIGN-DREAM-002`).
 - Status: Implementation design. It is the companion of the normative `mem0-dreaming-spec-v2.md` (`SPEC-DREAM-002`).
 - Date: 2026-12-24.
-- Target codebase: `C:\git\github\mem0-companion-online` (master at `4e05bb9`, committed 2026-12-17; `mem0-companion` 0.1.0, `mem0ai` 2.2.1).
+- Target codebase: `C:\git\github\mem0-companion-online` (master at `4e05bb9`, committed 2026-12-17; `mem0-companion` 0.1.0; `mem0ai` 2.2.1).
 - Reference host: Windows Server 2022, 4 vCPU, 32 GiB RAM, CPU only. Qdrant runs on `127.0.0.1:6333`, and an optional local LLM gateway on `127.0.0.1:3030`.
 - Superseded documents (background only): `mem0-dreaming-architecture.md` and `mem0-dreaming-spec.md`.
 - Change rationale: `dreaming-design-cross-review.md`.
@@ -129,7 +129,7 @@ Paths are relative to `adapter/mem0_adapter/` unless another prefix is shown.
 10. `federation.py`
     - `discover_sibling_data_dirs` (`:27-47`) finds sibling `*-plugin` dirs.
     - `FederatedRegistry` (`:50-199`) reads the primary registry first, then siblings.
-
+	- open_federated_registry (:246).
 11. `conversation_mcp.py`
     - `CATEGORIES` (`:43-49`).
     - `call_memory_search` (`:362-400`) passes `store=None`, so pulls are not recorded.
@@ -224,11 +224,11 @@ The ledger uses the same technology as the existing registries (SQLite WAL), so 
    - Reads the L4 index file and evidence settings.
    - Calls the warm bridge on Turn 2+ automatic recall.
    - Never opens the ledger and never imports `mem0`.
-2. Flush worker (`capture.capture_session`, started detached by the hook runner)
+2. Flush worker (`capture.capture_session`, started detached by the hook runner).
    - Writes Qdrant through Mem0 and writes `provenance.db`.
    - Runs the reinforcement pass, which writes the ledger and payload patches under the write lock.
    - May spawn a Dream worker (volume trigger).
-3. MCP server (`conversation_mcp.py`, long-lived per editor window)
+3. MCP server (`conversation_mcp.py`, long-lived per editor window).
    - Reads the federated registry, the ledger and Qdrant.
    - Writes under the write lock for update and delete.
    - Records pulls in its harness's evidence store.
@@ -238,13 +238,13 @@ The ledger uses the same technology as the existing registries (SQLite WAL), so 
 ### 4.4 Component interaction
 
 ```text
-+-------------------- hooks (dispatcher.py) --------------------+
-user prompt --> | Turn 1: read L4 index + pins -> orientation block |
-                |       + existing search (bridge if alive, else cold) |
-                | Turn 2+: explicit trigger -> existing search
-                |          auto recall -> bridge /search only (120 ms) or skip
-                | preCompact / SessionStart(compact): set post-compact flag
-                +----------------------+-------------------------+
+                +--------------------- hooks (dispatcher.py) ----------------------+
+user prompt --> | Turn 1: read L4 index + pins -> orientation block                |
+                |       + existing search (bridge if alive, else cold)             |
+                | Turn 2+: explicit trigger -> existing search                     |
+                |          auto recall -> bridge /search only (120 ms) or skip     |
+                | preCompact / SessionStart(compact): set post-compact flag        |
+                +----------------------+-------------------------------------------+
                                        | handoff
                                        v
 transcript --> capture worker: parse span -> normalize (echo guards) -> mem.add
@@ -272,7 +272,7 @@ MCP server: memory_search (logs pulls) / memory_sources (two-hop) / list / updat
    - `sqlite3.connect(path, timeout=30).`
 
 3. Every table that holds memory, run or proposal data has a `user_id` column, and every query filters on it (DRM-0.3).
-4. No table references `provenance.db` or `evidence.sqlite3` (DRM-0.4). An atomic memory is identified by `memory_id`, the Qdrant point id, which is globally unique. When the own registry matters, `owner_machine_id` is stored next to it.
+4. No table references `provenance.db` or `evidence.sqlite3` (DRM-0.4). An atomic memory is identified by `memory_id`, the Qdrant point id, which is globally unique. When the owning registry matters, `owner_machine_id` is stored next to it.
 5. Writers:
    - the capture worker (reinforcement, volume counter);
    - the MCP server (update and delete cascade);
@@ -643,7 +643,7 @@ Shape B is a Dream artifact (`origin` is `dream`). It never has `session_id`, `r
   "last_seen_at": "2026-12-17T18:22:00Z",
   "encounter_count": 4,
   "dream_run_id": "dream-20261224T073000Z-a1b2c3",
-  "dream_proposal_id": "7e3c9...",
+  "dream_proposal_id": "7e31c9...",
   "source_memory_ids": ["f12a8801-...", "9c04e2a1-...", "3d88c0de-..."],
   "rev": 1
 }
@@ -826,9 +826,9 @@ Recovery never rolls forward. Re-running Dream later recomputes the same proposa
    3. `QDRANT_INSERT` of a refresh: invert field by field, like a patch.
       - When `data` and `hash` still equal their `after` values, re-upsert the point with the previous `data` and `hash`, a dense vector recomputed for the previous text, and the current payload for every other field.
 
+- Each other refreshed field is then restored only where its current value still equals `after`. Fields a later writer changed are kept and reported as conflicts.
 - `rev` is set to the current `rev` plus 1, never to an old value.
 - The artifact row and lineage are restored from `ledger_before_json`.
-- Each other refreshed field is then restored only where its current value still equals `after`. Fields a later writer changed are kept and reported as conflicts.
 4. `INDEX_WRITE`: write `before` only when the current file equals `after`.
 3. `dream restore <memory_id>`: under the lock, patch `archived=false`, `dream_state="active"` and `superseded_by=null`, and update `memory_state`. It works for atomic and Dream points.
 4. Snapshots. Stage 10 creates a Qdrant collection snapshot (`POST /collections/<c>/snapshots`) and a ledger backup before every mutating run. Restoring a snapshot is a manual last resort that loses every write made after it, by any harness. It is documented in `dream status --help` and never automated. The preferred recovery path is the journal rollback.
@@ -872,7 +872,9 @@ ELIDED_TOOL_RESULT = "[mem0 tool result elided]"
 ```
 
 When `exclude.memory_tool_results` is true and the lower-cased tool name matches, the result body is replaced with `ELIDED_TOOL_RESULT`. The arguments and the success-or-error arrow are kept. This also covers prefixed names such as `mcp_mem0-companion_memory_search` and `mem0-companion-memory_search`.
+
 2. Orientation lines: see Section 8.4, item 6.
+
 3. MCP pulls: see Section 8.7.
 
 ### 7.4 Reinforcement pass (`mem0_adapter/reinforce.py`, new)
@@ -910,17 +912,22 @@ cands = searcher.search_similar(
 ```
 
    `_reinforce_filters` returns `{"user_id": cfg.user_id}`, plus `{"project_id": repo.project_id}` when `scope == "project"`.
+   
    2. Drop candidates whose id is in `new_ids`. Also drop candidates that are not strictly older than `N`. Age is decided by the federated registry `created_at`, falling back to the payload `created_at`, then by id order on a tie. This is the legacy dedupe rule (`dedupe.py:107-115`): only the newer side ever points at the older side. Two concurrent flushes of the same fact therefore cannot archive each other.
+   
    3. Walk the rest by descending score:
       - If `entities.conflicts(N.text, C.text)` is true, add an edge `possible_conflict(N -> C)` and continue.
       - Otherwise `C` is the survivor `S`. Stop.
+   
    4. If there is no survivor, continue with the next memory.
+   
    5. `outcome` is `DUPLICATE` when `entities.new_entities(N.text, S.text)` is empty, else `RECURRENCE_WITH_DELTA`.
+   
    6. `source` (see SPEC-DREAM-002 DRM-2.7):
       - `capture_dedupe` when `S.id` is not in `injected`. The fact was established again in this session without being recalled from memory, which is a genuine re-encounter.
       - `capture_dedupe` when `S.id` is in `injected` and `user_evidence(user_msgs, S.text)` holds.
-
-- `recall_echo` otherwise. The new memory most likely restates the recalled one.
+	  - `recall_echo` otherwise. The new memory most likely restates the recalled one.
+	  
 7. Under `locks.qdrant_write_lock(cfg, cfg.reinforce["lock_timeout_seconds"])`:
    1. Revalidate. Re-read `S` and `N` with `payload_ops.get_points`. When `S` is missing or archived, or `N` is missing or already archived, skip this memory (no encounter, no patch) and continue with the next one.
    2. `ledger.add_encounter(S.id, machine_id, session_id, seen_at=session_start, source=source, counted=(source != "recall_echo"), new_memory_id=N.id)`.
@@ -1056,6 +1063,7 @@ def _age_days(meta: dict, created_at: str | None) -> float:
 ```
 
 Without `last_seen_at` this is identical to today's function.
+
 3. `recall.rank` applies the formula in SPEC-DREAM-002 Section 6.7:
 
 ```python
@@ -1069,7 +1077,7 @@ final = min(1.0, (base + ht_bonus + kw_bonus + recurrence) * decay * weight)
 
 For a legacy point, `count` is 1, `decay` 1.0 and `weight` 1.0, so `final` equals today's value exactly. The weights apply only to statuses that Dream sets, so a default install without Dream sees no ranking change.
 
-4. `local_swap._rank` (`local_swap.py:228-247`) keeps its formula but uses the new `age_days`. It is a compatibility function, and `local_search_memories` uses `recall.rank`.
+4. `local_swap._rank` (`local_swap.py:228-247`) keeps its formula but uses the new `_age_days`. It is a compatibility function, and `local_search_memories` uses `recall.rank`.
 
 ### 8.3 Recall formatting
 
@@ -1087,10 +1095,8 @@ The module is standard library only (`json`, `hashlib`, `pathlib`, `datetime`, `
 
 ```python
 def safe_user_id(user_id: str) -> str: ...
-def index_path(cfg) -> Path:
-    # <shared_dir>/dream/dream-index.<safe>.json
-def load_index(cfg) -> dict | None:
-    # None when missing, invalid, other user or schema
+def index_path(cfg) -> Path:                 # <shared_dir>/dream/dream-index.<safe>.json
+def load_index(cfg) -> dict | None:          # None when missing, invalid, other user or schema
 def build_block(cfg, index: dict | None, *, compact: bool) -> list[str]:
 def register_lines(store, session_id: str, repo_id: str, lines: list[str]) -> None:
 def set_post_compact_flag(store, session_id: str) -> None:
@@ -1101,7 +1107,8 @@ def rewrite_without(cfg, memory_ids: set[str]) -> bool:  # delete propagation (1
 
 Rendering rules:
 
-1. Header line: `Mem0 recalled memories (orientation, curated <generated_at date>):`;
+1. Header line: 
+   - `Mem0 recalled memories (orientation, curated <generated_at date>):`;
    - `stale` is appended inside the parentheses when the index is older than `dream.orientation_max_age_days`;
    - with pins only, the header reads `(orientation, operator pins)`.
 2. Lines, in this order:
@@ -1110,10 +1117,15 @@ Rendering rules:
 2. `- Active projects:` followed by entries of the form `<project short name> (<workspace tail>, last <date>): <summary or last title>`.
 3. `- Standing constraints:` followed by the pins, then the index constraints.
 4. `- Memory topics (call memory_search with these tags and your cwd when they appear in tool output):` followed by `#<tag> <topic> (<count>)` entries joined with `,`.
-3. Budget. Full mode uses `dream.orientation_max_chars` (1800). Compact mode uses `dream.orientation_compact_chars` (900) and keeps only the user line, the first two projects and the topic names. If the selected entries exceed the budget, they are truncated at the budget.
+3. Budget. Full mode uses `dream.orientation_max_chars` (1800). Compact mode uses 
+`dream.orientation_compact_chars` (900) and keeps only the user line, the first 
+two projects and the topic names. When the budget is exceeded,entries are dropped in this
+order: topics from the tail, constraints beyond 3, projects beyound 3, user bullets beyond 3, Pins are never dropped. If the pins alone exceed the budget, they are truncated at the budget.
 4. Each bullet line is at most 600 characters. Longer bullets are truncated with `...`.
 5. Citations are never rendered. They exist for validation and delete propagation only.
-6. `register_lines` calls `store.mark_injected(session_id, repo_id, [{"id": "orientation:" + sha1(line)[:8], "memory": line, "score": None} for line in lines])`. The header line is not registered.
+6. `register_lines` calls `store.mark_injected(session_id, repo_id, [{"id": 
+"orientation:" + sha1(line)[:8], "memory": line, "score": None} for line in lines])`. 
+The header line is not registered.
 
 Dispatcher integration (`dispatcher._handle_user_prompt`, `dispatcher.py:173-186`):
 
@@ -1143,8 +1155,7 @@ def _handle_user_prompt(store, payload, cfg, search_fn, *, dialect="copilot"):
     memories = getattr(result, "memories", None) or []
     elif not is_first:
         if index is None and len(prompt.strip()) < int(rms.get("min_prompt_chars", 25)):
-            index = orientation.load_index(cfg)
-            # only for topic keywords
+            index = orientation.load_index(cfg)               # only for topic keywords
         if (trigger.should_auto_recall(prompt, cfg=cfg,
                 topic_keywords=orientation.topic_keywords(index))
                 and _auto_recall_budget_ok(store, session_id, cfg)):
@@ -1178,13 +1189,17 @@ Notes:
    - The vendored `EvidenceStore` has no delete method, and none is needed.
 
 2. Setters in `dispatcher.run` (`dispatcher.py:213-338`):
-   - `orientation.set_post_compact_flag(store, session_id)`.
-2. In the session-start branch: when `str(payload.get("source") or "") == "compact"`, set the flag after `record_session_start`.
+	1. In the `flush` / `session-end` branch, right after the `unknown-session` check and 
+    before `has_unflushed_events` (`dispatcher.py:298`): when 
+   `reason == "pre-compact"`, call `orientation.set_post_compact_flag(store, session_id)`.
+	2. In the `session-start` branch: when `str(payload.get("source") or "") == "compact"`, set the flag after `record_session_start`.
 3. Coverage:
-   - Copilot medium and full, and Codex, register `preCompact` or `PreCompact` (`install.py:37-61`, `:463-469`).
-   - Claude Code medium registers `SessionStart`, which receives `source: compact` (`install.py:205-210`).
+   - Copilot medium and full, and Codex, register `preCompact` or `PreCompact` 
+   (`install.py:37-61`, `:463-469`).
+   - Claude Code medium registers `SessionStart`, which receives `source: compact` 
+   (`install.py:205-210`).
 
-No install change is required.
+	No install change is required.
 4. Copilot can keep running agentic tool steps after a compaction without a new user prompt. The compact block then arrives with the next prompt. The topic trigger instruction in the managed instruction block (Section 8.7) covers the gap.
 
 ### 8.6 Turn 2+ automatic recall
@@ -1210,7 +1225,7 @@ def should_auto_recall(prompt, *, cfg, topic_keywords=()):
     return any(k and k in low for k in topic_keywords)
 ```
 
-`entities` is the standard-library module from Section 7.4, safe to import in a hook.
+	`entities` is the standard-library module from Section 7.4, safe to import in a hook.
 2. `_auto_search` in `dispatcher.py`:
 
 ```python
@@ -1258,8 +1273,7 @@ def _retrieve_hits(cfg, query, filters, limit, *, mode="auto", timeout=None):
         if hits is not None:
             return hits
     elif float(getattr(cfg, "bridge_spawn_wait_seconds", 4.0)) > 0:
-        if bridge.ensure_bridge(cfg):
-            # Legacy blocking path
+        if bridge.ensure_bridge(cfg):            # Legacy blocking path
             hits = bridge.bridge_search(cfg, query, filters=filters, limit=limit,
                                         threshold=0.1, timeout=budget)
             if hits is not None:
@@ -1294,7 +1308,9 @@ if memories and ref.source != "manual":
 2. Resolve `srepo = store.repo_for_session(session_id, cwd)`.
 3. Call `store.mark_injected(session_id, srepo.identity, memories)` and close the store.
 
-Every failure is swallowed. The search itself stays unchanged, and pulled results are never filtered by the unseen set.
+Every failure is swallowed. The search itself stays unchanged, and pulled 
+results are never filtered by the unseen set.
+
 4. Effects:
    - A memory pulled during the session is never pushed again by Turn 2+ automatic recall, because the unseen check uses the same retrievals rows.
    - Pulled text is elided at capture through `_strip_injected` and the tool-result elision (Section 7.3).
@@ -1308,7 +1324,7 @@ Every failure is swallowed. The search itself stays unchanged, and pulled result
    - its mtime is less than 3 s old (the monitor touches it every 1 s, `bridge.py:313-316`);
    - `_pid_alive(pid)` is true.
 
-It makes no network call. The typical cost is under 1 ms.
+	It makes no network call. The typical cost is under 1 ms.
 2. `spawn_bridge_async(cfg) -> bool` performs these steps:
    1. Read `<data_dir>/bridge.spawn`. Return false when the last attempt was less than 30 s ago.
    2. Write the current time to that file.
@@ -1328,24 +1344,28 @@ It makes no network call. The typical cost is under 1 ms.
 3. It acquires locks. `dream_lock(cfg)` with timeout 0. If the lock is held, it prints `skipped: already-running` and exits 0.
 4. `resources.apply_process_limits(cfg)` runs before any numpy or fastembed import (Section 12.3).
 5. `resources.check(cfg)` may defer the run with `DEFERRED_RESOURCE`. `quiescence.check(cfg, trigger, force)` may defer it with `DEFERRED_BUSY` (Section 12.2). Both write a `dream_runs` row with that status and exit 0.
-6. The worker opens the ledger, runs `runctl.reconcile_runs` (Section 6.5), creates the run row (`RUNNING`) and starts a heartbeat thread that updates `heartbeat_at` every 15 s. `run_id` has the form `dream-<UTC %Y%m%dT%H%M%SZ>-<6 random hex>`.
+6. The worker opens the ledger, runs `runctl.reconcile_runs` (Section 6.5), creates the run row (`RUNNING`) and starts a heartbeat thread that updates `heartbeat_at` every 15 s. 
+	- `run_id` has the form `dream-<UTC %Y%m%dT%H%M%SZ>-<6 random hex>`.
+	- The pipeline version constant is `DREAM_PIPELINE_VERSION = "3.0.0"` in `dream/__init__.py`.
 
-The pipeline version constant is `DREAM_PIPELINE_VERSION = "3.0.0"` in `dream/__init__.py`.
-
-7. Stages run in order. Between stages the worker checks the wall lock (`max_wall_seconds`) and the token budgets. When a limit is hit, it skips the remaining LLM stages, still runs Stages 9 and 10 for the proposals it has, and ends with status `PARTIAL`.
+7. Stages run in order. Between stages the worker checks the wall clock 
+	(`max_wall_seconds`) and the token budgets. When a limit is hit, it skips the remaining 
+	LLM stages, still runs Stages 9 and 10 for the proposals it has, and ends with status 
+	`PARTIAL`.
 8. Final status:
    - `PLANNED` in plan mode;
    - `COMPLETED` or `PARTIAL` after a commit;
    - `FAILED` with `error_detail` on an exception.
 
-The worker writes `summary_json`, deletes `dream/tmp/<run_id>/` and releases its locks.
+	The worker writes `summary_json`, deletes `dream/tmp/<run_id>/` and releases its locks.
 9. The process exits after every run. Nothing stays resident.
 
 ### 9.2 Stage 1: collection (`dream/collector.py`, 0 LLM calls)
 
 Inputs:
 
-1. Provenance. `federation.open_federated_registry(cfg)` gives every sibling `provenance.db`. The collector reads each registry's connection directly, read-only:
+1. Provenance. `federation.open_federated_registry(cfg)` gives every sibling 
+	`provenance.db`. The collector reads each registry's con directly, read-only:
 
 ```sql
 SELECT m.memory_id, m.machine_id, m.session_id, m.event_range_start,
@@ -1360,14 +1380,20 @@ LEFT JOIN tombstones t ON t.memory_id = m.memory_id
 WHERE m.sync_state != 'tombstoned' AND t.memory_id IS NULL
 ```
 
-Each row keeps a reference to its registry's data dir, which Stage 2 uses to find the archive. A registry that lacks the capture columns (not yet migrated) yields `NULL` spans.
-2. Qdrant. `QdrantRest.scroll_filtered` pages 250 points at a time with filter `user_id == cfg.user_id`, with `with_payload=True` and `with_vector=True`. The dense vector is `point["vector"]` when it is a list, or `point["vector"][""]` when it is a dict of named vectors. Archived points are loaded too, flagged, and kept out of clustering.
-3. Ledger. The `memory_state`, `dream_artifacts`, `dream_lineage` and recent `memory_encounters` rows of the user, and the checkpoint `watermark_at`.
-4. Evidence. Every harness `evidence.sqlite3` (the primary plus `federation.discover_sibling_data_dirs`) is opened with `sqlite3.connect("file:<path>?mode=ro", uri=True)`. The
-
-collector reads two things:
-- `retrievals` rows with `injected_at > watermark_at`;
-- `MAX(created_at)` per `session_id` from `events`, for the cooldown check.
+	Each row keeps a reference to its registry's data dir, which Stage 2 uses to find the 
+	archive. A registry that lacks the capture columns (not yet migrated) yields NULL 
+	spans.
+2. Qdrant. `QdrantRest.scroll_filtered` pages 250 points at a time with filter 
+	`user_id == cfg.user_id`, `with_payload=True` and `with_vector=True`. The dense vector 
+	is `point["vector"]` when it is a list, or `point["vector"][""]` when it is a dict of 
+	named vectors. Archived points are loaded too, flagged, and kept out of clustering.
+3. Ledger. The `memory_state`, `dream_artifacts`, `dream_lineage` and recent 
+	`memory_encounters` rows of the user, and the checkpoint `watermark_at`.
+4. Evidence. Every harness `evidence.sqlite3` (the primary plus 
+	`federation.discover_sibling_data_dirs`) is opened with 
+	`sqlite3.connect("file:<path>?mode=ro", uri=True)`. The collector reads two things:
+	- `retrievals` rows with `injected_at > watermark_at`;
+	- `MAX(created_at)` per `session_id` from `events`, for the cooldown check.
 
 Classification:
 1. `atomic`: a non-tombstoned row exists in some registry, and the payload origin is not `dream`.
@@ -1402,7 +1428,9 @@ Output: a `Snapshot` object holding, per point, the payload, vector, CAS token, 
 ### 9.3 Stage 2: quality, transcript grounding and recall verification (`dream/analyzer.py`)
 
 Tier 2A (deterministic, 0 LLM calls):
-- Exact duplicate: same normalized text and same project/dirs scope.
+1. Exact duplicate: two members of a tight cluster share `hash`. Propose `DEDUPE`: archive 
+	the newer as `deduped` with `superseded_by=<older>`, and add a `dream_merge` encounter  
+	on the older one.
 2. Near duplicate: cosine of at least 0.95, `entities.conflicts` false and no new entities in either direction. Same `DEDUPE` proposal.
 3. Conflict escalation: a pair with cosine of at least `tight_cosine_threshold` and `entities.conflicts` true goes to Tier 2B cluster triage.
 4. Ambiguity flag: text shorter than 25 characters, or starting with a deictic word (`it`, `this`, `that`, `the issue`, `yesterday`, `today`) and having no entity. The finding `AMBIGUOUS` is recorded in `dream_proposals`, and the memory is excluded from synthesis inputs. No mutation follows.
@@ -1424,18 +1452,23 @@ class Slice:
 def slice_for_memory(cfg, row, *, run_tmp: Path, tail_chars: int) -> Slice | Unverifiable: ...
 ```
 
-1. Decompress in memory when the decompressed size is at most 64 MiB.
+1. Find the archive. Use the row's `sessions.archive_path` when it exists, else
+	`<owner data dir>/archive/<machine_id>/<session_id>`. Use `events.jsonl`, OR
+	`events.jsonl.gz` decompress in memory when the decompressed size is at most 64 MiB.
 2. Return `Unverifiable` with a reason in each of these cases:
-   - no span (no-span);
-
-- no archive or only `messages.jsonl` (no-archive, message-only);
-- the archive is shorter than `capture_cursor_end` (short-archive);
-- the SHA-256 of archive bytes `[start, end)` differs from `capture_span_sha256`, or the stored hash is `NULL` (rotated). This catches the rotation case where the archive kept an older generation's bytes at those offsets;
-- a decompressed size over the cap (too-large).
-3. Read bytes `[start, end)` as the flush, and `[end, end + 262144)` as the tail. Write each to `run_tmp/<memory_id>.flush.jsonl` and `.tail.jsonl`. Parse each with the session's parser. Both ranges belong to the same transcript generation, because the archive only ever appends bytes of the generation it started with.
+	- no span (no-span);
+	- no archive or only `messages.jsonl` (no-archive, message-only);
+	- the archive is shorter than `capture_cursor_end` (short-archive);
+	- the SHA-256 of archive bytes `[start, end)` differs from `capture_span_sha256`, or the stored hash is `NULL` (rotated). This catches the rotation case where the archive kept an older generation's bytes at those offsets;
+	- a decompressed size over the cap (too-large).
+3. Read bytes `[start, end)` as the flush, and `[end, end + 262144)` as the tail. Write 
+	each to `run_tmp/<memory_id>.flush.jsonl` and `.tail.jsonl`. Parse each with 
+	`parser.get_parser(row.parser).parse(path,0)`, the Call
+	`nomalizer.to_messages(parserd.records or parsed.events, cfg)`. When the span has 
+	matches, the archive bytes after `end` belong to the same transcript generation, because the archive only ever appends bytes of the generation it started with.
 4. The claim window is `flush_messages[event_range_start : event_range_end + 1]`. An empty or out-of-range window returns `Unverifiable("window")`.
 5. The tail is the flush messages after the window, followed by the tail messages, cut at `tail_chars`.
-6. Render each message as `[<n>] <ROLE>: <content>`, with each message cut at 1500 characters and the claim window at 4000. Record the indices of tool lines that contain `[truncated]`. The result passes through `redact_before_egress` for the calling tier.
+6. Render each message as `[<n>] <ROLE>: <content>`, with each message cut at 1500 characters and the claim window at 4000. Record the indices of tool lines that contain `[truncated`. The result passes through `redact_before_egress` for the calling tier.
 7. Legacy memory without a span:
    1. Parse the whole archive file, up to 2 MiB.
    2. Slide a window of 6 messages and score each window by the share of the memory's entities plus content words it contains.
@@ -1468,7 +1501,9 @@ Verdict to proposal mapping (DRM-4.4, DRM-4.8):
 ### 9.4 Stage 3: consolidation (`dream/consolidator.py`, smart tier)
 
 1. Input: tight clusters with `SEMANTIC_DUP` or `FRAGMENTS` findings, 2 to 8 active members, none of them in flight.
-2. One call per cluster with schema `ConsolidationProposal`. The prompt requires every backticked span, flag and negation of an archived source to appear in a merge.
+2. One call per cluster with schema `ConsolidationProposal`. The prompt requires every 
+	member's id, text, entities, verbatim flag and entity count. It states the Verbatim and
+	dual-resolution rules, and that every backticked span, flag and negation of an archived source must appear in a merge.
 3. Deterministic post-processing:
    1. `archive_ids` is reduced to members that are not verbatim, not user-asserted and have fewer than 3 entities (DRM-5.2).
    2. `WINNER`: the winner stays as is. Every allowed id in `archive_ids` becomes a `DEDUPE` proposal with a `dream_merge` encounter on the winner.
@@ -1501,7 +1536,7 @@ Verdict to proposal mapping (DRM-4.4, DRM-4.8):
    - `how_verified.kind == "transcript"`: the quote must be a substring of the slice of `how_verified.session_id`, must match `SUCCESS_RE` and must not match `FAILURE_RE`.
 
 ```python
-SUCCESS_RE = re.compile(r"(exit code 0|exited with code 0|\bfailed\b|\bpassed\b|"
+SUCCESS_RE = re.compile(r"(exit code 0|exited with code 0|\b0 failed\b|\bpassed\b|"
                         r"\bsucceeded\b|\bsuccessfully\b|\bworks now\b|"
                         r"\bthat worked\b|\bfixed it\b|\bresolved\b)", re.I)
 FAILURE_RE = re.compile(r"(\bfailed\b(?! 0)|error:|exception|traceback|"
@@ -1515,7 +1550,7 @@ FAILURE_RE = re.compile(r"(\bfailed\b(?! 0)|error:|exception|traceback|"
    - `Traps:` bullets;
    - `Verified:` line.
 
-Its lineage relation is `procedure_from`.
+	Its lineage relation is `procedure_from`.
 5. Unverified candidates stay in `dream_proposals` with status `REJECTED` and reason `unverified-procedure`.
 6. `dream audit-instructions` lists active verified procedures and decisions with `encounter_count >= 3` as a read-only Markdown report on stdout. No file is written.
 
@@ -1585,6 +1620,7 @@ Per proposal, in this order. The first failing rule rejects the proposal with `r
 10. CAS freshness. A batch read of every target's current token, and of every parent cited by an insert or refresh, must equal its Stage 1 token. Otherwise the whole proposal is `ABORTED_CAS`. Stage 10 repeats this check under the write lock (Section 9.11, step 6).
 
 Run-level rules:
+
 11. Blast radius. When the active managed corpus has 40 or more memories and the proposed archives exceed `max_archive_fraction` of it, or total mutations exceed `max_mutations_per_run`, the run ends with `CIRCUIT_BREAKER_TRIPPED` before Stage 10.
 12. Anti-Borges. The projected ratio is `(active artifact chars plus new artifact chars, minus archived artifact chars) divided by active atomic chars`. It must stay at or below `max_dream_to_atomic_char_ratio`, with the absolute allowance of 4000 characters. Excess insert proposals are rejected in order of ascending confidence, then `proposal_id`, until the ratio holds.
 
@@ -1597,9 +1633,8 @@ Run-level rules:
    - The run aborts with `FAILED` if either fails.
    - Older Dream snapshots and backups beyond `snapshot_retention_count` are deleted.
 3. Coalescing. Merge every patch aimed at the same target into one operation, using the rules in Section 6.4, item 3.
-4. Phase A. In one SQLite transaction, write every operation as a `PREPARED` `dream_journal` row with its `seq`, target id, field deltas, insert payload and expected token. Set the run status to
+4. Phase A. In one SQLite transaction, write every operation as a `PREPARED` `dream_journal` row with its `seq`, target id, field deltas, insert payload and expected token. Set the run status to `COMMITTING`.
 
-`COMMITTING`.
 5. Artifact construction (before Phase A), all values deterministic:
    - New artifact: `memory_id = uuid5(DREAM_NAMESPACE, dream_proposal_id)`, where `dream_proposal_id = sha256(run_id + cluster_key + stage + index)`.
    - Refresh: `memory_id` is the existing `update_artifact_id`. The expected token is that artifact's Stage 1 token, and the new payload keeps the artifact's `created_at`.
@@ -1616,16 +1651,20 @@ Run-level rules:
    4. For each `QDRANT_INSERT` of a guarded proposal:
 
 ```python
-mem = llm_provider.memory(cfg)
-vec = mem.embedding_model.embed(data, "add")
-mem.vector_store.insert(vectors=[vec], payloads=[payload], ids=[memory_id])
+mem = llm_provider.memory(cfg);
+vec = mem.embedding_model.embed(data, "add");
+mem.vector_store.insert(vectors=[vec], payloads=[payload], ids=[memory_id]).
 ```
 
-   This is an upsert, so a retry is idempotent. For a refresh, `payload["rev"]` is the re-read current rev plus 1.
+   This is an upsert, so a retry is idempotent. For a refresh, `payload["rev"]` is the 
+   re-read current rev plus 1.
    5. In one SQLite transaction:
-      - apply the ledger changes (`memory_state`, `memory_encounters`, `memory_edges`, `dream_artifacts`, `dream_lineage`, `dream_open_questions`) of the operations that ran, and mark only those rows `APPLIED` with their applied tokens;
+      - apply the ledger changes (`memory_state`, `memory_encounters`, `memory_edges`, `dream_artifacts`, `dream_lineage`, `dream_open_questions`) of the operations 
+	  that ran, and mark only those rows `APPLIED` with their applied tokens;
       - mark the rows of aborted proposals `ABORTED_CAS`, without ledger changes.
-   6. Release the lock, update the heartbeat, and re-check quiescence. If a capture worker became active, finish the current batch and continue with the next one. Batches are short and lock-protected, so continuing is safe.
+   6. Release the lock, update the heartbeat, and re-check quiescence. If a capture 
+	worker became active, finish the current batch and continue with the next one. 
+	Batches are short and lock-protected, so continuing is safe.
 
 7. Index publication, under the write lock:
    1. Re-read the citation targets of the proposed index, and drop every bullet that cites a memory that is now missing, archived or tombstoned.
@@ -1638,10 +1677,11 @@ mem.vector_store.insert(vectors=[vec], payloads=[payload], ids=[memory_id])
 
 ### 9.12 Plan mode and orient-only mode
 
-1. Plan mode (`dream run --plan`):
+1. Plan mode (`dream plan`, or `dream run` while `dream.mode="plan"`):
    - Stages 1 to 9 run.
    - Proposals and their Stage 9 results are written to `dream_proposals`.
-   - Nothing else is written: no Qdrant change, and no ledger change outside `dream_runs` and `dream_proposals`.
+   - Nothing else is written: no Qdrant change, and no ledger change outside `dream_runs` 
+		and `dream_proposals`.
    - The run ends `PLANNED`.
    - `--json` prints the proposals, the projected Anti-Borges ratio and the token usage.
 2. Orient-only mode (`dream run --orient-only`, allowed in plan mode):
@@ -1905,7 +1945,7 @@ The rungs, tried in order (`structured_mode="auto"`):
    - Bedrock Converse: `toolConfig={"tools": [{"toolSpec": {"name": S, "inputSchema": {"json": schema}}}], "toolChoice": {"tool": {"name": S}}}`.
 2. `tool_auto`: the same single tool, with automatic tool choice. The system prompt adds "Respond only by calling the tool S."
 3. `json_schema`: OpenAI only. `response_format={"type": "json_schema", "json_schema": {"name": S, "schema": schema, "strict": False}}`. Other dialects skip this rung.
-4. `json_object`: OpenAI `response_format={"type": "json_object"}`. Other dialects get plain text with the instruction "Reply with one JSON object that matches this schema." The first balanced `{...}` is extracted.
+4. `json_object`: OpenAI `response_format={"type": "json_object"}`. Other dialects get plain text with the instruction "Reply with one JSON object that matches this schema: ...". The first balanced `{...}` is extracted.
 
 Rules:
 
@@ -1997,7 +2037,7 @@ RESERVED = ("synthesized_knowledge",)
    - `memory_state` (or payload defaults);
    - `encounters`, joined to federated sessions for host and title;
    - `derived_artifacts` from `dream_lineage`, filtered on `parent_memory_id`.
-3. The `dup_marks` branch is unchanged.
+3. The existing tombstone and `dup_marks` branches are unchanged.
 4. The existing payload and no-provenance branches are unchanged for non-Dream ids.
 5. `ConversationContext` gains `self.ledger`, opened lazily by a property calling `ledger.open_ledger(cfg)` and closed in `close()`. A ledger failure makes the Dream branch fall back to the payload, and the atomic additions are omitted.
 
@@ -2084,7 +2124,7 @@ One run at a time per OS user, enforced by `<shared_dir>/locks/dream.lock`.
    - Windows: `GlobalMemoryStatusEx` through a `ctypes` `MEMORYSTATUSEX` structure (`ullAvailPhys`).
    - Linux: `os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")`.
    - macOS: the check is skipped and logged as unavailable.
-3. Memory use: Stage 1 holds at most `N × 384` float32 values (about 15 MiB at 10000 points), plus the FastEmbed model (about 250 to 350 MiB).
+3. Memory use: Stage 1 holds at most `N x 384` float32 values (about 15 MiB at 10000 points), plus the FastEmbed model (about 250 to 350 MiB).
 
 ### 12.4 Scheduler adapters (`dream/scheduler.py`)
 
@@ -2092,19 +2132,17 @@ One run at a time per OS user, enforced by `<shared_dir>/locks/dream.lock`.
    - Generated task XML: a daily `CalendarTrigger` at the configured time, `StartWhenAvailable=true`, `ExecutionTimeLimit=PT15M`, `MultipleInstancesPolicy=IgnoreNew`, `Priority=7`, and an `Exec` action whose `Command` is `pythonw.exe` next to `cfg.python_exe` (falling back to `cfg.python_exe`).
    - The action's `Arguments` are `-m mem0_adapter dream run --trigger scheduled --data-dir "<data_dir>"`, and its `WorkingDirectory` is the adapter directory.
 
-```text
-install: schtasks /Create /TN \Mem0CompanionDream /XML <file> /F;
-status: schtasks /Query /TN \Mem0CompanionDream /XML;
-uninstall: schtasks /Delete /TN \Mem0CompanionDream /F.
-```
+- Commands:
+	- install: `schtasks /Create /TN \Mem0CompanionDream /XML <file> /F`;
+	- status: `schtasks /Query /TN \Mem0CompanionDream /XML`;
+	- uninstall: `schtasks /Delete /TN \Mem0CompanionDream /F`.
 
-All three run with no console window.
-
+	All three run with no console window.
 2. Linux, systemd user units:
    - `~/.config/systemd/user/mem0-companion-dream.service`, with `ExecStart`, `WorkingDirectory` and `Nice=10`;
    - `mem0-companion-dream.timer`, with `OnCalendar=*-*-* HH:MM:00` and `Persistent=true`;
    - then `systemctl --user daemon-reload` and `systemctl --user enable --now mem0-companion-dream.timer`.
-   When `systemctl` is missing, a marked crontab line is used instead.
+   - When `systemctl` is missing, a marked crontab line is used instead.
 3. macOS: `~/Library/LaunchAgents/com.mem0companion.dream.plist` with `StartCalendarInterval`, loaded with `launchctl bootstrap gui/<uid> <plist>`.
 4. There is one task per OS user. Installing from another harness data dir replaces it and prints the data dir the task now uses.
 5. The generated XML, unit and plist texts are pure functions, golden-tested in unit tests.
@@ -2121,8 +2159,11 @@ All three run with no console window.
    - a ledger section with row counts per table, archived counts per `dream_state`, and encounter counts per source;
    - a dream section with enabled, mode, the last run's id, status and time, the index age and generator, and the schedule status;
    - `auto_recall` set to `active`, `inactive (warm_bridge=false)` or `inactive (disabled)`.
+   
    Every section opens its SQLite files with `mode=ro`.
-3. `dream status [--json]` prints the last 10 runs, the counts and the orientation index summary. `dream inspect <run_id>` prints the run's proposals grouped by stage, with their status, reject rule, targets and diffs.
+3. `dream status [--json]` prints the last 10 runs, the counts and the orientation index 
+	summary. `dream inspect <run_id>` prints the run's proposals 
+	grouped by stage, with their status, reject rule, targets and diffs.
 
 4. Reinforcement events are logged to `<data_dir>/logs/reinforce.jsonl`. Each record holds the ids, outcome, source and cosine, and never the memory text.
 
@@ -2160,7 +2201,10 @@ All paths are under `adapter/mem0_adapter/`.
 
 4. `locks.py`: `FileLock`, `LockTimeout`, `qdrant_write_lock`, `dream_lock` (Section 6.1). Phase 1A.
 5. `payload_ops.py`: `get_points`, `token`, `patch_payload`, `PatchResult` (Section 6.3). Phase 1A.
-6. `qdrant_rest.py`: `_request` and `QdrantRest`, moved verbatim from `migrate.py:232-345`. Adds `create_payload_index(field, schema)`, `ensure_payload_indexes(cfg)`, `delete_snapshot(name)`. Phase 1A.
+6. `qdrant_rest.py`: `_request` and `QdrantRest`, moved verbatim from `migrate.py:232-345`. 
+	- Additions: `for_cfg(cfg)`, `retrieve(ids, with_vector=False`, `set-payload(payload, ids,wait=True`, `scroll-filtered(filter, *, with_vector, limit=250)`, `create_payload_index(field, schema)`, `ensure_payload_indexes(cfg)`, `delete_snapshot(name)`. 
+	- `migrate.py` re-imports both names, so existing imports and tests keep working.
+	- Phase 1A.
 7. `reinforce.py`: `run_pass` and `observe_recalls` (Sections 7.4 and 7.5). Phase 1A.
 8. `orientation.py`: the index reader, renderer, registration, post-compact flag and rewrite (Section 8.4). Phase 1A.
 9. `dream/__init__.py`: `DREAM_PIPELINE_VERSION = "3.0.0"`, and `DREAM_NAMESPACE`, a fixed `uuid.UUID` literal chosen once at implementation time and never changed.
@@ -2181,10 +2225,10 @@ All paths are under `adapter/mem0_adapter/`.
    - new `Config` attributes, including `shared_dir`, `bridge_spawn_wait_seconds` and `bridge_search_timeout_ms`;
    - the validators `_validate_reinforce`, `_validate_recall_mid_session`, `_validate_dream` and `_validate_llm_smart`;
    - the `reinforce` plus `dedupe >= 80` warning.
-2. `provenance.py` (Phase 1A): three `_ensure_column` calls and the `capture_span` keyword on `link_memory` (Section 5.3).
+2. `provenance.py` (Phase 1A): three `_ensure_column` calls and the `capture_span` 
+	keyword on `link_memory` (Section 5.3).
 3. `capture.py` (Phase 1A, volume trigger Phase 1C, alias barrier Phase 2):
    - stamping and the `session_start` fallback in `build_metadata` (Section 7.1);
-
    - `span_start`, `span_end` and `span_sha256`, passed to `link_memory`;
    - `reinforce.run_pass` before the dedupe post-pass, with archived ids removed from `new_memories`, and `reinforce.observe_recalls` after every successful flush;
    - the volume trigger at the end of a successful capture;
@@ -2210,6 +2254,7 @@ All paths are under `adapter/mem0_adapter/`.
     - `_handle_user_prompt` rewritten as in Section 8.4;
     - `_emit`, `_auto_search`, `_auto_recall_budget_ok` and `_auto_recall_budget_consume`;
     - post-compact flag setters in `run`.
+	
     `recall_output` keeps its signature.
 11. `conversation_mcp.py`:
 
@@ -2252,7 +2297,7 @@ All paths are under `adapter/mem0_adapter/`.
 1. FakeQdrantRest: an in-memory dict of points, with `retrieve`, `set_payload` (merge), `upsert`, `scroll_filtered` (evaluating `must`, `must_not` and `match`), `snapshot` and `create_payload_index`. It is used for `payload_ops`, the collector and the committer.
 2. FakeMemory: an object with `vector_store.insert(vectors, payloads, ids)`, `vector_store.get`, `embedding_model.embed(text, action)` (a deterministic hash vector) and `update` and `delete`, which record calls. It is injected with `llm_provider.set_memory_factory_for_tests`.
 3. FakeSearcher: `search` and `search_similar`, honoring `exclude_archived` and `exclude_origins`, with scripted cosine scores.
-4. FakeLLM: patched into `dream.llm.StructuredLLM._send`. It records `(tier, schema_name, messages)`, returns scripted JSON, and can raise a capability-style 400 to exercise the ladder.
+4. FakeLLM: patched into `dream.llm.StructuredLLM._send`. It records `(tier, schema name, messages)`, returns scripted JSON, and can raise a capability-style 400 to exercise the ladder.
 5. A sibling data-dir fixture builds `tmp/.mem0/vscode-copilot-plugin` and `tmp/.mem0/claude-code-plugin`, each with a `provenance.db` and an `evidence.sqlite3`, plus `tmp/.mem0/shared`.
 6. Multi-flush transcript fixtures: a Copilot `events.jsonl` and a Claude Code JSONL transcript, captured in three flushes. Variants cover a failing tool result, a later fix, a truncated tool result and a rotation.
 
