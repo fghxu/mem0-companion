@@ -67,4 +67,26 @@ def validate_merge(cfg, merge_text: str, sources: list[dict]) -> dict:
     return {"status": "VALIDATED", "reject_rule": None, "reject_reason": None}
 
 
-__all__ = ["validate_proposal", "validate_merge", "SUCCESS_RE", "FAILURE_RE"]
+def enforce_antiborges(
+    cfg, proposals: list[dict], *, active_atomic_chars: int, active_artifact_chars: int,
+) -> list[dict]:
+    """Reject excess insert proposals by ascending confidence then proposal_id."""
+    dream = getattr(cfg, "dream", {}) or {}
+    ratio = float(dream.get("max_dream_to_atomic_char_ratio", 0.65))
+    allowance = 4000
+    inserts = sorted(
+        [proposal for proposal in proposals if proposal.get("action_type") == "INSERT"],
+        key=lambda proposal: (float(proposal.get("confidence") or 0), str(proposal.get("proposal_id") or "")),
+    )
+    rejected = []
+    projected = active_artifact_chars
+    for proposal in inserts:
+        projected += len(str(proposal.get("text") or ""))
+        if projected > active_atomic_chars * ratio + allowance:
+            rejected.append(proposal)
+        else:
+            projected -= len(str(proposal.get("text") or ""))
+    return rejected
+
+
+__all__ = ["validate_proposal", "validate_merge", "enforce_antiborges", "SUCCESS_RE", "FAILURE_RE"]

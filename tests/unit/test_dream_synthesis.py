@@ -113,8 +113,8 @@ def test_tc_drm_40_antiborges_rejects_lowest_confidence_first(make_cfg):
     from mem0_adapter.dream import validator
 
     proposals = [
-        {"proposal_id": "b", "action_type": "INSERT", "confidence": 0.8, "text": "x" * 100},
-        {"proposal_id": "a", "action_type": "INSERT", "confidence": 0.7, "text": "y" * 100},
+        {"proposal_id": "b", "action_type": "INSERT", "confidence": 0.8, "text": "x" * 5000},
+        {"proposal_id": "a", "action_type": "INSERT", "confidence": 0.7, "text": "y" * 5000},
     ]
     rejected = validator.enforce_antiborges(
         make_cfg(config_json={"dream": {"max_dream_to_atomic_char_ratio": 0.0}}),
