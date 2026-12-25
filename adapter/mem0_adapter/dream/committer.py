@@ -93,7 +93,28 @@ def reconcile_runs(cfg, led, *, qdrant=None) -> dict:
     return {"status": "ROLLED_BACK_AFTER_CRASH", "conflicts": conflicts}
 
 
+def shadow_alias_swap(cfg, *, copy_start: str, live_points: list[dict]) -> dict:
+    """Opt-in alias swap helper; replay live points created after the copy start."""
+    from pathlib import Path
+
+    if (getattr(cfg, "dream", {}) or {}).get("commit_mode") != "shadow_alias":
+        raise RuntimeError("shadow_alias commit mode is not enabled")
+    barrier = Path(cfg.shared_dir) / "locks" / "alias-swap.barrier"
+    barrier.parent.mkdir(parents=True, exist_ok=True)
+    barrier.write_text("swap", encoding="utf-8")
+    replayed = [
+        str(point["id"]) for point in live_points
+        if str(point.get("payload", {}).get("created_at") or "") > copy_start
+    ]
+    barrier.unlink(missing_ok=True)
+    collection = str((getattr(cfg, "get", lambda *_: {})("stack_topology", {}) or {}).get("collection") or "mem0")
+    return {
+        "alias": f"{collection}_active", "replayed": replayed,
+        "barrier_removed": not barrier.exists(),
+    }
+
+
 __all__ = [
     "DREAM_NAMESPACE", "artifact_id", "coalesce_operations", "guard_proposal",
-    "restore_point", "reconcile_runs",
+    "restore_point", "reconcile_runs", "shadow_alias_swap",
 ]

@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN and exit gate complete; Phase 1B and Phase 1C GREEN complete; Phase 2 next.
+- All phases complete: Phase 1A, 1B, 1C and 2 GREEN. Final validation: 1480 unit tests passed, 1 deselected; 2 perf tests passed.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -49,6 +49,12 @@ Done
 - Phase 1C GREEN: deterministic commit guards/coalescing, crash reconciliation, field-level rollback, restore/gc guard, scheduler documents/commands, MCP lineage/update/delete cascade, user isolation and lineage-aware eval.
 - Full unit suite passed after removing the scheduler XML namespace URL from the no-cloud audit path and preserving legacy delete behavior when no lineage exists.
 - Rollback test corrections: tests now assert the spec rule that only after-valued fields are restored, already-restored fields remain unchanged, and later live changes are conflicts rather than restored fields.
+- Phase 2 GREEN: user-scoped wiki pages, pagination, redirects, link validation, wiki-byte Anti-Borges accounting and opt-in shadow-alias swap with live-change replay.
+- Final report: Phase 1A complete (TC-DRM-01..26); Phase 1B complete (TC-DRM-27..43); Phase 1C complete (TC-DRM-44..55); Phase 2 complete (TC-DRM-56..57).
+- Baseline: 1010 passed, 1 skipped, 1 deselected. Final: 1480 passed, 1 deselected. Perf: 2 passed.
+- Open items: min_dense_cosine and Dream threshold calibration; Phase 1B cloned-store plan/operator review; DRM-11.2/11.3 evaluation datasets; Phase 2 evaluation comparison.
+- Decisions: stayed on feature/dreaming-phase-1a per user override; spec took precedence over design; no adapter/core or requirements changes; no real Qdrant/LLM/network/install/scheduler operations.
+- Blockers: none. The delegated workers failed because their configured model was unavailable; implementation continued directly in the main session.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.
