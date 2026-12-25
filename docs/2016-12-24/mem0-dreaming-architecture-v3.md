@@ -2201,7 +2201,7 @@ All paths are under `adapter/mem0_adapter/`.
 4. `locks.py`: `FileLock`, `LockTimeout`, `qdrant_write_lock`, `dream_lock` (Section 6.1). Phase 1A.
 5. `payload_ops.py`: `get_points`, `token`, `patch_payload`, `PatchResult` (Section 6.3). Phase 1A.
 6. `qdrant_rest.py`: `_request` and `QdrantRest`, moved verbatim from `migrate.py:232-345`. 
-	- Additions: `for_cfg(cfg)`, `retrieve(ids, with_vector=False)`, `set-payload(payload, ids,wait=True)`, `scroll-filtered(filter, *, with_vector, limit=250)`, `create_payload_index(field, schema)`, `ensure_payload_indexes(cfg)`, `delete_snapshot(name)`. 
+	- Additions: `for_cfg(cfg)`, `retrieve(ids, with_vector=False)`, `set_payload(payload, ids,wait=True)`, `scroll_filtered(filter, *, with_vector, limit=250)`, `create_payload_index(field, schema)`, `ensure_payload_indexes(cfg)`, `delete_snapshot(name)`. 
 	- `migrate.py` re-imports both names, so existing imports and tests keep working.
 	- Phase 1A.
 7. `reinforce.py`: `run_pass` and `observe_recalls` (Sections 7.4 and 7.5). Phase 1A.
