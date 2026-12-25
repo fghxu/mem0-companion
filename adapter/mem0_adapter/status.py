@@ -370,6 +370,107 @@ def _llm_key_source(cfg) -> str:
     return "unset"
 
 
+LEDGER_TABLES = (
+    "memory_state", "memory_encounters", "memory_edges", "dream_counters",
+    "dream_runs", "dream_checkpoints", "dream_cluster_cache", "dream_artifacts",
+    "dream_lineage", "dream_proposals", "dream_journal", "dream_open_questions",
+    "dream_topic_pages",
+)
+
+
+def _ledger_summary(cfg) -> dict[str, Any]:
+    path = Path(cfg.shared_dir) / "memory-ledger.db"
+    summary: dict[str, Any] = {
+        "present": False, "tables": {table: 0 for table in LEDGER_TABLES},
+        "archived_by_dream_state": {}, "encounters_by_source": {},
+    }
+    if not path.is_file():
+        return summary
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            summary["present"] = True
+            for table in LEDGER_TABLES:
+                try:
+                    summary["tables"][table] = int(
+                        con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    )
+                except sqlite3.Error:
+                    summary["tables"][table] = None
+            try:
+                summary["archived_by_dream_state"] = {
+                    str(state): int(count)
+                    for state, count in con.execute(
+                        "SELECT dream_state, COUNT(*) FROM memory_state "
+                        "WHERE user_id=? AND archived=1 GROUP BY dream_state",
+                        (cfg.user_id,),
+                    ).fetchall()
+                }
+            except sqlite3.Error:
+                pass
+            try:
+                summary["encounters_by_source"] = {
+                    str(source): int(count)
+                    for source, count in con.execute(
+                        "SELECT encounter_source, COUNT(*) FROM memory_encounters "
+                        "WHERE user_id=? GROUP BY encounter_source",
+                        (cfg.user_id,),
+                    ).fetchall()
+                }
+            except sqlite3.Error:
+                pass
+        finally:
+            con.close()
+    except sqlite3.Error:
+        summary["error"] = "unreadable"
+    return summary
+
+
+def _dream_summary(cfg) -> dict[str, Any]:
+    from mem0_adapter import orientation
+
+    dream = getattr(cfg, "dream", {}) or {}
+    summary: dict[str, Any] = {
+        "enabled": bool(dream.get("enabled", False)),
+        "mode": dream.get("mode", "plan"),
+        "last_run_id": None, "last_run_status": None, "last_run_at": None,
+        "index_age_days": None, "index_generator": None, "schedule": "not-installed",
+    }
+    path = Path(cfg.shared_dir) / "memory-ledger.db"
+    if path.is_file():
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            try:
+                row = con.execute(
+                    "SELECT run_id,status,COALESCE(completed_at,started_at) FROM dream_runs "
+                    "WHERE user_id=? ORDER BY started_at DESC LIMIT 1",
+                    (cfg.user_id,),
+                ).fetchone()
+                if row:
+                    summary.update({
+                        "last_run_id": row[0], "last_run_status": row[1], "last_run_at": row[2],
+                    })
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
+    try:
+        index = orientation.load_index(cfg)
+        if index:
+            summary["index_generator"] = index.get("generator")
+            generated = index.get("generated_at")
+            if generated:
+                when = datetime.fromisoformat(str(generated).replace("Z", "+00:00"))
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                summary["index_age_days"] = max(
+                    0.0, (datetime.now(timezone.utc) - when).total_seconds() / 86400
+                )
+    except (OSError, ValueError):
+        pass
+    return summary
+
+
 def status_report(*, paths_only: bool = False) -> dict[str, Any]:
     """Build the report. Never raises: a broken file degrades to ``exists: false``."""
     cfg = load_config_safe()
@@ -416,6 +517,15 @@ def status_report(*, paths_only: bool = False) -> dict[str, Any]:
         for entry in report["legacy_data_dirs"]
     ]
     report["registry"] = _registry_summary(Path(cfg.registry_path))
+    report["ledger"] = _ledger_summary(cfg)
+    report["dream"] = _dream_summary(cfg)
+    rms = getattr(cfg, "recall_mid_session", {}) or {}
+    if not rms.get("enabled", True):
+        report["auto_recall"] = "inactive (disabled)"
+    elif not cfg.warm_bridge:
+        report["auto_recall"] = "inactive (warm_bridge=false)"
+    else:
+        report["auto_recall"] = "active"
     report["llm"] = {
         "provider": (getattr(cfg, "llm", {}) or {}).get("provider"),
         "base_url": (getattr(cfg, "llm", {}) or {}).get("base_url"),

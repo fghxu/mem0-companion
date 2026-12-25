@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN, steps 1-6 implemented and targeted tests green; step 7 next.
+- Phase 1A GREEN, steps 1-7 implemented and targeted tests green; exit-gate defaults next.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -35,6 +35,8 @@ Done
 - Existing test_memory_crud.py::test_pi_50_memory_list_returns_provenance now expects top_k=15 for limit=5 because DRM-10.2 explicitly requires over-fetch min(300, limit*3). The production payload-helper call remains compatible with legacy doubles that lack lock_held.
 - Phase 1A GREEN step 6: MCP categories and validation, pull logging, lifecycle metadata/rows, Dream reopen branch, memory_list filtering/sorting, write locks and delete-time index rewrite.
 - Step 6 targeted tests and existing MCP/CRUD/reopen suites passed; full pre-existing suite passed.
+- Phase 1A GREEN step 7: status ledger/dream/auto_recall sections and installer harness defaults.
+- Step 7 targeted tests passed. Full unit suite passed once; a repeat had 1393 passed and the known flaky test_mcp_audit.py::test_two_writers_no_interleaving failed once. No unrelated production change made.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.

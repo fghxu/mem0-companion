@@ -1013,9 +1013,22 @@ def write_config(data_dir: Path, params: dict, *,
     it (merge order: base seed -> existing sibling config -> params).
     """
     data_dir = Path(data_dir)
+    is_new_config = not (data_dir / "config.json").exists()
     data_dir.mkdir(parents=True, exist_ok=True)
     path = data_dir / "config.json"
     merged: dict = _seed_from_base_data_dir(data_dir, base_data_dir)
+    if is_new_config and data_dir.name in (
+        "vscode-copilot-plugin", "claude-code-plugin", "codex-plugin"
+    ):
+        merged.update({
+            "warm_bridge": True,
+            "bridge_spawn_wait_seconds": 0,
+            "bridge_port": {
+                "vscode-copilot-plugin": 8791,
+                "claude-code-plugin": 8792,
+                "codex-plugin": 8793,
+            }[data_dir.name],
+        })
     if path.exists():
         try:
             existing = json.loads(path.read_text(encoding="utf-8-sig"))
