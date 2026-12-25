@@ -64,7 +64,7 @@ Each gap below was verified against `mem0-companion-online` at `4e05bb9` and, wh
    - Live capture uses project-focused extraction instructions (`capture.py:45-58`). The personal-facts prompt exists only in the vendored cloud client (`core/memory_core.py:84`, used at `:2025`). The local store therefore rarely holds identity, role or preference facts.
 2. G-DRM-02 Turn 2+ silence. After the first prompt, `trigger.should_search` fires only on a configured trigger phrase or an inline `#hashtag` (`trigger.py:38-42`).
 3. G-DRM-03 Recurrence creates duplicates and stale recency.
-   - Mem0 2.2.1 is add-only. Its only dedupe is an exact MD5 match against the top 10 hits filtered by `user_id` and `run_id` (`mem0/memory/main.py:918-1060`, `:926`, `:1023`). Capture passes (`capture.py:430-436`).
+   - Mem0 2.2.1 add(Infer=True) is add-only. Its only dedupe is an exact MD5 match against the top 10 hits filtered by `user_id` and `run_id` (`mem0/memory/main.py:918-1060`, `:926`, `:1023`). Capture passes run_id=session_id (`capture.py:430-436`).
    - The echo guard strips only verbatim recalled spans of 30 or more characters (`normalizer.py:26`, `:123-131`). MCP `memory_search` results inside tool lines are never stripped.
    - `dedupe` defaults to 0 (`config.py:59`). Its merge band (80 or higher) rewrites the survivor text and hard-deletes the new point (`dedupe.py:127-147`), and it never records an encounter date.
    - Recency is computed from `session_start` (`recall.py:215-226`, `local_swap.py:215-226`), so a fix re-encountered today still ranks as old.
@@ -73,7 +73,7 @@ Each gap below was verified against `mem0-companion-online` at `4e05bb9` and, wh
    - Each harness data dir (`vscode-copilot-plugin`, `claude-code-plugin`, `codex-plugin`) owns its own `provenance.db` with its own `machine_id` (`federation.py:3-12`, `harnesses.py`).
    - All harnesses write the same Qdrant collection.
    - `memories` has a foreign key to `sessions` in the same file (`provenance.py:36-43`, `PRAGMA foreign_keys=ON` at `:75`). A table in one harness file cannot reference a memory owned by another harness.
-6. Single LLM tier.
+6. G-DRM-06 Single LLM tier.
    - `config.py` exposes one `llm` block (`config.py:110-129`).
    - Every `llm_provider` helper reads `cfg.llm` directly.
    - With the default `provider="auto"` and an empty `base_url`, the provider resolves to `stack`, which has no standalone LLM: `build_llm` raises (`llm_provider.py:409-418`). Port `3030` appears only as a doctor probe (`local_swap.py:31`, `:628`).
@@ -81,7 +81,7 @@ Each gap below was verified against `mem0-companion-online` at `4e05bb9` and, wh
 8. G-DRM-08 No cross-process write coordination.
    - No lock exists anywhere under `adapter/`.
 
-   - `Mem0 update_memory` copies the whole stored payload and writes it back (`mem0/memory/main.py:2072-2087`), so a concurrent flag change can be reverted.
+   - `Mem0 _update_memory` copies the whole stored payload and writes it back (`mem0/memory/main.py:2072-2087`), so a concurrent flag change can be reverted.
 9. G-DRM-09 The warm bridge lifecycle does not fit mid-chat recall.
    - `ensure_bridge` spawns the bridge and waits up to about 4 s (`bridge.py:276-284`).
    - `_retrieve_hits` falls back to the cold searcher whenever `bridge_fallback` is true (`local_swap.py:293-317`).
@@ -199,7 +199,7 @@ No new provider value (such as `ollama`) is added to `LLM_PROVIDERS`.
 7. DRM-1.7 Structured output MUST use the ladder in DESIGN-DREAM-003 Section 10.3: forced tool call, then single-tool automatic choice, then JSON schema response format, then JSON object with one validate-and-repair retry.
    - The first capability error moves a `(provider, base_url, model)` triple down the ladder for the rest of the run.
    - `structured_mode` MAY pin a rung.
-   - When `reasoning` is true, `forced_tool_choice` and `temperature` MUST NOT be sent. On OpenAI-dialect calls, `max_completion_tokens` replaces `max_tokens`.
+   - When `reasoning` is true, forced tool choice and `temperature` MUST NOT be sent. On OpenAI-dialect calls, `max_completion_tokens` replaces `max_tokens`.
 
 8. DRM-1.8 Every Dream request MUST:
    - pass through `redact_before_egress(messages, view)` for the tier's section;
@@ -316,7 +316,8 @@ It MUST NOT carry `session_id`, `run_id`, `agent_id`, `actor_id` or `role`.
 2. DRM-4.2 The verdict MUST be UNVERIFIABLE, without an LLM call, when:
    - the memory has no capture span (legacy rows, message-only sessions, `memory_add`);
    - the archive file is missing or shorter than `capture_cursor_end`;
-   - the SHA-256 of archive bytes `[capture_cursor_start, capture_cursor_end)` differs from `capture_span_sha256`, or the stored hash is `NULL`. A transcript rotation leaves an older generation's bytes at those offsets, and parsing yields no messages for the window.
+   - the SHA-256 of archive bytes `[capture_cursor_start, capture_cursor_end)` differs from `capture_span_sha256`, or the stored hash is `NULL`. A transcript rotation leaves an older generation's bytes at those offsets, the archive cursor alone cannot detect that; 
+   - parsing yields no messages for the window.
 
 Legacy memories without a span MAY be located by text similarity over the whole session. If the best window's similarity is below 0.80, the verdict stays UNVERIFIABLE.
 
@@ -329,10 +330,10 @@ Legacy memories without a span MAY be located by text similarity over the whole 
    3. CONTRADICTED_NO_FIX: `archived=true`, `dream_state="quarantined"`, `epistemic_status="quarantined"`.
    4. UNVERIFIABLE: `epistemic_status="unverifiable"`. Never archived on this basis.
 5. DRM-4.5 Memories with `memory_source="memory_add"` or `verbatim=true` are user-asserted. They MUST NOT be corrected or quarantined by Stage 2. Stage 2 MAY mark them `user_asserted`.
-6. DRM-4.6 When the failure-relevant part of a slice contains the normalizer truncation marker (`[truncated]`), success MUST NOT be inferred from that part.
+6. DRM-4.6 When the failure-relevant part of a slice contains the normalizer truncation marker (`[truncated`), success MUST NOT be inferred from that part.
 7. DRM-4.7 Tier 2A deterministic screening MUST escalate a pair to the LLM, never auto-merge it, when `entities.conflicts` is true.
 8. DRM-4.8 Contradiction outcomes:
-   1. Temporal supersession in the same scope: the older memory gets `archived=true`, `dream_state="superseded"`, `valid_until=<newer>` and `superseded_by=<newer id>`.
+   1. Temporal supersession in the same scope: the older memory gets `archived=true`, `dream_state="superseded"`, `valid_until=<newer session_start>` and `superseded_by=<newer id>`.
    2. Scope difference (project, OS, environment, host): both stay active. Each gets a payload `scope_qualifier` string, and a `contradicts` edge is written with the qualifier.
    3. Unresolvable: both stay active with the same `conflict_group_id`.
 9. DRM-4.9 Dream MUST NOT change the data text of an atomic memory for any reason.
@@ -479,7 +480,7 @@ At most `recall_mid_session.max_injections_per_session` (8) automatic injections
    6. in one ledger transaction per batch, apply the ledger changes of the operations that ran and mark only those rows `APPLIED` with the applied token. Rows of aborted proposals are marked `ABORTED_CAS`;
    7. publish the orientation index under the write lock, after dropping bullets whose citations are no longer active;
    8. verify read-back parity;
-   9. advance the checkpoint to `min(run_start, earliest_deferred_seed)` and mark the run `COMPLETED`.
+   9. advance the checkpoint to `min(run start, earliest deferred seed)` and mark the run `COMPLETED`.
 
 6. DRM-8.6 Dream MUST NOT write `provenance.db` or Mem0's `memory-history.db`.
 7. DRM-8.7 Crash recovery. Before Stage 1, a run MUST reconcile every `COMMITTING` run whose heartbeat is older than 300 s. It replays journal rows in `seq` descending order with the field-level inverse rule, for `PREPARED` and `APPLIED` rows alike:
@@ -531,7 +532,7 @@ A cluster whose key is cached as `CLEAN` is skipped with 0 LLM calls.
     - federated `sessions.updated_at`;
     - evidence `retrievals.injected_at`.
 
-Seeds deferred by a run (in-flight sessions, unfinished sessions, budget limits) MUST hold the checkpoint back. The new watermark is `min(run_started_at, earliest deferred seed timestamp)`.
+Seeds deferred by a run (in-flight sessions, unfinished sessions, budget limits) MUST hold the checkpoint back. The new watermark is `min(run started_at, earliest deferred seed timestamp)`.
 
 ### 5.10 DRM-9 Recall ranking and filtering (Phase 1A)
 
@@ -752,7 +753,7 @@ Configuration rules:
 
 ### 6.3 Orientation index file
 
-Path: `<shared_dir>/dream/dream-index.<safe_user_id>.json`
+Path: `<shared_dir>/dream/dream-index.<safe_user_id>.json.`
 
 ```json
 {
@@ -935,12 +936,12 @@ final       = min(1.0, (base + ht_bonus + kw_bonus + recurrence) * decay * w_epi
 ### 7.1 Phase 1A: runtime foundation (no LLM, no Dream writes)
 
 - DRM-0 (all): shared directory, ledger, locks, payload revision, payload helper, capture span columns.
-- DRM-2 (all): metadata stamping, reinforcement, echo control, recall-observed/MCP pull logging, tool-result elision.
+- DRM-2 (all): metadata stamping, reinforcement, echo control, recall-observed, MCP pull logging, tool-result elision.
 - DRM-3.1, DRM-3.2 and DRM-3.9: category constants and validation, and the reopen Dream branch (harmless before Dream artifacts exist).
 - DRM-6.1, DRM-6.2, DRM-6.5 to DRM-6.10: the orientation reader, pins-only orientation, post-compact re-injection.
 - DRM-7 (all): automatic mid-chat recall and the bridge changes.
 - DRM-9 (all): archived exclusion, semantic score, ranking and badges.
-- DRM-10.1 and DRM-10.2: new MCP row fields and the `memory_list` archived filter;
+- DRM-10.1 and DRM-10.2: new MCP row fields and the `memory_list` archived filter.
 - DRM-11.4: status output for the ledger and auto recall.
 
 Exit gate:
@@ -983,7 +984,7 @@ Exit gate: TC-DRM-56 and TC-DRM-57 pass. Wiki and search together beat search al
 
 ## 8. Acceptance Tests
 
-All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or a REST double, and temporary SQLite files. Unit tests go under `tests/unit/`; tests that need a live local stack under `tests/integration/`. Test files are named `test_dream_*.py`, `test_ledger.py`, `test_reinforce.py`, `test_orientation.py`, `test_auto_recall.py` and `test_llm_smart.py`, as listed in DESIGN-DREAM-003 Section 16.
+All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or a REST double, and temporary SQLite files. Unit tests go under `tests/unit/`, tests that need a live local stack under `tests/integration/`. Test files are named `test_dream_*.py`, `test_ledger.py`, `test_reinforce.py`, `test_orientation.py`, `test_auto_recall.py` and `test_llm_smart.py`, as listed in DESIGN-DREAM-003 Section 16.
 
 ### 8.1 Phase 1A tests
 
@@ -999,12 +1000,12 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
    - The MCP timeout returns `write-lock-timeout` with `retryable: true`.
 4. TC-DRM-04 (DRM-0.9, DRM-0.10).
    - `patch_payload` increments `rev`.
-   - A stale expected token returns `cas-conflict` without writing.
+   - A stale expected_token returns `cas-conflict` without writing.
    - A Mem0 `update()` changes the token.
 5. TC-DRM-05 (DRM-2.1). Captured memories carry `first_seen_at` and `last_seen_at` equal to the session start, and `encounter_count` equal to 1, on both capture paths. A memory from the third flush of a Copilot session (no `session.start` event in that flush) carries the registry row's `session_start`, not an empty value.
 6. TC-DRM-06 (DRM-2.4-2.7, DRM-2.9). The same fix is captured in a new session 60 days later. Expected:
    - 0 new active points;
-   - the survivor keeps `last_seen_at` equal to the new session start and `encounter_count` 2;
+   - the survivor keeps `first_seen_at`, has `last_seen_at` equal to the new session start and `encounter_count` 2;
    - one `capture_dedupe` encounter row;
    - the new point is archived as `deduped` with `superseded_by`;
    - no `mem.update`, `mem.delete` or tombstone call;
@@ -1058,7 +1059,7 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
     - `memory_add(category="personal_profile")` succeeds.
     - `memory_add(category="synthesized_knowledge")` raises `ToolInputError`.
     - `memory_search(category="synthesized_knowledge")` is accepted.
-26. TC-DRM-26 (DRM-7.10, DRM-11.4). `status` reports `auto_recall: inactive` and the ledger summary.
+26. TC-DRM-26 (DRM-7.10, DRM-11.4). `status` reports `auto_recall: inactive (warm-bridge=false)` and the ledger summary.
 
 ### 8.2 Phase 1B tests
 
@@ -1069,11 +1070,11 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
    - A non-loopback smart `base_url` with inherited `allow_cloud_egress=false` fails validation.
    - A smart `openai` provider with an empty `base_url` and inherited `allow_cloud_egress=false` fails validation (vendor-default origin).
 2. TC-DRM-28 (DRM-1.5).
-   - With `provider=stack` and only `llm_smart.model` set, calls go to the stack base URL with that model.
+   - With `provider stack` and only `llm_smart.model` set, calls go to the stack base URL with that model.
    - With `llm_smart.base_config` pointing at a different stack template, the smart tier uses that template's endpoint.
    - A stack with no resolvable endpoint fails with `llm-config`.
 3. TC-DRM-29 (DRM-1.7).
-   - A fake server that rejects tool choice causes a fallback to the next rung, and the run remembers it.
+   - A fake server that rejects tool_choice causes a fallback to the next rung, and the run remembers it.
    - With `reasoning=true`, no `temperature` and no forced tool choice are sent.
 4. TC-DRM-30 (DRM-1.9). With a recording fake LLM, Stage 2B and 7A calls use the fast tier, and Stages 2C, 3, 4, 5, 6 and 7B use the smart tier.
 5. TC-DRM-31 (DRM-4.1). For a session captured in three flushes, re-parsing the second flush's span reproduces exactly the normalized messages that capture saw.
@@ -1104,7 +1105,7 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
     - A second plan with no changes makes 0 LLM calls (cache hits).
     - A retrieval from a session that was still active during run 1 is verified by run 2. The watermark did not skip it.
 16. TC-DRM-42 (DRM-6.3, DRM-6.4).
-    - `--orient-only --no-llm` writes projects and topics.
+    - dream run `--orient-only --no-llm` writes projects and topics.
     - Projects include only sessions that own memories of the current user.
     - LLM bullets with missing or archived citations are dropped.
     - Each user gets a separate index file.
@@ -1144,7 +1145,9 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
 11. TC-DRM-54 (DRM-8.4). Proposals archiving more than 25 percent of a corpus of 40 or more trip the circuit breaker before Stage 10.
 12. TC-DRM-55 (DRM-8.9, DRM-8.10).
     - `dream restore` reactivates an archived point.
-    - `dream gc` refuses to run while `dream.allow_hard_delete` is false.
+    - `dream gc` refuses to run while `allow_hard_delete` is false.
+
+### 8.4 Phase 2 tests
 
 1. TC-DRM-56 (DRM-12.1-12.5).
    - Pages stay within 600 lines.
@@ -1236,7 +1239,7 @@ All tests are deterministic. They use a fake LLM, a scratch Qdrant collection or
 
 9. Archived exclusion moved to the Qdrant REST layer, so the dedupe scan, evaluation and bridge inherit it.
 10. Defined the encounter arithmetic and made the ledger its authority. Payload values are a cache.
-11. Dream artifacts are inserted with deterministic ids through Mem0's `vector_store.insert`, not `mem.add`. Dream never writes `provenance.db` or `memory-history.db`.
+11. Dream artifacts are inserted with deterministic ids through Mem0's `vector store`, not `mem.add`. Dream never writes `provenance.db` or `memory-history.db`.
 12. The journal stores field-level deltas. Rollback and crash recovery never overwrite later live changes.
 13. Added `personal_profile` as a user-writable category, and defined the category constants outside the vendored core.
 14. Defined the behavior of `memory_list`, `memory_update` and `memory_delete` for Dream artifacts and their parents, including delete propagation.
