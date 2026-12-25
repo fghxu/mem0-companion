@@ -1,4 +1,149 @@
-- `Config.__init__` exposes keys as explicit attributes (`:465-521`).
+# Mem0 Companion - Dreaming and Smart Recall Architecture (Revision 3)
+
+## 1. Document Control
+
+- Document ID: `DESIGN-DREAM-003` (supersedes `DESIGN-DREAM-002`).
+- Status: Implementation design. It is the companion of the normative `mem0-dreaming-spec-v2.md` (`SPEC-DREAM-002`).
+- Date: 2026-12-24.
+- Target codebase: `C:\git\github\mem0-companion-online` (master at `4e05bb9`, committed 2026-12-17; `mem0-companion` 0.1.0, `mem0ai` 2.2.1).
+- Reference host: Windows Server 2022, 4 vCPU, 32 GiB RAM, CPU only. Qdrant runs on `127.0.0.1:6333`, and an optional local LLM gateway on `127.0.0.1:3030`.
+- Superseded documents (background only): `mem0-dreaming-architecture.md` and `mem0-dreaming-spec.md`.
+- Change rationale: `dreaming-design-cross-review.md`.
+- Research inputs: `anthropic-agent-memory-dreaming-review.md`, `mem0-dreaming-evaluation.md`, `agentic-memory-dreaming-research.md`, `mem0-dreaming-readiness-audit.md`.
+- Requirement IDs (`D-DRM-*`, `DRM-*`, `NFR-DRM-*`, `TC-DRM-*`) refer to `SPEC-DREAM-002`.
+
+### 1.1 Contents
+
+1. Document Control
+2. Summary
+3. Upstream Baseline
+4. System Topology
+5. Storage Design
+6. Concurrency, Integrity and Recovery
+
+7. Capture-Time Behavior
+8. Runtime Recall
+9. Dream Pipeline
+10. Dual-Tier LLM
+11. MCP and Provenance Surface
+12. Scheduling, Triggers and Resource Control
+13. Observability
+14. Error Handling
+15. Module Layout and Touchpoints
+16. Testing Strategy
+17. Implementation Roadmap
+18. Alternatives Considered
+19. Appendices
+
+### 1.2 Reading guide for implementers
+
+1. Implement in the phase order of Section 17. Each phase is shippable on its own.
+2. Section 15 lists every file to create or change, with its phase.
+3. Sections 5 to 12 hold the details referenced from Section 15. Read only the sections your current phase touches.
+4. When this design and `SPEC-DREAM-002` disagree, the specification wins. Report the conflict.
+
+## 2. Summary
+
+### 2.1 Purpose
+
+This design describes how to add five capabilities to `mem0-companion` without new services or packages:
+
+1. Offline "dreaming", a ten-stage, checkpointed, reversible pipeline that verifies, consolidates, synthesizes and organizes memories.
+2. Capture-time encounter reinforcement, so that a recurring problem updates one memory (`first_seen_at`, `last_seen_at`, `encounter_count`, encounter history) instead of creating duplicates.
+3. Runtime recall that orients the agent on Turn 1 even for a keyword-free prompt, survives context compaction, and injects relevant memories automatically on Turn 2 and later.
+4. Dream-created knowledge in a dedicated `synthesized_knowledge` category with two-hop provenance back to the original chat sessions.
+5. A second, higher-reasoning LLM tier (`llm_smart`) that inherits everything from the existing `llm` section unless overridden.
+
+### 2.2 What changed from DESIGN-DREAM-002
+
+1. A shared ledger SQLite file replaces Dream tables in the per-harness `provenance.db`. The harnesses share one Qdrant collection but keep separate registries, so per-harness foreign keys could not work (Section 4.1).
+2. All writers share one OS file lock and a payload revision counter. The CAS token became `(hash, updated_at, rev)` (Section 6).
+3. Reinforcement is a new capture pass. The legacy dedupe merge band, which rewrites and hard-deletes, is untouched and is not used for reinforcement (Section 7.4).
+4. Capture records the transcript byte span of every memory, so Stage 2 can re-parse the exact evidence (Section 7.2, Section 9.3).
+5. Dream inserts points with deterministic ids through Mem0's vector store, and journals field-level deltas, so retries and rollbacks never duplicate data or clobber later writes (Section 6.4, Section 9.11).
+6. Mid-chat recall uses only the warm bridge and never waits for bridge startup. Turn 1 no longer blocks on `ensure_bridge` (Section 8.6 to Section 8.8).
+7. `llm_smart` inherits from `llm` field by field, through a section view that reuses every existing `llm_provider` helper (Section 10).
+8. The orientation index has a deterministic core, cited LLM bullets and operator pins, and lives once per user in the shared directory (Section 8.4, Section 9.8).
+9. No `scipy`, `psutil` or `filelock`: clustering uses `numpy`, and locks and resource checks use the standard library.
+
+### 2.3 Design principles
+
+1. Additive and reversible. Every new behavior is behind configuration, every Dream mutation is journaled and reversible, and nothing is hard-deleted automatically.
+2. The ledger is authoritative. Qdrant payload fields such as `encounter_count` or `archived` are caches that the ledger can rebuild.
+3. Hooks stay fast and dumb. Hook processes read one small JSON file and talk to the bridge. They never open the ledger, never import `mem0` and never wait for a spawn.
+4. One writer discipline. Any process that changes an existing point holds the shared write lock and bumps `rev`.
+5. Ground truth wins. Claims are checked against archived transcripts. Evidence quotes are verified deterministically, never trusted.
+6. Dual resolution. Granular facts stay searchable next to summaries. Verbatim memories are immutable.
+7. Vendored core untouched. Everything lives under `adapter/mem0_adapter/`.
+
+## 3. Upstream Baseline
+
+### 3.1 Repository and runtime facts
+
+1. The adapter runs inside the Mem0 stack virtual environment (`cfg.python_exe`). Adapter code is standard-library Python plus whatever `mem0ai` and `fastembed` bring (`adapter/requirements.txt`). `numpy`, `pydantic` and `qdrant-client` are present as transitive dependencies. `scipy`, `psutil` and `filelock` are not guaranteed.
+2. Each harness has its own data dir under `<home>/.mem0/`: `vscode-copilot-plugin` (also used by Copilot CLI), `claude-code-plugin` and `codex-plugin` (`harnesses.py`). Each data dir has its own `config.json`, `provenance.db`, `evidence.sqlite3`, `archive-index.db`, `archive/`, `pending/` and `logs/`.
+3. All data dirs point at the same Qdrant collection. The collection name comes from `recall.load_topology(cfg)["collection"]` (`recall.py:39-77`). Never hard-code a name.
+4. `adapter/core/` is vendored byte-for-byte from `mem0-oss`. `handoff.py:5-6` states the rule, and `adapter/core/.sync-manifest.json` records it.
+
+### 3.2 Module facts this design depends on
+
+Paths are relative to `adapter/mem0_adapter/` unless another prefix is shown.
+
+1. `dispatcher.py`
+   - `run` routes the hook actions (`:213`). `session-start` records evidence and returns `None` (`:236-240`).
+   - `_handle_user_prompt` (`:173-186`) calls `memory_core.record_user_prompt` (`is_first` is "no earlier user_prompt event", `core/memory_core.py:1293-1301`). It then returns early when `trigger.should_search` is false.
+   - The `flush` and `session-end` actions (`:276-299`) return early when there are no unflushed events (`:298`).
+   - `recall_output` (`:147-162`) emits `additionalContext`, or the Claude `hookSpecificOutput` envelope.
+2. `trigger.py`: `should_search` (`:28-42`). It applies the length rule on the first prompt, and trigger phrases or hashtags afterwards.
+3. `local_swap.py`
+   - `local_search_memories` (`:381-495`): over-fetch, `_attach_reopen_status`, category post-filter (`:435-437`), `dup_marks` exclusion (`:448-450`), `recall.rank`, `dedupe_same_session`, then `store.unseen` and `store.mark_injected` when a store and session are given (`:462-472`).
+   - `_retrieve_hits` (`:293-317`): uses `ensure_bridge`, and falls back cold when `bridge_fallback` is true.
+   - `set_memory_payload_fields` (`:184-198`): best-effort payload patch.
+   - `_age_days` and `_rank` (`:215-247`) duplicate the recency logic of `recall.py`.
+4. `recall.py`
+   - `build_qdrant_filter` (`:111-150`) supports `AND`, `OR` and `NOT`.
+   - `score_and_rank` (`:177-208`) blends semantic and BM25 scores.
+   - `_age_days` (`:215-226`) and `rank` (`:228-268`) compute recency.
+   - `dedupe_same_session` (`:271-302`) keeps hits without a session id.
+   - `format_recall` (`:359-435`) renders the output.
+   - `Searcher.search` (`:502-541`) and `Searcher.search_similar` (`:543-567`) use REST only and never import `mem0`.
+
+5. `bridge.py`
+   - Single-instance pid lock with a heartbeat (`:91-139`).
+   - `BridgeServer` (`:203-215`) is a `ThreadingHTTPServer` sharing one `Searcher`.
+   - Client health timeout 0.5 s and search timeout 5 s (`:229-250`).
+   - `ensure_bridge` spawns the bridge and polls for up to about 4 s (`:276-284`).
+   - The bridge exits after 30 idle minutes (`:39`).
+6. `capture.py`
+   - `capture_session` (`:239`) parses from the provenance cursor (`:268`, `:305`), archives, and normalizes with injected-span stripping (`:386-394`).
+   - It calls `mem.add(..., run_id=session_id, metadata=md)` per batch (`:417-457`), advances the cursor (`:461-467`), then runs the dedupe post-pass (`:469-485`).
+   - `build_metadata` (`:172-194`) builds the payload metadata.
+   - The message-only path is `:502-605`.
+7. `normalizer.py`: `_tool_line` (`:36-49`) renders tool results. `_strip_injected` (`:123-131`) elides verbatim injected spans of 30 characters or more.
+8. `dedupe.py`: bands and thresholds (`:29-47`). `run_post_pass` (`:61-153`) marks duplicates (40 to 79) or merges with `mem.update` plus `mem.delete` plus a tombstone (80 and up).
+9. `provenance.py`
+   - The DDL (`:20-49`) contains `sessions.origin CHECK(origin IN ('live','backfill'))` and the `memories` foreign key to `sessions`.
+   - `_migrate` and `_ensure_column` (`:81-95`) add columns.
+   - `link_memory` (`:193-215`) never rewrites `session_id`.
+   - `session_for_memory` (`:261-272`) excludes tombstoned rows.
+10. `federation.py`
+    - `discover_sibling_data_dirs` (`:27-47`) finds sibling `*-plugin` dirs.
+    - `FederatedRegistry` (`:50-199`) reads the primary registry first, then siblings.
+
+11. `conversation_mcp.py`
+    - `CATEGORIES` (`:43-49`).
+    - `call_memory_search` (`:362-400`) passes `store=None`, so pulls are not recorded.
+    - `_memory_row` (`:403-428`).
+    - `call_memory_add` (`:431-596`) resolves the session at `:470`.
+    - `call_memory_list` (`:629-648`): `get_all` with no archived filter.
+    - `call_memory_update` (`:651-692`) and `call_memory_delete` (`:695-716`).
+    - `call_memory_sources` (`:719-795`) returns `no-provenance` plus the STOP instruction for unknown ids.
+    - `ConversationContext` (`:815`) opens the federated registry.
+12. `reopen.py`: `STOP_INSTRUCTION` (`:28-33`). `status_for` (`:55-138`) returns reason `no-session-id` when the payload has no session.
+13. `config.py`
+    - `DEFAULTS` (`:31-154`): `warm_bridge` false (`:55`), `dedupe` 0 (`:59`), and the 15-key `llm` block with `allow_cloud_egress` false (`:110-129`).
+    - `LLM_PROVIDERS` (`:180`), `_env_overrides` (`:283-302`), `_validate_llm` (`:378-440`).
+    - `Config.__init__` exposes keys as explicit attributes (`:465-521`).
 
 14. `llm_provider.py`
    - `DIALECT_RULES` (`:64-75`), `select_provider` (`:114-131`), `resolve_key` (`:186-224`, keyring user `"llm"` at `:167`), `build_mem0_config` (`:251-294`), `redact_before_egress` (`:323-338`), `memory` (`:356-373`).
