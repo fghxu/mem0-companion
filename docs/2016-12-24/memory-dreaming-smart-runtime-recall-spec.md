@@ -64,7 +64,7 @@ Each gap below was verified against `mem0-companion-online` at `4e05bb9` and, wh
    - Live capture uses project-focused extraction instructions (`capture.py:45-58`). The personal-facts prompt exists only in the vendored cloud client (`core/memory_core.py:84`, used at `:2025`). The local store therefore rarely holds identity, role or preference facts.
 2. G-DRM-02 Turn 2+ silence. After the first prompt, `trigger.should_search` fires only on a configured trigger phrase or an inline `#hashtag` (`trigger.py:38-42`).
 3. G-DRM-03 Recurrence creates duplicates and stale recency.
-   - Mem0 2.2.1 add(Infer=True) is add-only. Its only dedupe is an exact MD5 match against the top 10 hits filtered by `user_id` and `run_id` (`mem0/memory/main.py:918-1060`, `:926`, `:1023`). Capture passes run_id=session_id (`capture.py:430-436`).
+   - Mem0 2.2.1 `add(Infer=True)` is add-only. Its only dedupe is an exact MD5 match against the top 10 hits filtered by `user_id` and `run_id` (`mem0/memory/main.py:918-1060`, `:926`, `:1023`). Capture passes `run_id=session_id` (`capture.py:430-436`).
    - The echo guard strips only verbatim recalled spans of 30 or more characters (`normalizer.py:26`, `:123-131`). MCP `memory_search` results inside tool lines are never stripped.
    - `dedupe` defaults to 0 (`config.py:59`). Its merge band (80 or higher) rewrites the survivor text and hard-deletes the new point (`dedupe.py:127-147`), and it never records an encounter date.
    - Recency is computed from `session_start` (`recall.py:215-226`, `local_swap.py:215-226`), so a fix re-encountered today still ranks as old.
@@ -912,7 +912,7 @@ Dream artifacts never supply the footer's session id.
 <sep> seen 3x <sep> first 2026-10-14 <sep> last 2026-12-17
 ```
 
-3. Scope qualifier. When `scope_qualifier` is set, the bullet text is prefixed with `CONFLICT [<qualifier>]:`.
+3. Scope qualifier. When `scope_qualifier` is set, the bullet text is prefixed with `CONFLICT [<qualifier>]:`. (one trailing space)
 4. Orientation block. It starts with the line in `DRM-6.6` and is emitted before the recall heading. It counts against `dream.orientation_max_chars`, not `max_context_chars`.
 
 ### 6.7 Ranking formula

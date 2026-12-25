@@ -3,7 +3,7 @@
 ## 1. Document Control
 
 - Document ID: `DESIGN-DREAM-003` (supersedes `DESIGN-DREAM-002`).
-- Status: Implementation design. It is the companion of the normative `mem0-dreaming-spec-v2.md` (`SPEC-DREAM-002`).
+- Status: Implementation design. It is the companion of the normative `memory-dreaming-smart-runtime-recall-spec.md` (same folder) (`SPEC-DREAM-002`).
 - Date: 2026-12-24.
 - Target codebase: `C:\git\github\mem0-companion-online` (master at `4e05bb9`, committed 2026-12-17; `mem0-companion` 0.1.0; `mem0ai` 2.2.1).
 - Reference host: Windows Server 2022, 4 vCPU, 32 GiB RAM, CPU only. Qdrant runs on `127.0.0.1:6333`, and an optional local LLM gateway on `127.0.0.1:3030`.
@@ -1085,7 +1085,7 @@ For a legacy point, `count` is 1, `decay` 1.0 and `weight` 1.0, so `final` equal
 
 1. `meta.get("origin") == "dream"`. Emit the header `[synthesized_knowledge <sep> <dream_kind> <sep> <n> memories / <k> sessions <sep> first <date> <sep> last <date> <sep> id=<full id>]`, then the bullet. `sid` stays empty, so the artifact never becomes the footer source (the existing full_id is `None` and `sid` checks).
 2. `encounter_count >= 2` on an atomic memory. Append `<sep> seen <n>x <sep> first <date> <sep> last <date>` inside the existing session header.
-3. A `scope_qualifier` is present. Prefix the bullet text with `CONFLICT [<qualifier>]:`.
+3. A `scope_qualifier` is present. Prefix the bullet text with `CONFLICT [<qualifier>]:`. (one trailing space).
 
 `<sep>` is the separator character the existing header already uses (`recall.py:396-397`). Do not introduce a new one.
 
@@ -1113,10 +1113,10 @@ Rendering rules:
    - with pins only, the header reads `(orientation, operator pins)`.
 2. Lines, in this order:
 
-1. `- User:` followed by the pins (`dream.orientation_pins.user_profile`), then the index `user_profile` texts, joined with `;`.
+1. `- User:` followed by the pins (`dream.orientation_pins.user_profile`), then the index `user_profile` texts, joined with `";"`.
 2. `- Active projects:` followed by entries of the form `<project short name> (<workspace tail>, last <date>): <summary or last title>`.
 3. `- Standing constraints:` followed by the pins, then the index constraints.
-4. `- Memory topics (call memory_search with these tags and your cwd when they appear in tool output):` followed by `#<tag> <topic> (<count>)` entries joined with `,`.
+4. `- Memory topics (call memory_search with these tags and your cwd when they appear in tool output):` followed by `#<tag> <topic> (<count>)` entries joined with `","`.
 3. Budget. Full mode uses `dream.orientation_max_chars` (1800). Compact mode uses 
 `dream.orientation_compact_chars` (900) and keeps only the user line, the first 
 two projects and the topic names. When the budget is exceeded,entries are dropped in this
@@ -1341,7 +1341,7 @@ results are never filtered by the unseen set.
 
 1. The CLI parses its arguments. When `--data-dir` is given, it sets `os.environ["MEM0_CODE_DATA_DIR"]`, then calls `config.load_config()`. Config errors exit non-zero.
 2. `dream run` returns `skipped: disabled` (exit 0) when `dream.enabled` is false, unless `--force` is given. `--delay SEC` sleeps first; the idle trigger uses 900 s.
-3. It acquires locks. `dream_lock(cfg)` with timeout 0. If the lock is held, it prints `skipped: already-running` and exits 0.
+3. It acquires `locks.dream_lock(cfg)` with timeout 0. If the lock is held, it prints `skipped: already-running` and exits 0.
 4. `resources.apply_process_limits(cfg)` runs before any numpy or fastembed import (Section 12.3).
 5. `resources.check(cfg)` may defer the run with `DEFERRED_RESOURCE`. `quiescence.check(cfg, trigger, force)` may defer it with `DEFERRED_BUSY` (Section 12.2). Both write a `dream_runs` row with that status and exit 0.
 6. The worker opens the ledger, runs `runctl.reconcile_runs` (Section 6.5), creates the run row (`RUNNING`) and starts a heartbeat thread that updates `heartbeat_at` every 15 s. 
@@ -2341,7 +2341,7 @@ All paths are under `adapter/mem0_adapter/`.
 
 ### 16.4 How to run
 
-```text
+```powershell 
 cd C:\git\github\mem0-companion-online
 python -m pytest tests/unit -q
 python -m pytest tests/integration -q -m integration
