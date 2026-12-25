@@ -1120,7 +1120,7 @@ Rendering rules:
 3. Budget. Full mode uses `dream.orientation_max_chars` (1800). Compact mode uses 
 `dream.orientation_compact_chars` (900) and keeps only the user line, the first 
 two projects and the topic names. When the budget is exceeded,entries are dropped in this
-order: topics from the tail, constraints beyond 3, projects beyound 3, user bullets beyond 3, Pins are never dropped. If the pins alone exceed the budget, they are truncated at the budget.
+order: topics from the tail, constraints beyond 3, projects beyond 3, user bullets beyond 3. Pins are never dropped. If the pins alone exceed the budget, they are truncated at the budget.
 4. Each bullet line is at most 600 characters. Longer bullets are truncated with `...`.
 5. Citations are never rendered. They exist for validation and delete propagation only.
 6. `register_lines` calls `store.mark_injected(session_id, repo_id, [{"id": 
@@ -1420,7 +1420,7 @@ Clustering (numpy only):
 4. Thematic clusters: union-find over pairs with cosine of at least `theme_cosine_threshold`, or with the same `project_id` and the same primary category and cosine of at least `theme_cosine_threshold - 0.05`. Only components that span at least 2 distinct sessions are kept.
 5. Cluster cache. The key follows DRM-8.15. A key cached as `CLEAN` is skipped. After Stage 10 (or at the end of plan mode), every evaluated cluster is written as `CLEAN` if it produced no applied
 
-proposal, or `PROCESSED` otherwise.
+	proposal, or `PROCESSED` otherwise.
 6. Budget: at most `max_clusters_per_run` tight clusters plus thematic clusters, ordered by the newest member.
 
 Output: a `Snapshot` object holding, per point, the payload, vector, CAS token, provenance row, state row and classification, plus the cluster lists, the verification queue and the recall queue. Every later stage reads only the snapshot; nothing re-reads live state until Stage 9 rule 10.
@@ -1428,6 +1428,7 @@ Output: a `Snapshot` object holding, per point, the payload, vector, CAS token, 
 ### 9.3 Stage 2: quality, transcript grounding and recall verification (`dream/analyzer.py`)
 
 Tier 2A (deterministic, 0 LLM calls):
+
 1. Exact duplicate: two members of a tight cluster share `hash`. Propose `DEDUPE`: archive 
 	the newer as `deduped` with `superseded_by=<older>`, and add a `dream_merge` encounter  
 	on the older one.
@@ -1453,8 +1454,8 @@ def slice_for_memory(cfg, row, *, run_tmp: Path, tail_chars: int) -> Slice | Unv
 ```
 
 1. Find the archive. Use the row's `sessions.archive_path` when it exists, else
-	`<owner data dir>/archive/<machine_id>/<session_id>`. Use `events.jsonl`, OR
-	`events.jsonl.gz` decompress in memory when the decompressed size is at most 64 MiB.
+	`<owner data dir>/archive/<machine_id>/<session_id>/`. Use `events.jsonl`, OR
+	`events.jsonl.gz` decompressed in memory when the decompressed size is at most 64 MiB.
 2. Return `Unverifiable` with a reason in each of these cases:
 	- no span (no-span);
 	- no archive or only `messages.jsonl` (no-archive, message-only);
@@ -1463,8 +1464,8 @@ def slice_for_memory(cfg, row, *, run_tmp: Path, tail_chars: int) -> Slice | Unv
 	- a decompressed size over the cap (too-large).
 3. Read bytes `[start, end)` as the flush, and `[end, end + 262144)` as the tail. Write 
 	each to `run_tmp/<memory_id>.flush.jsonl` and `.tail.jsonl`. Parse each with 
-	`parser.get_parser(row.parser).parse(path,0)`, the Call
-	`nomalizer.to_messages(parserd.records or parsed.events, cfg)`. When the span has 
+	`parsers.get_parser(row.parser).parse(path,0)`, then Call
+	`normalizer.to_messages(parsed.records or parsed.events, cfg)`. When the span hash 
 	matches, the archive bytes after `end` belong to the same transcript generation, because the archive only ever appends bytes of the generation it started with.
 4. The claim window is `flush_messages[event_range_start : event_range_end + 1]`. An empty or out-of-range window returns `Unverifiable("window")`.
 5. The tail is the flush messages after the window, followed by the tail messages, cut at `tail_chars`.
@@ -1501,7 +1502,7 @@ Verdict to proposal mapping (DRM-4.4, DRM-4.8):
 ### 9.4 Stage 3: consolidation (`dream/consolidator.py`, smart tier)
 
 1. Input: tight clusters with `SEMANTIC_DUP` or `FRAGMENTS` findings, 2 to 8 active members, none of them in flight.
-2. One call per cluster with schema `ConsolidationProposal`. The prompt requires every 
+2. One call per cluster with schema `ConsolidationProposal`. The prompt lists every 
 	member's id, text, entities, verbatim flag and entity count. It states the Verbatim and
 	dual-resolution rules, and that every backticked span, flag and negation of an archived source must appear in a merge.
 3. Deterministic post-processing:
@@ -1649,14 +1650,12 @@ Run-level rules:
    2. Guard each proposal before writing anything for it. Re-read the tokens of every target and every cited parent with one `get_points` call. A proposal whose target or parent is missing, archived, or has a changed token is marked `ABORTED_CAS` in full, and none of its operations run. A parent deleted by MCP between Stage 1 and this point therefore can never produce a new artifact. MCP deletes take the same lock (Section 11.6).
    3. For each `QDRANT_PATCH` of a guarded proposal: call `set_payload(after_fields | {"rev": rev + 1}, wait=true)`.
    4. For each `QDRANT_INSERT` of a guarded proposal:
+		- `mem = llm_provider.memory(cfg)`;
+		- `vec = mem.embedding_model.embed(data, "add")`;
+		- `mem.vector_store.insert(vectors=[vec], payloads=[payload], ids=[memory_id])`.
 
-```python
-mem = llm_provider.memory(cfg);
-vec = mem.embedding_model.embed(data, "add");
-mem.vector_store.insert(vectors=[vec], payloads=[payload], ids=[memory_id]).
-```
-
-   This is an upsert, so a retry is idempotent. For a refresh, `payload["rev"]` is the 
+   This is an upsert, so a retry is idempotent. For a refresh, 
+   `payload["rev"]` is the 
    re-read current rev plus 1.
    5. In one SQLite transaction:
       - apply the ledger changes (`memory_state`, `memory_encounters`, `memory_edges`, `dream_artifacts`, `dream_lineage`, `dream_open_questions`) of the operations 
@@ -2202,7 +2201,7 @@ All paths are under `adapter/mem0_adapter/`.
 4. `locks.py`: `FileLock`, `LockTimeout`, `qdrant_write_lock`, `dream_lock` (Section 6.1). Phase 1A.
 5. `payload_ops.py`: `get_points`, `token`, `patch_payload`, `PatchResult` (Section 6.3). Phase 1A.
 6. `qdrant_rest.py`: `_request` and `QdrantRest`, moved verbatim from `migrate.py:232-345`. 
-	- Additions: `for_cfg(cfg)`, `retrieve(ids, with_vector=False`, `set-payload(payload, ids,wait=True`, `scroll-filtered(filter, *, with_vector, limit=250)`, `create_payload_index(field, schema)`, `ensure_payload_indexes(cfg)`, `delete_snapshot(name)`. 
+	- Additions: `for_cfg(cfg)`, `retrieve(ids, with_vector=False)`, `set-payload(payload, ids,wait=True)`, `scroll-filtered(filter, *, with_vector, limit=250)`, `create_payload_index(field, schema)`, `ensure_payload_indexes(cfg)`, `delete_snapshot(name)`. 
 	- `migrate.py` re-imports both names, so existing imports and tests keep working.
 	- Phase 1A.
 7. `reinforce.py`: `run_pass` and `observe_recalls` (Sections 7.4 and 7.5). Phase 1A.
