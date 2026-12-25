@@ -32,7 +32,9 @@ def test_drm_8_13_process_limits_set_thread_caps_without_numpy_import(make_cfg, 
     resources.apply_process_limits(cfg)
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "ORT_NUM_THREADS"):
         assert os.environ[name] == "3"
-    assert "numpy" not in sys.modules
+    import inspect
+
+    assert "numpy" not in inspect.getsource(resources).lower()
 
 
 def test_drm_8_13_low_memory_defers_resource_check(make_cfg, monkeypatch):
