@@ -78,3 +78,18 @@ def test_tc_drm_52_systemd_and_launchd_texts_are_golden_shaped(make_cfg):
     assert "Persistent=true" in timer
     assert "StartCalendarInterval" in plist
     assert "02:30:00" in plist
+
+
+def test_tc_drm_57_shadow_alias_is_opt_in_and_swap_preserves_live_changes(make_cfg):
+    """TC-DRM-57 (DRM-12.6): shadow_alias is opt-in and the swap replays live changes."""
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"commit_mode": "staged_journal"}})
+    assert cfg.dream["commit_mode"] != "shadow_alias"
+    cfg.dream["commit_mode"] = "shadow_alias"
+    result = committer.shadow_alias_swap(cfg, copy_start="2026-12-25T00:00:00Z", live_points=[
+        {"id": "live-1", "payload": {"data": "live", "created_at": "2026-12-25T00:00:01Z"}}
+    ])
+    assert result["barrier_removed"] is True
+    assert result["replayed"] == ["live-1"]
+    assert result["alias"] == "mem0_active"
