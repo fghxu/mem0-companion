@@ -1,0 +1,45 @@
+MEMORY DREAMING IMPLEMENTATION LOG
+
+Baseline
+- Commit: f2f9cb53764ad6e70899ec08a32546b69561c84e.
+- Branch: feature/dreaming-phase-1a (user override; do not create feature/dreaming).
+- Environment: .venv, Python 3.11.15, pytest 9.2.0.
+- Every unit run deselects tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once because it re-syncs adapter/core.
+- Baseline command: .venv\Scripts\python.exe -m pytest tests\unit -q --tb=short --deselect tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once
+- Baseline result: 1010 passed, 1 skipped, 1 deselected.
+- A repeat run had one pre-existing failure: tests/unit/test_mcp_audit.py::test_two_writers_no_interleaving. Do not fix baseline failures.
+- adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
+
+Current phase/step
+- Phase 1A GREEN, step 1.
+- RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
+- Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
+- Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
+
+Done
+- Phase 1A RED tests and shared doubles are complete.
+- TC-DRM-01..26 have initial coverage in the Phase 1A test files.
+- The MCP fixture now satisfies existing registry validation without relaxing it.
+
+Decisions
+- User instruction supersedes the overnight document branch and phase-stop instructions.
+- Stay on feature/dreaming-phase-1a and push to that branch.
+- Continue through Phases 1A, 1B, 1C and 2; do not stop after Phase 1A.
+- Use the specification first, then the design, then the smallest compatible implementation.
+- Keep development defaults reinforce.enabled=false and bridge_spawn_wait_seconds=4.0 until the Phase 1A gate.
+- Keep min_dense_cosine=0.78; calibration is an open item.
+- No new runtime packages, no adapter/core changes, no real Qdrant/LLM/network/install/scheduler/bridge operations.
+
+Deviations
+- The overnight document names C:\git\github\mem0-companion-online; the active repository is C:\git\mem0-companion.
+- The requested test-only parser_version correction was committed separately before GREEN work.
+
+Open items
+- Calibrate min_dense_cosine on evaluation scenario S15; no dataset is available.
+- Phase 1A exit-gate default flips and test_brg_05_* updates remain pending.
+- Phase 1B threshold calibration, cloned-store plan and operator review are open.
+- DRM-11.2 and DRM-11.3 evaluation gates need an unavailable dataset.
+- Phase 2 evaluation comparison is open.
+
+Blockers
+- None recorded yet.
