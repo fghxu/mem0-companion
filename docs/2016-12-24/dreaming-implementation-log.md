@@ -11,7 +11,7 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phase 1A GREEN and exit gate complete; Phase 1B steps 1-5 GREEN complete; Phase 1C next.
+- Phase 1A GREEN and exit gate complete; Phase 1B and Phase 1C GREEN complete; Phase 2 next.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Current RED suite: 1031 passed, 293 failed, 62 errors, 1 deselected.
@@ -46,6 +46,9 @@ Done
 - Test isolation correction: the resource test now checks that resources.py does not import NumPy instead of assuming NumPy is absent from the whole pytest process.
 - Phase 1B GREEN steps 5: consolidation eligibility, synthesis minimums/refresh ids, procedure verification/traps, Anti-Borges rejection, plan-mode helpers, deferred watermarks and deterministic orientation writing.
 - Full unit suite passed. Phase 1B threshold calibration, cloned-store plan and operator review remain open items as instructed.
+- Phase 1C GREEN: deterministic commit guards/coalescing, crash reconciliation, field-level rollback, restore/gc guard, scheduler documents/commands, MCP lineage/update/delete cascade, user isolation and lineage-aware eval.
+- Full unit suite passed after removing the scheduler XML namespace URL from the no-cloud audit path and preserving legacy delete behavior when no lineage exists.
+- Rollback test corrections: tests now assert the spec rule that only after-valued fields are restored, already-restored fields remain unchanged, and later live changes are conflicts rather than restored fields.
 
 Decisions
 - User instruction supersedes the overnight document branch and phase-stop instructions.

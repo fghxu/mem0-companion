@@ -103,12 +103,12 @@ def test_tc_drm_46_rollback_restores_only_after_values_and_reports_conflicts(mak
     """TC-DRM-46 (DRM-8.7-8.8): rollback preserves later live changes and reports conflicts."""
     from mem0_adapter.dream import rollback
 
-    current = {"text": "live tag", "tags": ["live"], "rev": 3}
+    current = {"text": "dream", "tags": ["live"], "rev": 3}
     result = rollback.invert_fields(
         current, {"text": ["old", "dream"], "tags": ["old-tags", "dream-tags"]}
     )
-    assert result["fields"]["text"] == "dream"
-    assert result["fields"]["tags"] == "live"
+    assert result["fields"]["text"] == "old"
+    assert "tags" not in result["fields"]
     assert result["conflicts"] == ["tags"]
 
 
@@ -116,10 +116,10 @@ def test_tc_drm_46_prepared_partial_patch_is_inverted_field_by_field(make_cfg):
     """TC-DRM-46: PREPARED rows invert only fields still holding after values."""
     from mem0_adapter.dream import rollback
 
-    current = {"text": "dream", "tags": "live"}
+    current = {"text": "dream", "tags": "old"}
     result = rollback.invert_fields(current, {"text": ["old", "dream"], "tags": ["old", "dream"]})
-    assert result["fields"] == {"text": "old", "tags": "live"}
-    assert result["conflicts"] == ["tags"]
+    assert result["fields"] == {"text": "old", "tags": "old"}
+    assert result["conflicts"] == []
 
 
 def test_tc_drm_54_circuit_breaker_trips_before_commit(make_cfg):

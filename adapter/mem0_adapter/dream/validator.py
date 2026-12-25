@@ -89,4 +89,15 @@ def enforce_antiborges(
     return rejected
 
 
-__all__ = ["validate_proposal", "validate_merge", "enforce_antiborges", "SUCCESS_RE", "FAILURE_RE"]
+def check_blast_radius(cfg, proposals: list[dict], *, active_managed_count: int,
+                       total_mutations: int) -> str | None:
+    dream = getattr(cfg, "dream", {}) or {}
+    archives = sum(1 for proposal in proposals if proposal.get("action_type") in ("ARCHIVE", "QUARANTINE", "SUPERSEDE"))
+    if active_managed_count >= 40 and archives > active_managed_count * float(dream.get("max_archive_fraction", 0.25)):
+        return "CIRCUIT_BREAKER_TRIPPED"
+    if total_mutations > int(dream.get("max_mutations_per_run", 50)):
+        return "CIRCUIT_BREAKER_TRIPPED"
+    return None
+
+
+__all__ = ["validate_proposal", "validate_merge", "enforce_antiborges", "check_blast_radius", "SUCCESS_RE", "FAILURE_RE"]

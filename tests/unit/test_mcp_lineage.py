@@ -149,14 +149,20 @@ def test_tc_drm_49_delete_parent_archives_artifacts_and_rewrites_index(make_cfg)
             "user_profile": [{"text": "cites p1", "citations": ["p1"]}],
             "standing_constraints": [], "active_projects": [],
         }))
-        fake = FakeMemory(FakeQdrantRest())
+        qdrant = FakeQdrantRest()
+        qdrant.add_point("dream-1", {"data": "artifact", "hash": md5("artifact"), "origin": "dream"})
+        fake = FakeMemory(qdrant)
         import mem0_adapter.llm_provider as provider
+        import mem0_adapter.qdrant_rest as qdrant_rest
         original = provider.memory
+        original_for_cfg = qdrant_rest.QdrantRest.for_cfg
         provider.memory = lambda cfg=None: fake
+        qdrant_rest.QdrantRest.for_cfg = classmethod(lambda cls, cfg: qdrant)
         try:
             result = mcp.call_memory_delete(ctx, {"memory_id": "p1"})
         finally:
             provider.memory = original
+            qdrant_rest.QdrantRest.for_cfg = original_for_cfg
         assert result["status"] == "ok"
         assert result["cascade"]["artifacts_archived"] == 1
         assert orientation.load_index(ctx.cfg)["user_profile"] == []

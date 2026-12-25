@@ -82,10 +82,19 @@ def keyword_hit_rate(retrieved_texts: list[str], expected_keywords: list[str]) -
     return hits / len(expected_keywords)
 
 
-def score_answer(question: dict, retrieved: list[dict]) -> dict:
-    """Score one answer. ``retrieved`` = memory dicts (with session_id + memory text)."""
+def score_answer(question: dict, retrieved: list[dict], *, lineage_resolver=None) -> dict:
+    """Score one answer, optionally crediting a Dream artifact's parent sessions."""
     sids = [m.get("session_id") or (m.get("metadata") or {}).get("session_id")
             for m in retrieved]
+    if lineage_resolver is not None:
+        lineage_sids = []
+        for memory in retrieved:
+            memory_id = str(memory.get("id") or "")
+            for parent in lineage_resolver(memory_id) or []:
+                session_id = parent.get("parent_session_id") or parent.get("session_id")
+                if session_id:
+                    lineage_sids.append(session_id)
+        sids = lineage_sids or sids
     texts = [m.get("memory") or m.get("text") or "" for m in retrieved]
     return {
         "id": question["id"],

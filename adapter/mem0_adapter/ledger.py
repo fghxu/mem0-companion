@@ -306,6 +306,54 @@ class Ledger:
         self.con.commit()
 
 
+    def get_artifact(self, user_id: str, memory_id: str) -> dict | None:
+        cursor = self.con.execute(
+            "SELECT * FROM dream_artifacts WHERE user_id=? AND memory_id=?",
+            (user_id, memory_id),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return dict(zip([item[0] for item in cursor.description], row))
+
+    def lineage_for(self, user_id: str, child_memory_id: str) -> list[dict]:
+        cursor = self.con.execute(
+            "SELECT * FROM dream_lineage WHERE user_id=? AND child_memory_id=?",
+            (user_id, child_memory_id),
+        )
+        return [dict(zip([item[0] for item in cursor.description], row)) for row in cursor.fetchall()]
+
+    def artifacts_citing(self, user_id: str, parent_memory_id: str) -> list[dict]:
+        cursor = self.con.execute(
+            "SELECT * FROM dream_lineage WHERE user_id=? AND parent_memory_id=?",
+            (user_id, parent_memory_id),
+        )
+        return [dict(zip([item[0] for item in cursor.description], row)) for row in cursor.fetchall()]
+
+    def mark_artifacts_stale(self, user_id: str, *, parent_id: str) -> None:
+        self.con.execute(
+            "UPDATE dream_artifacts SET stale=1 WHERE user_id=? AND memory_id IN "
+            "(SELECT child_memory_id FROM dream_lineage WHERE user_id=? AND parent_memory_id=?) "
+            "AND dream_state='active'",
+            (user_id, user_id, parent_id),
+        )
+        self.con.commit()
+
+    def set_artifact_state(self, user_id: str, memory_id: str, state: str) -> None:
+        self.con.execute(
+            "UPDATE dream_artifacts SET dream_state=?,updated_at=? WHERE user_id=? AND memory_id=?",
+            (state, _now_iso(), user_id, memory_id),
+        )
+        self.con.commit()
+
+    def encounters_for(self, user_id: str, memory_id: str) -> list[dict]:
+        cursor = self.con.execute(
+            "SELECT * FROM memory_encounters WHERE user_id=? AND memory_id=? ORDER BY seen_at",
+            (user_id, memory_id),
+        )
+        return [dict(zip([item[0] for item in cursor.description], row)) for row in cursor.fetchall()]
+
+
 def open_ledger(cfg) -> Ledger:
     return Ledger(Path(cfg.shared_dir) / "memory-ledger.db", cfg.user_id)
 

@@ -19,4 +19,14 @@ def new_run_id(*, now: datetime | None = None) -> str:
     return f"dream-{now.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
 
 
-__all__ = ["plan_only", "new_run_id"]
+def run_guard(cfg) -> str | None:
+    from mem0_adapter import locks
+
+    try:
+        with locks.dream_lock(cfg):
+            return None
+    except locks.LockTimeout:
+        return "skipped: already-running"
+
+
+__all__ = ["plan_only", "new_run_id", "run_guard"]
