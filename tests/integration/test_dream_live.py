@@ -134,12 +134,16 @@ def _mark_examined(scope, memory_ids):
         led.close()
 
 
-def _set_dense_vector(client, memory_id, first, second):
+def _set_dense_vector(client, memory_id, first, second, sparse):
     record = client.retrieve([memory_id], with_vector=True)[0]
     payload = record.get("payload") or {}
     vector = [0.0] * 384
     vector[0], vector[1] = first, second
-    client.upsert([{"id": memory_id, "vector": {"": vector}, "payload": payload}])
+    client.upsert([{
+        "id": memory_id,
+        "vector": {"": vector, "bm25": sparse},
+        "payload": payload,
+    }])
 
 
 def _payloads(client, ids):
@@ -246,11 +250,13 @@ def test_dream_live_merge_inserts_hybrid_point_and_rollback_restores(scope):
         created_at="2026-12-02T00:00:00Z",
     )
     # A cosine of 0.90 puts the pair in Stage 2B triage without Stage 2A dedupe.
-    _set_dense_vector(client, old_id, 1.0, 0.0)
-    _set_dense_vector(client, new_id, 0.9, (1.0 - 0.9 ** 2) ** 0.5)
-    _mark_examined(scope, [old_id, new_id])
     searcher = recall.Searcher(topology=recall.load_topology(cfg))
     searcher.warm()
+    _set_dense_vector(client, old_id, 1.0, 0.0, searcher._embed_sparse(old_text))
+    _set_dense_vector(
+        client, new_id, 0.9, (1.0 - 0.9 ** 2) ** 0.5, searcher._embed_sparse(new_text),
+    )
+    _mark_examined(scope, [old_id, new_id])
     memory = swp.memory()
     memory_factory = lambda: SimpleNamespace(
         embedding_model=_HybridEmbedding(memory, searcher),
