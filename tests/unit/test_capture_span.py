@@ -489,3 +489,141 @@ def test_drm_2_1_strip_identity_keys_preserves_encounter_fields(make_cfg):
         assert key not in stripped
     for key in ("first_seen_at", "last_seen_at", "encounter_count", "session_start"):
         assert key in stripped
+
+
+def _scripted_add_batch(prefix: str, count: int) -> dict:
+    return {"results": [
+        {"id": f"{prefix}-{index}", "event": "ADD", "memory": f"fact {prefix} {index}"}
+        for index in range(count)
+    ]}
+
+
+def test_fix_f2_three_captures_count_active_adds_and_spawn_once(
+        make_cfg, copilot_transcript, monkeypatch):
+    from mem0_adapter import ledger, local_swap
+    from mem0_adapter.dream import runctl
+
+    cfg = make_cfg(config_json={
+        "archive": {"enabled": False},
+        "reinforce": {"enabled": False},
+        "dream": {"enabled": True, "idle_trigger_enabled": True,
+                  "volume_trigger_count": 40},
+    })
+    fake = FakeMemory()
+    fake.scripted_add = [_scripted_add_batch(f"flush-{flush}", 15) for flush in range(3)]
+    monkeypatch.setattr(local_swap, "searcher", lambda cfg=None: None)
+    spawned = []
+    real_trigger = runctl.maybe_spawn_idle_run
+
+    def trigger(cfg, *, adds, last_completed_at, spawn=None):
+        return real_trigger(
+            cfg, adds=adds, last_completed_at=last_completed_at,
+            spawn=lambda: spawned.append(adds),
+        )
+
+    monkeypatch.setattr(runctl, "maybe_spawn_idle_run", trigger)
+    transcript = copilot_transcript("s-volume")
+    for flush in range(3):
+        transcript.turn(f"question {flush}", f"answer {flush}")
+        result = _run_capture(cfg, transcript, "s-volume", fake=fake, monkeypatch=monkeypatch)
+        assert result["status"] == "semantic-succeeded", result
+
+    led = ledger.open_ledger(cfg)
+    try:
+        row = led.con.execute(
+            "SELECT adds_since_last_run FROM dream_counters WHERE user_id=?", (cfg.user_id,)
+        ).fetchone()
+        assert row is not None and row[0] == 45
+    finally:
+        led.close()
+    assert spawned == [45]
+
+
+def test_fix_f2_reinforcement_archived_adds_do_not_increment(
+        make_cfg, copilot_transcript, monkeypatch):
+    from mem0_adapter import ledger, reinforce
+    from mem0_adapter.dream import runctl
+
+    cfg = make_cfg(config_json={
+        "archive": {"enabled": False},
+        "reinforce": {"enabled": True},
+        "dream": {"enabled": True, "idle_trigger_enabled": True},
+    })
+    fake = FakeMemory()
+    fake.scripted_add = [_scripted_add_batch("archived", 15)]
+    monkeypatch.setattr(
+        reinforce, "run_pass",
+        lambda cfg, *, new_memories, **kwargs: {
+            "archived_ids": [item["id"] for item in new_memories],
+            "reinforced_ids": [],
+        },
+    )
+    monkeypatch.setattr(reinforce, "observe_recalls", lambda *args, **kwargs: {})
+    trigger_adds = []
+    monkeypatch.setattr(
+        runctl, "maybe_spawn_idle_run",
+        lambda cfg, *, adds, last_completed_at, spawn=None: trigger_adds.append(adds) or None,
+    )
+    transcript = copilot_transcript("s-archived")
+    transcript.turn("question", "answer")
+    result = _run_capture(cfg, transcript, "s-archived", fake=fake, monkeypatch=monkeypatch)
+    assert result["status"] == "semantic-succeeded", result
+    assert trigger_adds == [0]
+    led = ledger.open_ledger(cfg)
+    try:
+        row = led.con.execute(
+            "SELECT adds_since_last_run FROM dream_counters WHERE user_id=?", (cfg.user_id,)
+        ).fetchone()
+        assert row is None or row[0] == 0
+    finally:
+        led.close()
+
+
+def test_fix_f2_message_only_capture_counts_active_adds(make_cfg, monkeypatch):
+    from mem0_adapter import capture, ledger, llm_provider, local_swap
+    from mem0_adapter.dream import runctl
+
+    cfg = make_cfg(config_json={
+        "archive": {"enabled": False},
+        "reinforce": {"enabled": False},
+        "dream": {"enabled": True, "idle_trigger_enabled": True,
+                  "volume_trigger_count": 40},
+    })
+    fake = FakeMemory()
+    fake.scripted_add = [_scripted_add_batch("codex", 15)]
+    monkeypatch.setattr(llm_provider, "memory", lambda cfg=None: fake)
+    monkeypatch.setattr(capture, "resolve_transcript", lambda *args, **kwargs: None)
+    monkeypatch.setattr(local_swap, "searcher", lambda cfg=None: None)
+    trigger_adds = []
+    monkeypatch.setattr(
+        runctl, "maybe_spawn_idle_run",
+        lambda cfg, *, adds, last_completed_at, spawn=None: trigger_adds.append(adds) or None,
+    )
+    hook = {
+        "session_id": "s-codex-volume", "cwd": "C:/proj",
+        "user_prompt": "Keep the retries at three", "last_assistant_message": "Done.",
+        "timestamp": "2026-12-20T08:00:00Z",
+        "_capture_context": {"parser": "codex-jsonl",
+                             "provenance_quality": "message-only"},
+    }
+    result = capture.capture_session(
+        "s-codex-volume", reason="flush:stop", cfg=cfg, repo=_repo(), hook_input=hook,
+    )
+    assert result["status"] == "semantic-succeeded", result
+    assert trigger_adds == [15]
+    led = ledger.open_ledger(cfg)
+    try:
+        row = led.con.execute(
+            "SELECT adds_since_last_run FROM dream_counters WHERE user_id=?", (cfg.user_id,)
+        ).fetchone()
+        assert row is not None and row[0] == 15
+    finally:
+        led.close()
+
+
+def test_fix_f2_ledger_failure_is_best_effort(make_cfg, monkeypatch):
+    from mem0_adapter import capture, ledger
+
+    cfg = make_cfg()
+    monkeypatch.setattr(ledger, "open_ledger", lambda cfg: (_ for _ in ()).throw(RuntimeError("ledger down")))
+    capture._dream_after_capture(cfg, 15)
