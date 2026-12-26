@@ -20,8 +20,7 @@
 3. Run the unit suite with the vendoring re-sync test deselected:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests\unit -q --deselect
-tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once
+.\.venv\Scripts\python.exe -m pytest tests\unit -q --deselect tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once
 ```
 
 4. No real Qdrant, LLM, network, `schtasks`, `systemctl` or `launchctl` calls in unit tests.

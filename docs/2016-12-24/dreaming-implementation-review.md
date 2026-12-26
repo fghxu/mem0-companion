@@ -58,9 +58,8 @@ two intended gate flips: `reinforce.enabled=true` and `bridge_spawn_wait_seconds
      verification, 2B cluster triage, 2C re-ask, 3, 4, 5, 6, 7A and 7B. Add
      `PROMPT_VERSION = "1"`.
   2. Pass the stage template from `_Runner.call`, keeping the inert-data rule.
-2. Pass the stage template from `_Runner.call`, keeping the inert-data rule.
-3. Record `prompt_version` in the run summary.
-4. Add a test that each stage sends its own template, with the constraint lines it
+  3. Record `prompt_version` in the run summary.
+  4. Add a test that each stage sends its own template, with the constraint lines it
    must contain.
 
 ### 3.2 F-2 (High): the volume trigger never counts adds
@@ -88,7 +87,13 @@ two intended gate flips: `reinforce.enabled=true` and `bridge_spawn_wait_seconds
   - It does not check `dream.lock`.
 - Requirement: design Section 7.7, step 2: add `--data-dir <cfg.data_dir>`, use "the
   same flags as `bridge.spawn_bridge`", and spawn only while `dream.lock` is free.
-[unclear]
+- Impact: `python` on PATH may not be the stack venv (no `mem0ai`). `-m mem0_adapter`
+  does not resolve without the adapter directory as `cwd`. The worker may also load the 
+  wrong harness config, and a console windows may flash on Windows.
+- Fix: xopy the pattern of `bridge.spawn_bridge`
+  ([bridge.py])(../../adapter/mem0_adapter/bridge.py), lines 269 to 289): use  
+  `cfg.python_exe`, `cwd=<adapter dir>`, DEVNULL streams, the hidden `STARTUPINFO` and 
+   detached flags, and add `--data-dir`. Skip the spawn when a non-blocking
   `locks.dream_lock(cfg)` attempt fails. Add a test that asserts the exact command and
   keyword arguments.
 
@@ -185,7 +190,7 @@ These are not defects. They need data or an operator.
 
 
 
-`auto_recall: inactive (warm bridge=false)`.
+`auto_recall: inactive (warm_bridge=false)`.
 3. Dream stays off (`dream.enabled=false`). Suggested order:
    1. fix F-1 to F-3;
    2. run the integration tests from F-6;
@@ -198,8 +203,7 @@ These are not defects. They need data or an operator.
 
 ```powershell
 cd C:\git\github\mem0-companion-online
-python -m pytest tests\unit -q --deselect
-tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once
+python -m pytest tests\unit -q --deselect tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once
 python -m pytest tests\perf -q
 python -m pytest tests\unit\test_locks.py -q
 ```
