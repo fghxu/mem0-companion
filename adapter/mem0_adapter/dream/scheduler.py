@@ -47,7 +47,7 @@ def windows_task_xml(cfg) -> str:
         f'-m mem0_adapter dream run --trigger scheduled --data-dir "{cfg.data_dir}"'
     )
     return f"""<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2">
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers><CalendarTrigger><StartBoundary>2026-01-01T{_xml(_time(cfg))}:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay><StartWhenAvailable>true</StartWhenAvailable></CalendarTrigger></Triggers>
   <Settings><ExecutionTimeLimit>PT15M</ExecutionTimeLimit><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><Priority>7</Priority></Settings>
   <Actions><Exec><Command>{_xml(_windows_python(cfg))}</Command><Arguments>{_xml(arguments)}</Arguments><WorkingDirectory>{_xml(_adapter_dir())}</WorkingDirectory></Exec></Actions>

@@ -122,6 +122,7 @@ TEL_BEGIN = "# --- BEGIN LOCAL PATCH (mem0-companion): telemetry hard-disabled"
 TEL_END = "# --- END LOCAL PATCH ---"
 
 ALLOWED_URL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+ALLOWED_URIS = ("http://schemas.microsoft.com/windows/2004/02/mit/task",)
 URL_RE = re.compile(r"https?://([A-Za-z0-9._\-\[\]:]+)")
 FORBIDDEN_LITERALS = ("api.mem0.ai", "us.i.posthog.com")
 
@@ -145,6 +146,8 @@ def audit_no_cloud(root: Path) -> list[str]:
             if tok.type != tokenize.STRING:
                 continue
             text = tok.string
+            for uri in ALLOWED_URIS:
+                text = text.replace(uri, "")
             for match in URL_RE.finditer(text):
                 host = match.group(1).rstrip("/").split(":")[0]
                 if host not in ALLOWED_URL_HOSTS:
