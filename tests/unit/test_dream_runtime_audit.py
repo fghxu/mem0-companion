@@ -503,6 +503,63 @@ def test_idle_volume_trigger_respects_configuration_and_interval(make_cfg):
     assert calls == [1]
 
 
+def test_fix_f3_idle_run_command_uses_configured_python_and_data_dir(make_cfg):
+    from mem0_adapter.dream import runctl
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True}})
+    assert runctl.idle_run_command(cfg) == [
+        str(cfg.python_exe), "-m", "mem0_adapter", "dream", "run",
+        "--trigger", "idle", "--delay", "900", "--data-dir", str(cfg.data_dir),
+    ]
+
+
+def test_fix_f3_idle_spawn_uses_detached_process_and_lock_guard(make_cfg, monkeypatch):
+    import subprocess
+    from mem0_adapter import locks
+    from mem0_adapter.dream import runctl
+
+    cfg = make_cfg(config_json={"dream": {
+        "enabled": True, "idle_trigger_enabled": True, "volume_trigger_count": 1,
+    }})
+    calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(runctl.os, "name", "nt")
+    monkeypatch.setattr(subprocess, "DETACHED_PROCESS", 8, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+    monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", 1, raising=False)
+    monkeypatch.setattr(subprocess, "SW_HIDE", 0, raising=False)
+    result = runctl.maybe_spawn_idle_run(cfg, adds=1, last_completed_at=None)
+    assert result["status"] == "spawned"
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[0] == runctl.idle_run_command(cfg)
+    assert kwargs["cwd"] == str(Path(runctl.__file__).resolve().parent.parent)
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"] == subprocess.DEVNULL
+    assert kwargs["creationflags"] == 8 | 512
+    assert kwargs["startupinfo"].dwFlags == 1
+    assert kwargs["startupinfo"].wShowWindow == 0
+
+    with locks.dream_lock(cfg):
+        assert runctl.maybe_spawn_idle_run(cfg, adds=1, last_completed_at=None) == {
+            "status": "skipped", "reason": "already-running",
+        }
+    assert len(calls) == 1
+
+
+def test_fix_f3_idle_spawn_os_error_is_reported(make_cfg, monkeypatch):
+    import subprocess
+    from mem0_adapter.dream import runctl
+
+    cfg = make_cfg(config_json={"dream": {
+        "enabled": True, "idle_trigger_enabled": True, "volume_trigger_count": 1,
+    }})
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("spawn denied")))
+    result = runctl.maybe_spawn_idle_run(cfg, adds=1, last_completed_at=None)
+    assert result == {"status": "error", "reason": "spawn denied"}
+
+
 def test_dream_cli_is_registered():
     from mem0_adapter import __main__
 
