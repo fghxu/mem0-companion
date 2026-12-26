@@ -220,7 +220,7 @@ class ArchiveStore:
         return str(self.session_dir(session_id))
 
     # -- retention -----------------------------------------------------------
-    def gc(self, now: datetime | None = None) -> list[str]:
+    def gc(self, now: datetime | None = None, skip_sessions: set[str] = frozenset()) -> list[str]:
         """Remove finalized sessions older than retention_days. Returns removed ids."""
         retention = (getattr(self.cfg, "archive", {}) or {}).get("retention_days")
         if retention is None:
@@ -230,7 +230,7 @@ class ArchiveStore:
         if not self.root.exists():
             return removed
         for sdir in self.root.iterdir():
-            if not sdir.is_dir():
+            if not sdir.is_dir() or sdir.name in skip_sessions:
                 continue
             meta = self._load_meta(sdir.name)
             if not meta.get("finalized"):

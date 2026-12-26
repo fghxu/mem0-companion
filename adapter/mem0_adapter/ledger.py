@@ -354,8 +354,55 @@ class Ledger:
         return [dict(zip([item[0] for item in cursor.description], row)) for row in cursor.fetchall()]
 
 
+def _read_only(path: Path) -> sqlite3.Connection | None:
+    if not path.is_file():
+        return None
+    try:
+        return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+
+
+def unexamined_sessions(cfg) -> set[str]:
+    """Return provenance sessions whose memories still need Dream examination."""
+    registry_path = Path(cfg.registry_path)
+    registry = _read_only(registry_path)
+    if registry is None:
+        return set()
+    ledger_path = Path(cfg.shared_dir) / "memory-ledger.db"
+    ledger_con = _read_only(ledger_path)
+    try:
+        rows = registry.execute(
+            "SELECT m.memory_id,m.session_id FROM memories m "
+            "LEFT JOIN tombstones t ON t.memory_id=m.memory_id "
+            "WHERE m.sync_state!='tombstoned' AND t.memory_id IS NULL"
+        ).fetchall()
+        states: dict[str, str | None] = {}
+        if ledger_con is not None:
+            states = {
+                str(memory_id): epistemic_status
+                for memory_id, epistemic_status in ledger_con.execute(
+                    "SELECT memory_id,epistemic_status FROM memory_state WHERE user_id=?",
+                    (cfg.user_id,),
+                ).fetchall()
+            }
+        return {
+            str(session_id)
+            for memory_id, session_id in rows
+            if str(memory_id) not in states or states[str(memory_id)] is None
+        }
+    except sqlite3.Error:
+        return set()
+    finally:
+        registry.close()
+        if ledger_con is not None:
+            ledger_con.close()
+
+
 def open_ledger(cfg) -> Ledger:
     return Ledger(Path(cfg.shared_dir) / "memory-ledger.db", cfg.user_id)
 
 
-__all__ = ["Ledger", "Aggregate", "open_ledger", "DDL", "SCHEMA_VERSION"]
+__all__ = [
+    "Ledger", "Aggregate", "open_ledger", "unexamined_sessions", "DDL", "SCHEMA_VERSION",
+]
