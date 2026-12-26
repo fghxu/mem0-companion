@@ -100,10 +100,10 @@ Verdicts:
 3. CONTRADICTED_NO_FIX: the slice shows the claim is wrong, with no correct version.
 4. UNVERIFIABLE: anything else. Use it whenever you are unsure.
 Hard rules:
-1. evidence quote is required for every verdict except UNVERIFIABLE. Copy it exactly
+1. evidence_quote is required for every verdict except UNVERIFIABLE. Copy it exactly
    from the slice, at most 300 characters.
-2. Never base VERIFIED on a line that contains "[truncated]".
-3. A later failure after a claimed fix (error, exception, non-zero exit code)
+2. Never base VERIFIED on a line that contains "[truncated".
+3. A later failure after a claimed fix (error, exception, traceback, non-zero exit code)
    means the claim is not VERIFIED.
 4. Keep rationale under 400 characters.
 ```
@@ -235,7 +235,7 @@ Categories:
 3. workflows: how to do a task, with commands.
 4. problems_and_fixes: an error and its fix.
 5. results: outcomes, measurements, findings.
-6. personal profile: facts about the user, such as role and preferences.
+6. personal_profile: facts about the user, such as role and preferences.
 Use only ids from the input.
 ```
 
@@ -270,10 +270,10 @@ records to the `7B.orientation` call:
    `runtime.execute` with a recording fake LLM and assert that the system text for each
    stage contains its template.
 2. Each template contains its schema name and the required markers:
-   - "[truncated]" in `2B.transcript`;
-   - "backticked"` and `"verbatim=true"` in `3.consolidate`;
-   - "exit code 0"` in `6.procedure`;
-   - "read-only pins"` in `7B.orientation`.
+   - `"[truncated"` in `2B.transcript`;
+   - `"backticked"` and `"verbatim=true"` in `3.consolidate`;
+   - `"exit code 0"` in `6.procedure`;
+   - `"read-only pins"` in `7B.orientation`.
 3. Every system prompt ends with `INERT_RULE`, is ASCII, and its template is at most 2500
    characters.
 4. The run summary contains `prompt_version`.
@@ -298,7 +298,6 @@ def _dream_after_capture(cfg, n_active: int) -> None:
 3. Open the ledger once. Call `led.increment_adds(cfg.user_id, n_active)` when
    `n_active > 0`. Then evaluate the trigger with the counter value just written.
 4. Any exception is logged once and never fails the capture.
-  capture continues.
 5. Replace the inline trigger block at `capture.py` lines 639 to 652 with this helper.
 6. Tests:
   - three captures of 15 active adds each make the counter 45 and spawn exactly once
@@ -406,7 +405,7 @@ python -m mem0_adapter dream schedule --uninstall
       the journal rows are `APPLIED`;
    3. a fake `ConsolidationProposal` MERGE inserts a Dream point with the `uuid5` id,
       `origin == "dream"` and a sparse vector, and hybrid `Searcher.search` finds it;
-   4. `committer.rollback run` restores the archived fields.
+   4. `committer.rollback_run` restores the archived fields.
 4. The agent must not run these tests. OPERATOR:
 
 ```powershell
