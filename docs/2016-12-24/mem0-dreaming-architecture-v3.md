@@ -2217,6 +2217,13 @@ All paths are under `adapter/mem0_adapter/`.
 17. `dream/committer.py` (Stage 10), `dream/rollback.py` (rollback, restore, gc) and `dream/scheduler.py`. Phase 1C.
 18. `dream/wiki.py`: Phase 2.
 
+Implementation mapping (PATCH-DREAM-001 F-9): the planned `dream/analyzer.py`,
+`dream/consolidator.py`, `dream/reflector.py` and `dream/reorganizer.py` modules
+contain helpers; their Stage 2, 3, 4-6, 7A and 8 orchestration lives in
+`dream/runtime.py`. Stage 10 lives in `dream/commit_core.py`, wrapped by
+`dream/committer.py`. The volume trigger planned for `dream/trigger.py` lives in
+`dream/runctl.py`.
+
 ### 15.2 Changes to existing modules
 
 1. `config.py` (Phase 1A, with `llm_smart` validation in Phase 1B):
