@@ -325,8 +325,11 @@ def run(
                     proposals = result["proposals"]
                     _store_proposals(led, run_id, proposals)
                     cache_statuses = _cache_statuses(snapshot, proposals)
+                    from mem0_adapter.dream import prompts
+
                     summary = {
                         "snapshot": snapshot.as_dict(), "proposals": proposals,
+                        "prompt_version": prompts.PROMPT_VERSION,
                         "errors": result.get("errors") or [],
                         "llm_calls": result.get("llm_calls", 0),
                         "token_usage": result.get("token_usage") or {},
