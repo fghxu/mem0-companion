@@ -168,3 +168,45 @@ def test_tc_drm_49_delete_parent_archives_artifacts_and_rewrites_index(make_cfg)
         assert orientation.load_index(ctx.cfg)["user_profile"] == []
     finally:
         ctx.close()
+
+
+def test_fix_f5_delete_cascade_reports_failed_artifact_patch(make_cfg, monkeypatch):
+    from mem0_adapter import conversation_mcp as mcp, llm_provider, payload_ops
+
+    ctx = _ctx(make_cfg)
+    try:
+        _artifact(ctx, parents=("p1",))
+        fake = FakeMemory(FakeQdrantRest())
+        monkeypatch.setattr(llm_provider, "memory", lambda cfg=None: fake)
+        monkeypatch.setattr(
+            payload_ops, "patch_payload",
+            lambda *args, **kwargs: SimpleNamespace(status="error"),
+        )
+        result = mcp.call_memory_delete(ctx, {"memory_id": "p1"})
+        assert result == {
+            "status": "error", "retryable": True, "reason": "cascade-incomplete",
+            "memory_id": "p1", "deleted": True,
+        }
+    finally:
+        ctx.close()
+
+
+def test_fix_f5_delete_retry_skips_tombstone_and_reruns_cascade(make_cfg, monkeypatch):
+    from mem0_adapter import conversation_mcp as mcp, llm_provider, payload_ops
+
+    ctx = _ctx(make_cfg)
+    try:
+        _artifact(ctx, parents=("p1",))
+        fake = FakeMemory(FakeQdrantRest())
+        monkeypatch.setattr(llm_provider, "memory", lambda cfg=None: fake)
+        monkeypatch.setattr(
+            payload_ops, "patch_payload",
+            lambda *args, **kwargs: SimpleNamespace(status="ok"),
+        )
+        ctx.registry.tombstone("p1", reason="memory_delete")
+        result = mcp.call_memory_delete(ctx, {"memory_id": "p1"})
+        assert result["status"] == "ok"
+        assert fake.delete_calls == []
+        assert result["cascade"]["artifacts_archived"] == 1
+    finally:
+        ctx.close()
