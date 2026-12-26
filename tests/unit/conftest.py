@@ -732,6 +732,12 @@ def wait_lock_target(path: str, timeout: float, result_q) -> None:
         result_q.put(("timeout", time.monotonic() - started))
 
 
+def wait_lock_target_signal(path: str, timeout: float, result_q) -> None:
+    """Report that the child is about to wait, then behave like wait_lock_target."""
+    result_q.put(("waiting", 0.0))
+    wait_lock_target(path, timeout, result_q)
+
+
 class LockHolder:
     def __init__(self, path: Path, proc, ready_q) -> None:
         self.path = Path(path)
