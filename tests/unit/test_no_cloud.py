@@ -42,6 +42,27 @@ def test_net_01_audit_allows_loopback(tmp_path):
     assert sync_core.audit_no_cloud(tmp_path) == []
 
 
+def test_fix_f4_audit_allows_only_task_scheduler_namespace(tmp_path):
+    sys.path.insert(0, str(REPO / "scripts"))
+    import sync_core
+
+    allowed = tmp_path / "allowed.py"
+    allowed.write_text(
+        'TASK = "http://schemas.microsoft.com/windows/2004/02/mit/task"\n',
+        encoding="utf-8",
+    )
+    assert sync_core.audit_no_cloud(tmp_path) == []
+    allowed.unlink()
+    for index, uri in enumerate((
+        "http://schemas.microsoft.com/other",
+        "https://example.com",
+    )):
+        bad = tmp_path / f"bad-{index}.py"
+        bad.write_text(f'URL = "{uri}"\n', encoding="utf-8")
+        assert sync_core.audit_no_cloud(tmp_path), uri
+        bad.unlink()
+
+
 def test_net_01_api_mem0_ai_absent_outside_comments():
     hits = []
     for path in (REPO / "adapter").rglob("*.py"):

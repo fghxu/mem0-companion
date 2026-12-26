@@ -51,6 +51,7 @@ def test_tc_drm_52_windows_task_xml_is_deterministic_and_idempotent(make_cfg, mo
 
     cfg = make_cfg(config_json={"dream": {"schedule_local_time": "02:30"}})
     xml = scheduler.windows_task_xml(cfg)
+    assert '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' in xml
     assert "CalendarTrigger" in xml
     assert "02:30:00" in xml
     assert "StartWhenAvailable>true" in xml
