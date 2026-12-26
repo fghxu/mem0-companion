@@ -89,9 +89,9 @@ two intended gate flips: `reinforce.enabled=true` and `bridge_spawn_wait_seconds
   same flags as `bridge.spawn_bridge`", and spawn only while `dream.lock` is free.
 - Impact: `python` on PATH may not be the stack venv (no `mem0ai`). `-m mem0_adapter`
   does not resolve without the adapter directory as `cwd`. The worker may also load the 
-  wrong harness config, and a console windows may flash on Windows.
-- Fix: xopy the pattern of `bridge.spawn_bridge`
-  ([bridge.py])(../../adapter/mem0_adapter/bridge.py), lines 269 to 289): use  
+  wrong harness config, and a console window may flash on Windows.
+- Fix: copy the pattern of `bridge.spawn_bridge`
+  ([bridge.py](../../adapter/mem0_adapter/bridge.py), lines 269 to 289): use  
   `cfg.python_exe`, `cwd=<adapter dir>`, DEVNULL streams, the hidden `STARTUPINFO` and 
    detached flags, and add `--data-dir`. Skip the spawn when a non-blocking
   `locks.dream_lock(cfg)` attempt fails. Add a test that asserts the exact command and
