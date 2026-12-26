@@ -275,6 +275,34 @@ def test_drm_0_3_edges_primary_key_includes_user_id(make_cfg):
         _close(led_b)
 
 
+def test_drm_4_10_unexamined_sessions_include_missing_and_null_state(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.provenance import open_registry
+
+    cfg = make_cfg()
+    registry = open_registry(cfg)
+    led = _open(cfg)
+    try:
+        for session_id in ("missing", "null", "examined", "tombstoned"):
+            registry.upsert_session(cfg.machine_id, session_id, {
+                "origin": "live", "source_agent": "vscode-copilot", "host": "vscode",
+                "parser": "copilot-events", "parser_version": "1",
+            })
+        for memory_id, session_id in (
+            ("m-missing", "missing"), ("m-null", "null"),
+            ("m-examined", "examined"), ("m-tombstoned", "tombstoned"),
+        ):
+            registry.link_memory(memory_id, cfg.machine_id, session_id)
+        led.upsert_state("m-null", kind="atomic", epistemic_status=None)
+        led.upsert_state("m-examined", kind="atomic", epistemic_status="user_asserted")
+        registry.tombstone("m-tombstoned", reason="test")
+
+        assert ledger.unexamined_sessions(cfg) == {"missing", "null"}
+    finally:
+        registry.close()
+        _close(led)
+
+
 # ---------------------------------------------------------------- TC-DRM-12 (DRM-2.9 arithmetic)
 
 

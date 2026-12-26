@@ -182,6 +182,21 @@ def test_arc_07_retention_null_keeps(tmp_path):
     assert (cfg.data_dir / "archive" / "m1" / "old").exists()
 
 
+def test_arc_07_gc_skips_unexamined_sessions(tmp_path):
+    cfg = make_cfg(tmp_path, retention_days=1)
+    store = ArchiveStore(cfg, machine_id="m1")
+    for session_id in ("keep", "remove"):
+        session_dir = store.session_dir(session_id)
+        session_dir.mkdir(parents=True)
+        (session_dir / "meta.json").write_text(json.dumps({
+            "finalized": True, "updated_at": "2020-01-01T00:00:00Z",
+        }), encoding="utf-8")
+
+    assert store.gc(skip_sessions={"keep"}) == ["remove"]
+    assert store.session_dir("keep").is_dir()
+    assert not store.session_dir("remove").exists()
+
+
 # ---------------------------------------------------------------- TC-ARC-08
 
 
