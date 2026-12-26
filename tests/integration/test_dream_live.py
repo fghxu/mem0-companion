@@ -2,11 +2,12 @@
 
 OPERATOR: run this file explicitly. The fake LLM only supplies deterministic
 Stage 2B/3 responses; embeddings and Qdrant are real. Every test uses a unique
-``smoke-test-*`` user and removes all of its points during teardown.
+``smoke-test-*`` user and drops its scratch collection during teardown.
 """
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import uuid
@@ -20,12 +21,13 @@ for p in (ROOT / "adapter", ROOT / "adapter" / "core"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-import mem0_adapter.local_swap as swp
-from mem0_adapter import ledger, payload_ops, recall
+from mem0_adapter import ledger, local_swap, payload_ops, recall
 from mem0_adapter.config import load_config
 from mem0_adapter.dream import DREAM_NAMESPACE, committer, runctl
 from mem0_adapter.provenance import open_registry
-from mem0_adapter.qdrant_rest import QdrantRest, scroll_filtered_records
+from mem0_adapter.qdrant_rest import QdrantRest
+
+os.environ.setdefault("MEM0_TELEMETRY", "False")
 
 
 def _tcp(host, port, timeout=1.0):
@@ -44,35 +46,49 @@ pytestmark = [
 
 
 @pytest.fixture
-def scope(tmp_path):
+def scope(tmp_path, monkeypatch):
     uid = f"smoke-test-{uuid.uuid4().hex[:12]}"
+    collection = f"mem0_smoke_{uuid.uuid4().hex[:12]}"
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "config.json").write_text(json.dumps({
         "shared_dir": str(tmp_path / "shared"),
+        "stack_topology": {"collection": collection},
         "dream": {
             "enabled": True, "mode": "apply", "orientation_enabled": False,
             "wiki_enabled": False, "session_cooldown_seconds": 1,
         },
     }), encoding="utf-8")
     cfg = load_config(data_dir=data_dir, env={"MEM0_USER_ID": uid})
+    local_swap._inject_stack_path(cfg)
+    from mem0 import Memory
+
+    memory = Memory.from_config({
+        "vector_store": {"provider": "qdrant", "config": {
+            "host": "127.0.0.1", "port": 6333, "collection_name": collection,
+            "embedding_model_dims": 384,
+        }},
+        "embedder": {"provider": "fastembed", "config": {
+            "model": "BAAI/bge-small-en-v1.5", "embedding_dims": 384,
+        }},
+        "llm": {"provider": "ollama", "config": {
+            "model": "unused", "ollama_base_url": "http://127.0.0.1:11434",
+        }},
+        "history_db_path": str(tmp_path / "history.db"),
+    })
+    monkeypatch.setattr(local_swap, "_MEMORY_SINGLETON", memory)
     client = QdrantRest.for_cfg(cfg)
-    yield uid, cfg, client
+    yield uid, cfg, client, memory
     try:
-        records = scroll_filtered_records(
-            client, {"must": [{"key": "user_id", "match": {"value": uid}}]},
-            with_vector=False, limit=250,
-        )
-        ids = [str(record["id"]) for record in records]
-        for start in range(0, len(ids), 250):
-            client.delete(ids[start:start + 250])
+        memory.close()
+        client.drop()
     except Exception as exc:  # pragma: no cover - best-effort cleanup
         print(f"[test] scratch cleanup failed for {uid}: {exc}", file=sys.stderr)
 
 
 def _seed(scope, text, *, session_id, session_start, created_at):
-    uid, cfg, client = scope
-    result = swp.memory().add(
+    uid, cfg, client, memory = scope
+    result = memory.add(
         [{"role": "user", "content": text}], user_id=uid, run_id=session_id,
         infer=False,
         metadata={
@@ -114,7 +130,7 @@ def _seed(scope, text, *, session_id, session_start, created_at):
 
 def _mark_examined(scope, memory_ids):
     """Keep Stage 2B verification out of these storage-focused scenarios."""
-    _uid, cfg, _client = scope
+    _uid, cfg, _client, _memory = scope
     led = ledger.open_ledger(cfg)
     try:
         for memory_id in memory_ids:
@@ -154,7 +170,7 @@ def _payloads(client, ids):
 
 
 def test_dream_live_plan_changes_no_points(scope):
-    _uid, cfg, client = scope
+    _uid, cfg, client, _memory = scope
     text = "The repository uses pnpm as the package manager."
     old_id = _seed(
         scope, text, session_id="smoke-plan-old", session_start="2026-12-01T00:00:00Z",
@@ -174,7 +190,7 @@ def test_dream_live_plan_changes_no_points(scope):
 
 
 def test_dream_live_apply_archives_newer_duplicate_and_journals(scope):
-    _uid, cfg, client = scope
+    _uid, cfg, client, _memory = scope
     text = "The repository uses pnpm as the package manager."
     old_id = _seed(
         scope, text, session_id="smoke-apply-old", session_start="2026-12-01T00:00:00Z",
@@ -237,7 +253,7 @@ def _fake_llm_factory(old_id, new_id, merged_text):
 
 
 def test_dream_live_merge_inserts_hybrid_point_and_rollback_restores(scope):
-    _uid, cfg, client = scope
+    _uid, cfg, client, memory = scope
     old_text = "The build uses pnpm workspaces across all packages."
     new_text = "The repository uses pnpm for package management."
     merged_text = "The repository uses pnpm for package management."
@@ -257,7 +273,6 @@ def test_dream_live_merge_inserts_hybrid_point_and_rollback_restores(scope):
         client, new_id, 0.9, (1.0 - 0.9 ** 2) ** 0.5, searcher._embed_sparse(new_text),
     )
     _mark_examined(scope, [old_id, new_id])
-    memory = swp.memory()
     memory_factory = lambda: SimpleNamespace(
         embedding_model=_HybridEmbedding(memory, searcher),
     )

@@ -6,6 +6,7 @@ no LLM extraction is requested because memories are seeded with ``infer=False``.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import uuid
@@ -18,11 +19,12 @@ for p in (ROOT / "adapter", ROOT / "adapter" / "core"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-import mem0_adapter.local_swap as swp
-from mem0_adapter import payload_ops, recall, reinforce
+from mem0_adapter import local_swap, payload_ops, recall, reinforce
 from mem0_adapter.config import load_config
 from mem0_adapter.provenance import open_registry
-from mem0_adapter.qdrant_rest import QdrantRest, scroll_filtered_records
+from mem0_adapter.qdrant_rest import QdrantRest
+
+os.environ.setdefault("MEM0_TELEMETRY", "False")
 
 
 def _tcp(host, port, timeout=1.0):
@@ -41,32 +43,46 @@ pytestmark = [
 
 
 @pytest.fixture
-def scope(tmp_path):
+def scope(tmp_path, monkeypatch):
     uid = f"smoke-test-{uuid.uuid4().hex[:12]}"
+    collection = f"mem0_smoke_{uuid.uuid4().hex[:12]}"
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / "config.json").write_text(json.dumps({
         "shared_dir": str(tmp_path / "shared"),
+        "stack_topology": {"collection": collection},
         "reinforce": {"enabled": True, "cosine": 0.90, "scope": "user"},
     }), encoding="utf-8")
     cfg = load_config(data_dir=data_dir, env={"MEM0_USER_ID": uid})
+    local_swap._inject_stack_path(cfg)
+    from mem0 import Memory
+
+    memory = Memory.from_config({
+        "vector_store": {"provider": "qdrant", "config": {
+            "host": "127.0.0.1", "port": 6333, "collection_name": collection,
+            "embedding_model_dims": 384,
+        }},
+        "embedder": {"provider": "fastembed", "config": {
+            "model": "BAAI/bge-small-en-v1.5", "embedding_dims": 384,
+        }},
+        "llm": {"provider": "ollama", "config": {
+            "model": "unused", "ollama_base_url": "http://127.0.0.1:11434",
+        }},
+        "history_db_path": str(tmp_path / "history.db"),
+    })
+    monkeypatch.setattr(local_swap, "_MEMORY_SINGLETON", memory)
     client = QdrantRest.for_cfg(cfg)
-    yield uid, cfg, client
+    yield uid, cfg, client, memory
     try:
-        records = scroll_filtered_records(
-            client, {"must": [{"key": "user_id", "match": {"value": uid}}]},
-            with_vector=False, limit=250,
-        )
-        ids = [str(record["id"]) for record in records]
-        for start in range(0, len(ids), 250):
-            client.delete(ids[start:start + 250])
+        memory.close()
+        client.drop()
     except Exception as exc:  # pragma: no cover - best-effort cleanup
         print(f"[test] scratch cleanup failed for {uid}: {exc}", file=sys.stderr)
 
 
 def _seed(scope, text, *, session_id, session_start, created_at):
-    uid, cfg, _client = scope
-    result = swp.memory().add(
+    uid, cfg, client, memory = scope
+    result = memory.add(
         [{"role": "user", "content": text}], user_id=uid, run_id=session_id,
         infer=False,
         metadata={
@@ -95,7 +111,7 @@ def _seed(scope, text, *, session_id, session_start, created_at):
         registry.con.commit()
     finally:
         registry.close()
-    _client.set_payload({
+    client.set_payload({
         "origin": "live", "session_id": session_id, "session_start": session_start,
         "created_at": created_at, "updated_at": created_at,
         "first_seen_at": session_start, "last_seen_at": session_start,
@@ -105,7 +121,7 @@ def _seed(scope, text, *, session_id, session_start, created_at):
 
 
 def test_reinforce_live_archives_duplicate_and_refreshes_survivor(scope):
-    uid, cfg, client = scope
+    uid, cfg, client, _memory = scope
     text = "The repository uses pnpm as the package manager."
     old_id = _seed(
         scope, text, session_id="smoke-old", session_start="2026-01-01T00:00:00Z",
