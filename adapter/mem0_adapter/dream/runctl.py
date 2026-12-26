@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -146,6 +147,13 @@ def _publish_orientation(cfg, index: dict) -> None:
     temporary.replace(path)
 
 
+def idle_run_command(cfg) -> list[str]:
+    return [
+        str(cfg.python_exe), "-m", "mem0_adapter", "dream", "run",
+        "--trigger", "idle", "--delay", "900", "--data-dir", str(cfg.data_dir),
+    ]
+
+
 def maybe_spawn_idle_run(cfg, *, adds: int, last_completed_at: str | None, spawn=None) -> dict | None:
     """Evaluate the capture-worker volume trigger without starting a hook run."""
     dream = getattr(cfg, "dream", {}) or {}
@@ -163,12 +171,37 @@ def maybe_spawn_idle_run(cfg, *, adds: int, last_completed_at: str | None, spawn
                 return None
         except (TypeError, ValueError):
             return None
-    command = ["python", "-m", "mem0_adapter", "dream", "run", "--trigger", "idle", "--delay", "900"]
+    command = idle_run_command(cfg)
+    try:
+        with locks.dream_lock(cfg):
+            pass
+    except locks.LockTimeout:
+        return {"status": "skipped", "reason": "already-running"}
     if spawn is None:
         def spawn():
-            kwargs = {"creationflags": __import__("subprocess").DETACHED_PROCESS | __import__("subprocess").CREATE_NEW_PROCESS_GROUP} if __import__("os").name == "nt" else {"start_new_session": True}
-            __import__("subprocess").Popen(command, **kwargs)
-    spawn()
+            kwargs = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = (
+                    subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+                kwargs["startupinfo"] = subprocess.STARTUPINFO(
+                    dwFlags=subprocess.STARTF_USESHOWWINDOW,
+                    wShowWindow=subprocess.SW_HIDE,
+                )
+            else:
+                kwargs["start_new_session"] = True
+            subprocess.Popen(
+                command,
+                cwd=str(Path(__file__).resolve().parent.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **kwargs,
+            )
+    try:
+        spawn()
+    except OSError as exc:
+        return {"status": "error", "reason": str(exc)}
     return {"status": "spawned", "command": command}
 
 

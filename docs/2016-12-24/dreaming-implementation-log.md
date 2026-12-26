@@ -16,6 +16,7 @@ Current phase/step
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
 - Latest full unit result: 1580 passed, 1 deselected, with one unrelated pre-existing/environmental failure in test_no_cloud_runtime.py::test_net_03_patched_memory_core_makes_no_cloud_request_with_key_set (invalid empty user identity; also fails in isolation). Performance: 7 passed. Python compilation and git diff --check passed.
 - PATCH-DREAM-001 F-2 RED: ddc0432. F-2 GREEN: capture now increments active adds after reinforcement/dedupe, evaluates the persisted counter on both full and message-only paths, and treats ledger/trigger failures as best effort. Focused F-2 and reinforcement regression tests pass; the disabled-Dream path no longer creates a ledger.
+- PATCH-DREAM-001 F-3 RED: fd59665. F-3 GREEN: idle runs use cfg.python_exe and --data-dir, the adapter cwd, DEVNULL streams, detached Windows/POSIX flags, a non-blocking dream-lock guard, and an error result for OSError. Focused F-3 tests pass. Full run: 1582 passed, 1 deselected; the known MCP audit test passed in isolation, and the unrelated no-cloud identity failure remains.
 - Focused Dream/status/scheduler/transcript/commit/analyzer tests passed. Earlier full-suite runs had the known intermittent test_mcp_audit.py::test_two_writers_no_interleaving failure; the latest full run passed and adapter/core remained unchanged.
 
 Done
