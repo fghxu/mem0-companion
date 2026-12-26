@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -37,6 +38,8 @@ def _meta(point: dict | None) -> dict:
     metadata = payload.get("metadata")
     provenance = point.get("provenance") if isinstance(point, dict) else None
     merged = {**payload, **metadata} if isinstance(metadata, dict) else dict(payload)
+    if isinstance(point, dict) and point.get("classification"):
+        merged["classification"] = point["classification"]
     if isinstance(provenance, dict):
         merged.update(provenance)
     return merged
@@ -57,6 +60,7 @@ def _active(point: dict) -> bool:
         not meta.get("archived")
         and meta.get("origin") != "dream"
         and meta.get("classification") != "unmanaged"
+        and (point.get("classification") if isinstance(point, dict) else None) != "unmanaged"
         and _payload(point).get("managed") is not False
     )
 
@@ -67,7 +71,8 @@ def _asserted(point: dict) -> bool:
 
 
 def _managed_atomic(point: dict) -> bool:
-    return _active(point) and _meta(point).get("classification") != "dream"
+    classification = point.get("classification") or _meta(point).get("classification")
+    return _active(point) and classification not in ("dream", "unmanaged")
 
 
 def _session(point: dict, snapshot=None) -> str:
@@ -78,6 +83,17 @@ def _session(point: dict, snapshot=None) -> str:
         return str(provenance.get("session_id") or "")
     meta = _meta(point)
     return str(meta.get("session_id") or "")
+
+
+def _session_start(point: dict, snapshot=None) -> str:
+    provenance = point.get("provenance") if isinstance(point, dict) else None
+    if not isinstance(provenance, dict) or not provenance:
+        provenance = (snapshot.provenance.get(str(_id(point))) or {}) if snapshot is not None else {}
+    meta = _meta(point)
+    return str(
+        provenance.get("session_start") or meta.get("session_start")
+        or meta.get("first_seen_at") or provenance.get("created_at") or ""
+    )
 
 
 def _point(snapshot, memory_id: str) -> dict:
@@ -255,13 +271,18 @@ class _Runner:
         self.llm_calls = 0
         self.partial = False
         self.wiki_pages: list[dict] = []
+        self.ambiguous: set[str] = set()
         self.counter = 0
 
     def enabled(self, stage: str) -> bool:
         if self.stages is None:
             return True
+        if stage == "2A":
+            return bool({"2", "2A", "2B", "2C"} & self.stages)
         if stage == "2B":
-            return "2" in self.stages or "2B" in self.stages
+            return bool({"2", "2B", "2C"} & self.stages)
+        if stage == "2C":
+            return bool({"2", "2C"} & self.stages)
         return stage in self.stages
 
     def add(self, action: str, *, stage: str, target: str = "", parents: list[str] | None = None,
@@ -331,8 +352,11 @@ def _slice(run: _Runner, memory_id: str) -> dict:
 
 
 def _recall_verification(run: _Runner) -> None:
-    if not run.enabled("2"):
+    if not run.enabled("2A"):
         return
+    verified: dict[str, list[dict]] = {}
+    evidence: dict[str, list[dict]] = {}
+    verified_pairs: set[tuple[str, str, str]] = set()
     for retrieval in run.snapshot.recall_queue:
         memory_id = str(retrieval.get("memory_id") or "")
         session_id = str(retrieval.get("session_id") or "")
@@ -348,45 +372,99 @@ def _recall_verification(run: _Runner) -> None:
             {},
         )
         injected = _parse_time(retrieval.get("injected_at"))
-        started = _parse_time(session.get("session_start"))
-        if injected and started and started > injected:
+        started_value = (
+            session.get("session_start") or _prov(run.snapshot, memory_id).get("session_start")
+            or _meta(point).get("session_start")
+            or (run.snapshot.states.get(memory_id) or {}).get("origin_session_start")
+        )
+        started = _parse_time(started_value)
+        if injected is None or started is None or started > injected:
             continue
-        # The retrieval row is the evidence signal; the LLM verdict determines
-        # whether this particular injection was actually used.
+        machine_id = str(
+            session.get("machine_id") or _prov(run.snapshot, memory_id).get("machine_id")
+            or run.cfg.machine_id
+        )
+        pair = (memory_id, machine_id, session_id)
+        if pair in verified_pairs:
+            continue
+        if any(
+            str(row.get("memory_id")) == memory_id
+            and str(row.get("machine_id") or run.cfg.machine_id) == machine_id
+            and str(row.get("session_id")) == session_id
+            and encounters.counted(row)
+            for row in run.snapshot.encounters
+        ):
+            continue
+        context = transcripts.after_injection(
+            run.cfg, session, str(retrieval.get("injected_at") or ""),
+            max_chars=int((getattr(run.cfg, "dream", {}) or {}).get("slice_tail_chars", 3000)),
+        )
+        memory_entities = entities.extract(_text(point))
+        context_entities = entities.extract(" ".join(item.get("content", "") for item in context or []))
+        if context is not None and not memory_entities & context_entities:
+            run.add(
+                "RECALL_IGNORED", stage="2A", target=memory_id,
+                fields={}, operations=[], session_id=session_id,
+                injected_at=retrieval.get("injected_at"), reason="no-technical-entities",
+            )
+            continue
+        if not run.enabled("2B"):
+            continue
         result = run.call("fast", models.RecallVerdict, [{
             **_record(point, snapshot=run.snapshot), "session_id": session_id,
             "injected_at": retrieval.get("injected_at"),
+            "post_injection_messages": context or [],
+            "context_unavailable": context is None,
         }], "2B", f"{memory_id}:{session_id}")
         if result is None:
             continue
         parsed, raw = result
-        if not parsed.applied:
-            continue
-        if any(
-            str(row.get("memory_id")) == memory_id
-            and str(row.get("session_id")) == session_id
-            and row.get("encounter_source") in ("recall_verified", "recall_observed", "capture_dedupe")
-            for row in run.snapshot.encounters
+        quote = str(parsed.evidence_quote or "").strip()
+        context_text = "\n".join(item.get("content", "") for item in context or [])
+        if (
+            not parsed.applied or not quote or context is None
+            or str(parsed.memory_id) != memory_id or str(parsed.session_id) != session_id
+            or validator._normalized(quote) not in validator._normalized(context_text)
         ):
             continue
         encounter = {
             "memory_id": memory_id,
-            "machine_id": str(session.get("machine_id") or run.cfg.machine_id),
+            "machine_id": machine_id,
             "session_id": session_id,
-            "seen_at": started.isoformat() if started else retrieval.get("injected_at"),
+            "seen_at": str(started_value),
             "source": "recall_verified", "counted": True,
         }
+        verified_pairs.add(pair)
+        verified.setdefault(memory_id, []).append(encounter)
+        evidence.setdefault(memory_id, []).append({
+            "session_id": session_id, "quote": quote, "raw": raw,
+            "confidence": parsed.confidence, "context_text": context_text,
+        })
+
+    all_verified = [item for values in verified.values() for item in values]
+    for memory_id, memory_encounters in verified.items():
+        point = _point(run.snapshot, memory_id)
         aggregate = encounters.atomic_aggregate(
             point, provenance=_prov(run.snapshot, memory_id),
             state=run.snapshot.states.get(memory_id),
-            encounters=[*run.snapshot.encounters, encounter],
+            encounters=[*run.snapshot.encounters, *all_verified],
         )
-        fields = {
-            key: value for key, value in aggregate.items() if value is not None
-        }
-        run.add("LEDGER_ONLY", stage="2", target=memory_id, fields=fields,
-                operations=[_patch(memory_id, fields, run.snapshot, {}, ledger_after={"encounters": [encounter]})],
-                llm_output=raw, confidence=parsed.confidence)
+        fields = {key: value for key, value in aggregate.items() if value is not None}
+        first = evidence[memory_id][0]
+        run.add(
+            "LEDGER_ONLY", stage="2B", target=memory_id, fields=fields,
+            operations=[_patch(
+                memory_id, fields, run.snapshot, {},
+                ledger_after={"encounters": memory_encounters},
+            )],
+            llm_output=first["raw"], confidence=first["confidence"],
+            evidence_quote=first["quote"], evidence_required=True,
+            recall_verifications=[
+                {"session_id": item["session_id"], "evidence_quote": item["quote"]}
+                for item in evidence[memory_id]
+            ],
+            slice_info={"text": first["context_text"], "truncated_tool_lines": set()},
+        )
 
 
 def _refresh_stale(run: _Runner) -> None:
@@ -432,7 +510,7 @@ def _refresh_stale(run: _Runner) -> None:
 
 
 def _verification(run: _Runner) -> None:
-    if not run.enabled("2"):
+    if not run.enabled("2B"):
         return
     for memory_id in run.snapshot.verification_queue:
         point = _point(run.snapshot, memory_id)
@@ -440,12 +518,12 @@ def _verification(run: _Runner) -> None:
             continue
         slice_info = _slice(run, memory_id)
         if _asserted(point):
-            run.add("VERIFY", stage="2", target=memory_id, fields={"epistemic_status": "user_asserted"},
+            run.add("VERIFY", stage="2B", target=memory_id, fields={"epistemic_status": "user_asserted"},
                     operations=[_patch(memory_id, {"epistemic_status": "user_asserted"}, run.snapshot, {})], slice_info=slice_info)
             continue
         if not slice_info.get("text"):
             fields = {"epistemic_status": "unverifiable"}
-            run.add("LEDGER_ONLY", stage="2", target=memory_id, fields=fields,
+            run.add("LEDGER_ONLY", stage="2B", target=memory_id, fields=fields,
                     operations=[_patch(memory_id, fields, run.snapshot, {})],
                     unverifiable_reason=slice_info.get("reason") or "window", slice_info=slice_info)
             continue
@@ -455,30 +533,74 @@ def _verification(run: _Runner) -> None:
         if result is None:
             continue
         parsed, raw = result
-        base = {"evidence_quote": parsed.evidence_quote or "", "llm_output": raw, "confidence": parsed.confidence}
+        if str(parsed.memory_id) != memory_id:
+            continue
+        base = {
+            "evidence_quote": parsed.evidence_quote or "",
+            "evidence_required": parsed.verdict != "UNVERIFIABLE",
+            "llm_output": raw, "confidence": parsed.confidence,
+        }
         if parsed.verdict == "VERIFIED":
             fields = {"epistemic_status": "transcript_verified"}
-            run.add("VERIFY", stage="2", target=memory_id, fields=fields, operations=[_patch(memory_id, fields, run.snapshot, {})], slice_info=slice_info, **base)
+            run.add("VERIFY", stage="2B", target=memory_id, fields=fields, operations=[_patch(memory_id, fields, run.snapshot, {})], slice_info=slice_info, **base)
         elif parsed.verdict == "UNVERIFIABLE":
             fields = {"epistemic_status": "unverifiable"}
-            run.add("LEDGER_ONLY", stage="2", target=memory_id, fields=fields,
+            run.add("LEDGER_ONLY", stage="2B", target=memory_id, fields=fields,
                     operations=[_patch(memory_id, fields, run.snapshot, {})], slice_info=slice_info, **base)
         elif parsed.verdict == "CONTRADICTED_NO_FIX":
             fields = {"archived": True, "dream_state": "quarantined", "epistemic_status": "quarantined"}
-            run.add("QUARANTINE", stage="2", target=memory_id, fields=fields, operations=[_patch(memory_id, fields, run.snapshot, {})], slice_info=slice_info, **base)
+            run.add("QUARANTINE", stage="2B", target=memory_id, fields=fields, operations=[_patch(memory_id, fields, run.snapshot, {})], slice_info=slice_info, **base)
         elif parsed.verdict == "CONTRADICTED_CORRECTABLE":
-            correction = run.add("CORRECTION", stage="2", parents=[memory_id], text=parsed.corrected_text or "",
+            if not parsed.corrected_text:
+                continue
+            correction = run.add("CORRECTION", stage="2B", parents=[memory_id], text=parsed.corrected_text,
                                  dream_kind="correction", slice_info=slice_info, **base)
             correction["atomic_group"] = correction["proposal_id"]
             correction["operations"] = [_insert(correction, run.snapshot, run.cfg, run.run_id, kind="correction",
-                                                text=parsed.corrected_text or "", categories=["problems_and_fixes"], tags=[], confidence=parsed.confidence)]
+                                                text=parsed.corrected_text, categories=["problems_and_fixes"], tags=[], confidence=parsed.confidence)]
             fields = {"archived": True, "dream_state": "superseded", "superseded_by": correction["target_memory_id"]}
-            run.add("SUPERSEDE", stage="2", target=memory_id, parents=[memory_id], fields=fields,
-                    operations=[_patch(memory_id, fields, run.snapshot, {}, parents=[memory_id])],
+            run.add("SUPERSEDE", stage="2B", target=memory_id, parents=[memory_id], fields=fields,
+                    operations=[_patch(
+                        memory_id, fields, run.snapshot, {}, parents=[memory_id],
+                        ledger_after={"edges": [{
+                            "src_memory_id": correction["target_memory_id"], "relation": "corrects",
+                            "dst_memory_id": memory_id,
+                        }]},
+                    )],
                     atomic_group=correction["proposal_id"], slice_info=slice_info)
 
 
+_DEICTIC_RE = re.compile(r"^(?:it|this|that|the issue|yesterday|today)\b", re.I)
+_SNAPSHOT_RE = re.compile(
+    r"has\s+\d+\s+lines|contains\s+the\s+files|directory\s+lists|current\s+branch\s+is",
+    re.I,
+)
+_RATIONALE_RE = re.compile(r"because|must|workaround|root cause|decided", re.I)
+
+
+def _screen_deterministic(run: _Runner) -> None:
+    for memory_id, point in run.snapshot.points.items():
+        if not _managed_atomic(point) or _asserted(point):
+            continue
+        text = _text(point)
+        ambiguous = len(text) < 25 or (_DEICTIC_RE.match(text) and not entities.extract(text))
+        if ambiguous:
+            run.ambiguous.add(memory_id)
+        if not run.enabled("2A"):
+            continue
+        if ambiguous:
+            run.add("AMBIGUOUS", stage="2A", target=memory_id, fields={}, operations=[],
+                    reason="ambiguous-text")
+            continue
+        if _SNAPSHOT_RE.search(text) and not _RATIONALE_RE.search(text):
+            run.add("LEDGER_ONLY", stage="2A", target=memory_id,
+                    fields={"derivability": "git_derivable"},
+                    operations=[_patch(memory_id, {"derivability": "git_derivable"}, run.snapshot, {})])
+
+
 def _duplicates(run: _Runner) -> set[str]:
+    if not run.enabled("2A"):
+        return set()
     handled: set[str] = set()
     for cluster in run.snapshot.clusters:
         members = [_point(run.snapshot, value) for value in cluster]
@@ -486,7 +608,13 @@ def _duplicates(run: _Runner) -> set[str]:
         for index, left in enumerate(members):
             for right in members[index + 1:]:
                 left_id, right_id = _id(left), _id(right)
-                if left_id in handled or right_id in handled or not _active(left) or not _active(right) or _asserted(left) or _asserted(right):
+                if (
+                    left_id in handled or right_id in handled or left_id in run.ambiguous
+                    or right_id in run.ambiguous or not _active(left) or not _active(right)
+                    or _asserted(left) or _asserted(right)
+                ):
+                    continue
+                if entities.conflicts(_text(left), _text(right)):
                     continue
                 same_hash = bool(_payload(left).get("hash")) and _payload(left).get("hash") == _payload(right).get("hash")
                 cosine = collector._cosine(run.snapshot.vectors.get(left_id, []), run.snapshot.vectors.get(right_id, []))
@@ -496,7 +624,7 @@ def _duplicates(run: _Runner) -> set[str]:
                 older, newer = (left, right) if str(_prov(run.snapshot, left_id).get("created_at") or "") <= str(_prov(run.snapshot, right_id).get("created_at") or "") else (right, left)
                 older_id, newer_id = _id(older), _id(newer)
                 fields = {"archived": True, "dream_state": "deduped", "superseded_by": older_id}
-                run.add("DEDUPE", stage="2", target=newer_id, parents=[older_id], fields=fields, cluster_key=key,
+                run.add("DEDUPE", stage="2A", target=newer_id, parents=[older_id], fields=fields, cluster_key=key,
                         operations=[_patch(newer_id, fields, run.snapshot, {}, parents=[older_id], ledger_after={"encounters": [{
                             "memory_id": older_id, "session_id": _session(newer, run.snapshot), "seen_at": _now(), "source": "dream_merge", "counted": True,
                         }]})])
@@ -515,58 +643,176 @@ def _cluster_key(run: _Runner, members: list[dict]) -> str:
     )
 
 
-def _triage(run: _Runner, handled: set[str]) -> None:
-    if not run.enabled("2"):
-        return
+def _triage(run: _Runner, handled: set[str]) -> set[tuple[str, ...]] | None:
+    if not run.enabled("2B"):
+        return None
+    consolidation_clusters: set[tuple[str, ...]] = set()
     for cluster in run.snapshot.clusters:
-        members = [_point(run.snapshot, value) for value in cluster]
-        if len(members) < 2 or any(_id(point) in handled for point in members):
+        members = [
+            _point(run.snapshot, value) for value in cluster
+            if value not in handled
+        ]
+        members = [
+            point for point in members
+            if _active(point) and not _asserted(point) and _id(point) not in run.ambiguous
+        ]
+        if len(members) < 2:
             continue
-        if not any(entities.conflicts(_text(left), _text(right)) for i, left in enumerate(members) for right in members[i + 1:]):
+        member_ids = {_id(point) for point in members}
+        tight = float((getattr(run.cfg, "dream", {}) or {}).get("tight_cosine_threshold", 0.88))
+        escalated = any(
+            collector._cosine(run.snapshot.vectors.get(_id(left), []), run.snapshot.vectors.get(_id(right), [])) >= tight
+            and entities.conflicts(_text(left), _text(right))
+            for index, left in enumerate(members) for right in members[index + 1:]
+        )
+        near = any(
+            tight <= collector._cosine(run.snapshot.vectors.get(_id(left), []), run.snapshot.vectors.get(_id(right), [])) < 0.95
+            for index, left in enumerate(members) for right in members[index + 1:]
+        )
+        if not escalated and not near:
             continue
         key = run.snapshot.cluster_keys.get(tuple(cluster)) or _cluster_key(run, members)
         result = run.call("fast", models.ClusterTriage, [
-            _record(point, snapshot=run.snapshot) for point in members
+            _record(point, _slice(run, _id(point)).get("text", ""), run.snapshot)
+            for point in members
         ], "2B", key)
         if result is None:
             continue
-        parsed, _ = result
-        for finding in parsed.findings:
-            ids = [str(value) for value in finding.member_ids]
-            if not ids or any(value not in { _id(point) for point in members } for value in ids):
+        parsed, raw = result
+        findings = list(parsed.findings)
+        reasked: set[int] = set()
+        suppressed: set[int] = set()
+        for index, finding in enumerate(findings):
+            if finding.type not in ("CONTRADICTION_ERROR", "TEMPORAL_SUPERSESSION") or finding.confidence >= 0.85:
                 continue
-            if finding.type == "TEMPORAL_SUPERSESSION" and finding.older_id and finding.newer_id:
-                if finding.older_id not in ids or finding.newer_id not in ids:
+            if not run.enabled("2C"):
+                continue
+            ids = [str(value) for value in finding.member_ids]
+            if len(ids) != 2 or len(set(ids)) != 2 or any(value not in member_ids for value in ids):
+                suppressed.add(index)
+                continue
+            slices = [_slice(run, memory_id) for memory_id in ids]
+            if any(not item.get("text") for item in slices):
+                suppressed.add(index)
+                continue
+            smart = run.call("smart", models.ClusterTriage, [
+                {
+                    **_record(_point(run.snapshot, memory_id), item.get("text", ""), run.snapshot),
+                    "fast_finding": finding.model_dump(),
+                }
+                for memory_id, item in zip(ids, slices)
+            ], "2C", f"{key}:{index}")
+            if smart is None:
+                suppressed.add(index)
+                continue
+            replacement, smart_raw = smart
+            matching = [
+                item for item in replacement.findings
+                if set(str(value) for value in item.member_ids) == set(ids)
+            ]
+            if len(matching) != 1:
+                suppressed.add(index)
+                continue
+            findings[index] = matching[0]
+            reasked.add(index)
+            suppressed.discard(index)
+            raw = (
+                {**raw, "smart_reask": smart_raw} if isinstance(raw, dict)
+                else {"fast": raw, "smart": smart_raw}
+            )
+        for index, finding in enumerate(findings):
+            if index in suppressed:
+                continue
+            ids = [str(value) for value in finding.member_ids]
+            if not ids or len(set(ids)) != len(ids) or any(value not in member_ids for value in ids):
+                continue
+            if finding.type in ("SEMANTIC_DUP", "FRAGMENTS"):
+                consolidation_clusters.add(tuple(cluster))
+            stage = "2C" if index in reasked else "2B"
+            if finding.type == "TEMPORAL_SUPERSESSION":
+                older_id, newer_id = str(finding.older_id or ""), str(finding.newer_id or "")
+                if older_id not in ids or newer_id not in ids or older_id == newer_id:
                     continue
-                fields = {"archived": True, "dream_state": "superseded", "superseded_by": finding.newer_id,
-                          "valid_until": _meta(_point(run.snapshot, finding.newer_id)).get("session_start")}
-                run.add("SUPERSEDE", stage="2", target=finding.older_id, parents=[finding.newer_id], fields=fields,
-                        operations=[_patch(finding.older_id, fields, run.snapshot, {}, parents=[finding.newer_id])], cluster_key=key)
+                older = _point(run.snapshot, older_id)
+                newer = _point(run.snapshot, newer_id)
+                if not _active(older) or not _active(newer) or _asserted(older) or _asserted(newer):
+                    continue
+                older_start = _parse_time(_session_start(older, run.snapshot))
+                newer_start = _parse_time(_session_start(newer, run.snapshot))
+                if older_start is None or newer_start is None or newer_start <= older_start:
+                    continue
+                fields = {
+                    "archived": True, "dream_state": "superseded", "superseded_by": newer_id,
+                    "valid_until": _session_start(newer, run.snapshot),
+                }
+                run.add(
+                    "SUPERSEDE", stage=stage, target=older_id, parents=[newer_id], fields=fields,
+                    operations=[_patch(
+                        older_id, fields, run.snapshot, {}, parents=[newer_id],
+                        ledger_after={"edges": [{
+                            "src_memory_id": newer_id, "relation": "supersedes", "dst_memory_id": older_id,
+                        }]},
+                    )], cluster_key=key, confidence=finding.confidence, llm_output=raw,
+                )
             elif finding.type == "SCOPE_DIFFERENCE":
+                if len(ids) != 2 or any(not finding.scope_qualifiers.get(value) for value in ids):
+                    continue
                 for memory_id in ids:
-                    qualifier = finding.scope_qualifiers.get(memory_id)
-                    if qualifier:
-                        fields = {"scope_qualifier": qualifier}
-                        run.add("SCOPE", stage="2", target=memory_id, fields=fields,
-                                operations=[_patch(memory_id, fields, run.snapshot, {}, ledger_after={"edges": [{
-                                    "src_memory_id": memory_id, "relation": "contradicts",
-                                    "dst_memory_id": next((value for value in ids if value != memory_id), memory_id),
-                                    "scope_qualifier": qualifier,
-                                }]})], cluster_key=key)
-            elif finding.type == "UNRESOLVED_CONFLICT":
+                    qualifier = finding.scope_qualifiers[memory_id]
+                    other = next(value for value in ids if value != memory_id)
+                    fields = {"scope_qualifier": qualifier}
+                    run.add(
+                        "SCOPE", stage=stage, target=memory_id, fields=fields, cluster_key=key,
+                        operations=[_patch(
+                            memory_id, fields, run.snapshot, {},
+                            ledger_after={"edges": [{
+                                "src_memory_id": memory_id, "relation": "contradicts",
+                                "dst_memory_id": other, "scope_qualifier": qualifier,
+                            }]},
+                        )], confidence=finding.confidence, llm_output=raw,
+                    )
+            elif finding.type in ("CONTRADICTION_ERROR", "UNRESOLVED_CONFLICT"):
+                if len(ids) < 2:
+                    continue
                 group = hashlib.sha256((key + ":" + ":".join(sorted(ids))).encode()).hexdigest()[:16]
                 for memory_id in ids:
                     fields = {"conflict_group_id": group}
-                    run.add("LEDGER_ONLY", stage="2", target=memory_id, fields=fields, cluster_key=key,
-                            operations=[_patch(memory_id, fields, run.snapshot, {})])
+                    run.add(
+                        "LEDGER_ONLY", stage=stage, target=memory_id, fields=fields, cluster_key=key,
+                        operations=[{
+                            "op_type": "LEDGER_ONLY", "target_memory_id": memory_id,
+                            "fields": fields, "expected_token": run.snapshot.tokens.get(memory_id) or {},
+                            "expected_tokens": dict(run.snapshot.tokens), "parents": [],
+                            "ledger_after": {"memory_state": {
+                                "conflict_group_id": group,
+                            }},
+                        }],
+                        confidence=finding.confidence, llm_output=raw,
+                    )
+    return consolidation_clusters
 
 
-def _consolidation(run: _Runner) -> None:
-    if not run.enabled("3"):
+def _consolidation(
+    run: _Runner, handled: set[str] | None = None,
+    consolidation_clusters: set[tuple[str, ...]] | None = None,
+) -> None:
+    if not run.enabled("3") or consolidation_clusters is None:
         return
+    handled = handled or set()
     for cluster in run.snapshot.clusters:
-        members = [_point(run.snapshot, value) for value in cluster]
-        if not 2 <= len(members) <= 8 or any(not _active(point) or _asserted(point) for point in members):
+        if consolidation_clusters is not None and tuple(cluster) not in consolidation_clusters:
+            continue
+        members = [
+            _point(run.snapshot, value) for value in cluster
+            if value not in handled
+        ]
+        if (not 2 <= len(members) <= 8
+                or any(not _active(point) or _asserted(point) or _id(point) in run.ambiguous
+                       for point in members)
+                or any(
+                    entities.conflicts(_text(left), _text(right))
+                    for index, left in enumerate(members) for right in members[index + 1:]
+                )):
             continue
         key = run.snapshot.cluster_keys.get(tuple(cluster)) or _cluster_key(run, members)
         result = run.call("smart", models.ConsolidationProposal, [
@@ -585,6 +831,8 @@ def _consolidation(run: _Runner) -> None:
         ]
         if parsed.outcome == "WINNER":
             winner = parsed.winner_id or source_ids[0]
+            if winner not in member_ids:
+                continue
             for memory_id in archive_ids:
                 if memory_id == winner:
                     continue
@@ -598,9 +846,10 @@ def _consolidation(run: _Runner) -> None:
                                categories=parsed.categories, tags=parsed.tags, confidence=0.8,
                                llm_output=raw, dream_kind="consolidation", cluster_key=key)
             proposal["atomic_group"] = proposal["proposal_id"]
-            merge_check = validator.validate_merge(run.cfg, parsed.text, [_point(run.snapshot, value) for value in archive_ids])
-            if merge_check["status"] != "VALIDATED":
-                proposal["validation"] = merge_check
+            if archive_ids:
+                merge_check = validator.validate_merge(run.cfg, parsed.text, [_point(run.snapshot, value) for value in archive_ids])
+                if merge_check["status"] != "VALIDATED":
+                    proposal["validation"] = merge_check
             proposal["operations"] = [_insert(proposal, run.snapshot, run.cfg, run.run_id, kind="consolidation",
                                                text=parsed.text, categories=parsed.categories, tags=parsed.tags, confidence=0.8)]
             for memory_id in archive_ids:
@@ -616,7 +865,8 @@ def _reflection(run: _Runner) -> None:
         members = [_point(run.snapshot, value) for value in cluster]
         key = run.snapshot.cluster_keys.get(tuple(cluster)) or _cluster_key(run, members)
         sessions = {_session(point, run.snapshot) for point in members if _session(point, run.snapshot)}
-        if len(members) < 2 or len(sessions) < 2 or any(not _active(point) for point in members):
+        if (len(members) < 2 or len(sessions) < 2
+                or any(not _active(point) or _id(point) in run.ambiguous for point in members)):
             continue
         result = run.call("smart", models.ReflectionBatch, [
             _record(point, snapshot=run.snapshot) for point in members
@@ -640,7 +890,8 @@ def _synthesis(run: _Runner) -> None:
         if memo.get("memo_kind") not in ("pattern", "recurring_problem", "preference"):
             continue
         parents = [_point(run.snapshot, value) for value in memo.get("parents") or []]
-        if not reflector.synthesis_eligible(parents, run.cfg, provenance=run.snapshot.provenance):
+        if (any(_id(point) in run.ambiguous for point in parents)
+                or not reflector.synthesis_eligible(parents, run.cfg, provenance=run.snapshot.provenance)):
             continue
         result = run.call("smart", models.SynthesisProposal,
                           [_record(point, snapshot=run.snapshot) for point in parents] + [{"memo": memo.get("text")}], "5", memo["proposal_id"])
@@ -925,12 +1176,13 @@ def execute(cfg, snapshot, *, run_id: str, no_llm: bool = False, stages: str | N
     if orient_only:
         _orientation(run, orient_only=True)
     else:
+        _screen_deterministic(run)
         _refresh_stale(run)
         _verification(run)
         _recall_verification(run)
         handled = _duplicates(run)
-        _triage(run, handled)
-        _consolidation(run)
+        consolidation_clusters = _triage(run, handled)
+        _consolidation(run, handled, consolidation_clusters)
         _reflection(run)
         _synthesis(run)
         _procedures(run)

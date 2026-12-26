@@ -33,9 +33,10 @@ def proposal_id(run_id: str, cluster_key: str, stage: str, index: int) -> str:
 
 def coalesce_operations(operations: list[dict]) -> list[dict]:
     """Coalesce patches by target while preserving the first stage's field value."""
+    from mem0_adapter.dream import commit_core
+
     merged: dict[str, dict] = {}
-    order = {"2": 0, "3": 1, "5": 2, "6": 3, "8": 4, "7A": 5}
-    for operation in sorted(operations, key=lambda item: order.get(str(item.get("stage")), 99)):
+    for operation in sorted(operations, key=lambda item: commit_core.stage_priority(item.get("stage"))):
         key = str(operation.get("target_memory_id") or operation.get("proposal_id") or "")
         if key not in merged:
             merged[key] = {**operation, "fields": dict(operation.get("fields") or {})}

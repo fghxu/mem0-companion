@@ -7,6 +7,7 @@ plus the topic-trigger sentence in the managed instruction block.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -103,6 +104,48 @@ def test_tc_drm_26_status_auto_recall_state(tmp_path, monkeypatch, config_json, 
     assert report["auto_recall"] == expected
     assert "ledger" in report
     assert "dream" in report
+
+
+def test_explicit_status_data_dir_overrides_environment_without_mutating_it(tmp_path, monkeypatch):
+    from mem0_adapter import status
+
+    selected = tmp_path / "selected"
+    other = tmp_path / "other"
+    selected.mkdir()
+    other.mkdir()
+    (selected / "config.json").write_text(json.dumps({"warm_bridge": True}), encoding="utf-8")
+    (other / "config.json").write_text(json.dumps({"warm_bridge": False}), encoding="utf-8")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(other))
+    monkeypatch.setenv("plugin_option_data_dir", str(other))
+    monkeypatch.setenv("MEM0_USER_ID", "status-user")
+    report = status.status_report(data_dir=selected)
+    assert report["data_dir"] == str(selected.resolve())
+    assert report["auto_recall"] == "active"
+    assert os.environ["MEM0_CODE_DATA_DIR"] == str(other)
+    assert os.environ["plugin_option_data_dir"] == str(other)
+
+
+def test_dream_cli_status_uses_explicit_data_dir_and_scheduler_errors_set_exit_code(tmp_path, monkeypatch, capsys):
+    from mem0_adapter.dream import cli
+
+    selected = tmp_path / "selected"
+    other = tmp_path / "other"
+    selected.mkdir()
+    other.mkdir()
+    (selected / "config.json").write_text(json.dumps({"warm_bridge": True}), encoding="utf-8")
+    monkeypatch.setenv("MEM0_CODE_DATA_DIR", str(other))
+    monkeypatch.setenv("MEM0_USER_ID", "status-user")
+    from mem0_adapter.dream import scheduler
+    monkeypatch.setattr(scheduler, "status", lambda cfg: "installed")
+    assert cli.main(["status", "--data-dir", str(selected), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["auto_recall"] == "active"
+    assert report["dream"]["schedule"] == "installed"
+    assert os.environ["MEM0_CODE_DATA_DIR"] == str(other)
+
+    monkeypatch.setattr(scheduler, "status", lambda cfg: {"status": "error", "error": "denied"})
+    assert cli.main(["schedule", "--status", "--data-dir", str(selected), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "denied"
 
 
 def test_tc_drm_26_status_report_never_creates_shared_dir_or_ledger(tmp_path, monkeypatch):

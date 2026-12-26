@@ -752,6 +752,577 @@ def test_orient_only_writes_index_without_qdrant_snapshot(make_cfg, monkeypatch)
         led.close()
 
 
+def _qdrant_for_snapshot(snapshot):
+    qdrant = FakeQdrantRest()
+    for memory_id, point in snapshot.points.items():
+        qdrant.add_point(memory_id, point["payload"], snapshot.vectors.get(memory_id))
+    return qdrant
+
+
+def _recall_snapshot(cfg, archive_path):
+    from mem0_adapter.dream import collector
+    from mem0_adapter import payload_ops
+
+    point = {
+        "id": "memory-1", "classification": "atomic",
+        "payload": {
+            "user_id": cfg.user_id, "data": "Use port 6333 and config.json",
+            "hash": "h", "updated_at": "2026-01-01", "rev": 1,
+            "session_start": "2026-12-13T10:00:00Z",
+        },
+    }
+    return collector.Snapshot(
+        points={"memory-1": point},
+        tokens={"memory-1": payload_ops.token(point["payload"])},
+        provenance={"memory-1": {
+            "memory_id": "memory-1", "machine_id": cfg.machine_id,
+            "session_id": "origin", "session_start": "2026-01-01T00:00:00Z",
+            "created_at": "2026-01-01T00:00:00Z",
+        }},
+        sessions=[{
+            "session_id": "recall-session", "machine_id": cfg.machine_id,
+            "data_dir": str(cfg.data_dir), "session_start": "2026-12-13T10:00:00Z",
+            "archive_path": str(archive_path), "parser": "copilot-events",
+        }],
+        recall_queue=[{
+            "memory_id": "memory-1", "session_id": "recall-session",
+            "data_dir": str(cfg.data_dir), "injected_at": "2026-12-13T10:00:04Z",
+        }],
+    )
+
+
+def _recall_archive(cfg, tmp_path, text="Use port 6333 after injection"):
+    from conftest import CopilotTranscript
+
+    transcript = CopilotTranscript(tmp_path / "recall", "recall-session")
+    transcript.user(text)
+    archive = Path(cfg.data_dir) / "archive" / cfg.machine_id / "recall-session" / "events.jsonl"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_bytes(transcript.bytes)
+    return archive
+
+
+def test_recall_prefilter_ignores_context_without_shared_entities(make_cfg, tmp_path, monkeypatch):
+    from mem0_adapter.dream import collector, runtime
+
+    cfg = make_cfg()
+    archive = _recall_archive(cfg, tmp_path, "unrelated prose without technical tokens")
+    snapshot = _recall_snapshot(cfg, archive)
+    calls = []
+
+    class Client:
+        def call(self, *args, **kwargs):
+            calls.append(args)
+            raise AssertionError("pre-filter must not call the LLM")
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="recall-filter", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=lambda tier: Client(),
+    )
+    assert calls == []
+    assert [item["action_type"] for item in result["proposals"]] == ["RECALL_IGNORED"]
+    assert result["proposals"][0]["stage"] == "2A"
+
+
+def test_recall_verified_requires_matching_quote_and_deduplicates_sessions(make_cfg, tmp_path):
+    from mem0_adapter.dream import collector, models, runtime
+
+    cfg = make_cfg()
+    archive = _recall_archive(cfg, tmp_path)
+    snapshot = _recall_snapshot(cfg, archive)
+    snapshot.recall_queue.append(dict(snapshot.recall_queue[0]))
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append((model, kwargs))
+            return models.RecallVerdict(
+                memory_id="memory-1", session_id="recall-session", applied=True,
+                evidence_quote="Use port 6333 after injection", confidence=0.9,
+            ), {"applied": True}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="recall-verified", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=lambda tier: Client(),
+    )
+    assert len(calls) == 1
+    proposal = next(item for item in result["proposals"] if item["action_type"] == "LEDGER_ONLY")
+    assert proposal["validation"]["status"] == "VALIDATED"
+    assert result["operations"]
+    assert proposal["stage"] == "2B"
+    assert proposal["fields"]["encounter_count"] == 2
+    encounter = proposal["operations"][0]["ledger_after"]["encounters"][0]
+    assert encounter["seen_at"] == "2026-12-13T10:00:00Z"
+    assert encounter["source"] == "recall_verified"
+    assert encounter["counted"] is True
+
+
+def test_recall_unreadable_archive_cannot_verify_encounter(make_cfg, tmp_path):
+    from mem0_adapter.dream import runtime
+
+    cfg = make_cfg()
+    snapshot = _recall_snapshot(cfg, tmp_path / "missing")
+
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append((model, kwargs))
+            return models.RecallVerdict(
+                memory_id="memory-1", session_id="recall-session", applied=True,
+                evidence_quote="unavailable context cannot ground this", confidence=0.9,
+            ), {}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="recall-unreadable", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=lambda tier: Client(),
+    )
+    assert len(calls) == 1
+    assert calls[0][1]["user"].find("context_unavailable") >= 0
+    assert result["proposals"] == []
+    assert result["operations"] == []
+
+
+def test_transcript_verdict_must_match_requested_memory(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    snapshot.verification_queue = ["old"]
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": "exit code 2", "truncated_tool_lines": set()})
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            if model is models.ClusterTriage:
+                return models.ClusterTriage(findings=[]), {}
+            return models.TranscriptVerdict(
+                memory_id="new", verdict="CONTRADICTED_NO_FIX",
+                evidence_quote="exit code 2", confidence=0.9, rationale="wrong id",
+            ), {}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="verdict-wrong-id", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    assert not [item for item in result["proposals"] if item["action_type"] == "QUARANTINE"]
+
+
+def test_recall_rejects_missing_or_outside_evidence_and_existing_counted_pair(make_cfg, tmp_path):
+    from mem0_adapter.dream import collector, models, runtime
+
+    cfg = make_cfg()
+    archive = _recall_archive(cfg, tmp_path)
+    for quote in (None, "not present in the transcript"):
+        snapshot = _recall_snapshot(cfg, archive)
+
+        class Client:
+            def call(self, model, **kwargs):
+                return models.RecallVerdict(
+                    memory_id="memory-1", session_id="recall-session", applied=True,
+                    evidence_quote=quote, confidence=0.9,
+                ), {}
+
+        result = runtime.execute(
+            cfg, snapshot, run_id="recall-invalid", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+            llm_factory=lambda tier: Client(),
+        )
+        assert not [item for item in result["proposals"] if item["action_type"] == "LEDGER_ONLY"]
+
+    snapshot = _recall_snapshot(cfg, archive)
+    snapshot.encounters = [{
+        "memory_id": "memory-1", "machine_id": cfg.machine_id,
+        "session_id": "recall-session", "encounter_source": "recall_observed", "counted": True,
+    }]
+
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append((model, kwargs))
+            raise AssertionError("counted pair must not be reviewed again")
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="recall-existing", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=lambda tier: Client(),
+    )
+    assert calls == []
+    assert result["proposals"] == []
+
+
+def _triage_snapshot(cfg):
+    from mem0_adapter.dream import collector
+    from mem0_adapter import payload_ops
+
+    points = {}
+    provenance = {}
+    tokens = {}
+    for memory_id, text, created in (
+        ("old", "Use port 6333 because the old service requires it", "2026-01-01T00:00:00Z"),
+        ("new", "Use port 6334 because the new service requires it", "2026-02-01T00:00:00Z"),
+    ):
+        payload = {
+            "user_id": cfg.user_id, "data": text, "hash": memory_id,
+            "updated_at": created, "rev": 1,
+        }
+        points[memory_id] = {"id": memory_id, "classification": "atomic", "payload": payload}
+        provenance[memory_id] = {
+            "memory_id": memory_id, "session_id": f"session-{memory_id}",
+            "session_start": created, "created_at": created,
+        }
+        tokens[memory_id] = payload_ops.token(payload)
+    return collector.Snapshot(
+        points=points, provenance=provenance, tokens=tokens,
+        vectors={"old": [1.0, 0.0], "new": [0.99, 0.01]},
+        clusters=[["old", "new"]], cluster_keys={("old", "new"): "cluster-key"},
+    )
+
+
+def _consolidation_snapshot(cfg):
+    from mem0_adapter import payload_ops
+
+    snapshot = _triage_snapshot(cfg)
+    for memory_id in ("old", "new"):
+        payload = snapshot.points[memory_id]["payload"]
+        payload["data"] = "Use port 6333 because the service requires it"
+        payload["hash"] = memory_id
+        snapshot.tokens[memory_id] = payload_ops.token(payload)
+    snapshot.vectors = {"old": [1.0, 0.0], "new": [0.9, 0.435889894354]}
+    return snapshot
+
+
+def test_stage_2c_replaces_low_confidence_finding_with_slices(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    calls = []
+
+    def slice_for(run, memory_id):
+        return {"text": f"evidence for {memory_id}", "truncated_tool_lines": set()}
+
+    monkeypatch.setattr(runtime, "_slice", slice_for)
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            calls.append((self.tier, kwargs["user"]))
+            if self.tier == "fast":
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="TEMPORAL_SUPERSESSION", member_ids=["old", "new"],
+                    older_id="old", newer_id="new", confidence=0.4, rationale="fast",
+                )]), {"fast": True}
+            assert "evidence for old" in kwargs["user"]
+            assert "evidence for new" in kwargs["user"]
+            return models.ClusterTriage(findings=[models.ClusterFinding(
+                type="SCOPE_DIFFERENCE", member_ids=["old", "new"],
+                scope_qualifiers={"old": "linux", "new": "windows"},
+                confidence=0.95, rationale="smart",
+            )]), {"smart": True}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="triage-smart", stages="2C", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    assert [tier for tier, _ in calls] == ["fast", "smart"]
+    proposals = [item for item in result["proposals"] if item["action_type"] == "SCOPE"]
+    assert len(proposals) == 2
+    assert all(item["validation"]["status"] == "VALIDATED" for item in proposals)
+    assert len(result["operations"]) == 2
+    assert {item["stage"] for item in proposals} == {"2C"}
+    assert {item["fields"]["scope_qualifier"] for item in proposals} == {"linux", "windows"}
+    assert not [item for item in result["proposals"] if item["action_type"] == "SUPERSEDE"]
+    for proposal in proposals:
+        edge = proposal["operations"][0]["ledger_after"]["edges"][0]
+        assert edge["relation"] == "contradicts"
+        assert edge["scope_qualifier"] == proposal["fields"]["scope_qualifier"]
+
+
+def test_stage_2c_failed_reask_does_not_apply_fast_contradiction(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            if self.tier == "fast":
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="CONTRADICTION_ERROR", member_ids=["old", "new"],
+                    confidence=0.4, rationale="fast",
+                )]), {}
+            return None
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="triage-failed", stages="2C", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    assert not [item for item in result["proposals"] if item["action_type"] == "LEDGER_ONLY"]
+
+
+@pytest.mark.parametrize("failure", ["invalid-ids", "missing-slices"])
+def test_stage_2c_unavailable_reask_suppresses_fast_contradiction(make_cfg, monkeypatch, failure):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    if failure == "missing-slices":
+        monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": "", "reason": "no-span"})
+    else:
+        monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            if self.tier == "fast":
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="CONTRADICTION_ERROR",
+                    member_ids=["old", "missing"] if failure == "invalid-ids" else ["old", "new"],
+                    confidence=0.4, rationale="fast",
+                )]), {}
+            raise AssertionError("an invalid finding cannot be re-asked")
+
+    result = runtime.execute(
+        cfg, snapshot, run_id=f"triage-{failure}", stages="2C", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    assert not [item for item in result["proposals"] if item["action_type"] == "LEDGER_ONLY"]
+
+
+def test_stage_3_requires_triage_finding_when_stage_2b_is_disabled(make_cfg):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _consolidation_snapshot(cfg)
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append(model)
+            return models.ConsolidationProposal(
+                outcome="WINNER", source_ids=["old", "new"], winner_id="old",
+                archive_ids=["new"],
+            ), {}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="consolidation-without-triage", stages="3",
+        qdrant=_qdrant_for_snapshot(snapshot), llm_factory=lambda tier: Client(),
+    )
+    assert calls == []
+    assert result["proposals"] == []
+
+
+def test_stage_3_consolidates_only_cluster_handed_off_by_triage(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _consolidation_snapshot(cfg)
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+    calls = []
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            calls.append((self.tier, model))
+            if model is models.ClusterTriage:
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="SEMANTIC_DUP", member_ids=["old", "new"], confidence=0.9, rationale="duplicate",
+                )]), {}
+            return models.ConsolidationProposal(
+                outcome="WINNER", source_ids=["old", "new"], winner_id="old", archive_ids=["new"],
+            ), {}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="consolidation-after-triage", stages="2B,3",
+        qdrant=_qdrant_for_snapshot(snapshot), llm_factory=Client,
+    )
+    assert [model for _, model in calls] == [models.ClusterTriage, models.ConsolidationProposal]
+    proposal = next(item for item in result["proposals"] if item["action_type"] == "DEDUPE")
+    assert proposal["validation"]["status"] == "VALIDATED"
+    assert result["operations"]
+
+
+def test_stage_3_merge_keeps_sources_active_when_none_are_archive_eligible(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _consolidation_snapshot(cfg)
+    for memory_id in ("old", "new"):
+        snapshot.points[memory_id]["payload"]["data"] = (
+            "Use port 6333 because the service requires it with ALPHA BETA GAMMA"
+        )
+        snapshot.tokens[memory_id] = __import__(
+            "mem0_adapter.payload_ops", fromlist=["token"]
+        ).token(snapshot.points[memory_id]["payload"])
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            if model is models.ClusterTriage:
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="FRAGMENTS", member_ids=["old", "new"], confidence=0.9, rationale="fragments",
+                )]), {}
+            proposal = models.ConsolidationProposal(
+                outcome="MERGE", source_ids=["old", "new"],
+                text="Use port 6333 because the service requires it with ALPHA BETA GAMMA",
+                archive_ids=["old", "new"], categories=["project_knowledge"],
+            )
+            return proposal, proposal.model_dump()
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="consolidation-no-archive", stages="2B,3",
+        qdrant=_qdrant_for_snapshot(snapshot), llm_factory=Client,
+    )
+    proposal = next(item for item in result["proposals"] if item["action_type"] == "CONSOLIDATION")
+    assert proposal["validation"]["status"] == "VALIDATED"
+    assert [item["action_type"] for item in result["proposals"]] == ["CONSOLIDATION"]
+    assert len(result["operations"]) == 1
+    assert result["operations"][0]["op_type"] == "QDRANT_INSERT"
+
+
+def test_temporal_supersession_requires_newer_session_and_writes_edge(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            return models.ClusterTriage(findings=[models.ClusterFinding(
+                type="TEMPORAL_SUPERSESSION", member_ids=["old", "new"],
+                older_id="old", newer_id="new", confidence=0.9, rationale="temporal",
+            )]), {}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="triage-temporal", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    proposal = next(item for item in result["proposals"] if item["action_type"] == "SUPERSEDE")
+    assert proposal["validation"]["status"] == "VALIDATED"
+    assert result["operations"]
+    assert proposal["stage"] == "2B"
+    assert proposal["fields"]["valid_until"] == "2026-02-01T00:00:00Z"
+    edge = proposal["operations"][0]["ledger_after"]["edges"][0]
+    assert edge == {"src_memory_id": "new", "relation": "supersedes", "dst_memory_id": "old"}
+
+    snapshot.provenance["new"]["session_start"] = "2025-01-01T00:00:00Z"
+    result = runtime.execute(
+        cfg, snapshot, run_id="triage-reversed", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    assert not [item for item in result["proposals"] if item["action_type"] == "SUPERSEDE"]
+
+
+def test_unresolved_conflict_is_ledger_only_and_shared(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            return models.ClusterTriage(findings=[models.ClusterFinding(
+                type="UNRESOLVED_CONFLICT", member_ids=["old", "new"],
+                confidence=0.9, rationale="unresolved",
+            )]), {}
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="triage-unresolved", stages="2B", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    proposals = [item for item in result["proposals"] if item["action_type"] == "LEDGER_ONLY"]
+    assert len(proposals) == 2
+    assert all(item["validation"]["status"] == "VALIDATED" for item in proposals)
+    assert len(result["operations"]) == 2
+    assert len({item["fields"]["conflict_group_id"] for item in proposals}) == 1
+    assert all(item["operations"][0]["op_type"] == "LEDGER_ONLY" for item in proposals)
+    assert all("conflict_group_id" in item["operations"][0]["ledger_after"]["memory_state"] for item in proposals)
+
+
+def test_ambiguous_memories_are_excluded_from_later_stages(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    snapshot.points["old"]["payload"]["data"] = "it"
+    snapshot.tokens["old"] = __import__("mem0_adapter.payload_ops", fromlist=["token"]).token(
+        snapshot.points["old"]["payload"]
+    )
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+
+    calls = []
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            calls.append((self.tier, model, kwargs))
+            raise AssertionError("ambiguous memory must not reach later LLM stages")
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="ambiguous-excluded", stages="2,3,4,5", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    assert calls == []
+    assert [item["action_type"] for item in result["proposals"]] == ["AMBIGUOUS"]
+    assert result["proposals"][0]["target_memory_id"] == "old"
+
+
+def test_conflicting_duplicate_is_not_auto_merged_or_consolidated(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg()
+    snapshot = _triage_snapshot(cfg)
+    snapshot.points["old"]["payload"]["hash"] = "same"
+    snapshot.points["new"]["payload"]["hash"] = "same"
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {"text": memory_id, "truncated_tool_lines": set()})
+
+    calls = []
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            calls.append((self.tier, model, kwargs))
+            if self.tier == "fast":
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="DISTINCT", member_ids=["old", "new"], confidence=0.9, rationale="distinct",
+                )]), {}
+            raise AssertionError("conflicting pair must not be consolidated")
+
+    result = runtime.execute(
+        cfg, snapshot, run_id="conflict-not-merged", stages="2,3", qdrant=_qdrant_for_snapshot(snapshot),
+        llm_factory=Client,
+    )
+    assert [tier for tier, _, _ in calls] == ["fast"]
+    assert not [item for item in result["proposals"] if item["action_type"] in ("DEDUPE", "CONSOLIDATION", "ARCHIVE")]
+
+
 def test_wiki_source_cas_rejects_changed_parent(make_cfg):
     from mem0_adapter import payload_ops
     from mem0_adapter.dream import validator

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from mem0_adapter import platforms
+from mem0_adapter import config as config_mod
 from mem0_adapter.config import load_config_safe
 
 # Keys whose *value* must never appear in output, whatever the config file says.
@@ -426,7 +428,7 @@ def _ledger_summary(cfg) -> dict[str, Any]:
     return summary
 
 
-def _dream_summary(cfg) -> dict[str, Any]:
+def _dream_summary(cfg, schedule_status: str | dict | None = None) -> dict[str, Any]:
     from mem0_adapter import orientation
 
     dream = getattr(cfg, "dream", {}) or {}
@@ -434,7 +436,8 @@ def _dream_summary(cfg) -> dict[str, Any]:
         "enabled": bool(dream.get("enabled", False)),
         "mode": dream.get("mode", "plan"),
         "last_run_id": None, "last_run_status": None, "last_run_at": None,
-        "index_age_days": None, "index_generator": None, "schedule": "not-installed",
+        "index_age_days": None, "index_generator": None,
+        "schedule": schedule_status if schedule_status is not None else "unknown",
     }
     path = Path(cfg.shared_dir) / "memory-ledger.db"
     if path.is_file():
@@ -471,9 +474,21 @@ def _dream_summary(cfg) -> dict[str, Any]:
     return summary
 
 
-def status_report(*, paths_only: bool = False) -> dict[str, Any]:
+def status_report(
+    *, paths_only: bool = False, data_dir: Path | str | None = None,
+    schedule_status: str | dict | None = None,
+) -> dict[str, Any]:
     """Build the report. Never raises: a broken file degrades to ``exists: false``."""
-    cfg = load_config_safe()
+    if data_dir is None:
+        cfg = load_config_safe()
+    else:
+        data_dir_keys = {prefix + "DATA_DIR" for prefix in config_mod.ENV_PREFIXES}
+        env = {
+            key: value for key, value in os.environ.items()
+            if key.upper() not in data_dir_keys
+        }
+        env["MEM0_CODE_DATA_DIR"] = str(data_dir)
+        cfg = load_config_safe(data_dir=data_dir, env=env)
     data_dir = Path(cfg.data_dir)
     report: dict[str, Any] = {
         "data_dir": str(data_dir),
@@ -518,7 +533,7 @@ def status_report(*, paths_only: bool = False) -> dict[str, Any]:
     ]
     report["registry"] = _registry_summary(Path(cfg.registry_path))
     report["ledger"] = _ledger_summary(cfg)
-    report["dream"] = _dream_summary(cfg)
+    report["dream"] = _dream_summary(cfg, schedule_status=schedule_status)
     rms = getattr(cfg, "recall_mid_session", {}) or {}
     if not rms.get("enabled", True):
         report["auto_recall"] = "inactive (disabled)"

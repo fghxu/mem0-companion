@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from mem0_adapter import normalizer
@@ -109,4 +111,71 @@ def slice_for_memory(cfg, row: dict, *, run_tmp: Path, tail_chars: int):
     )
 
 
-__all__ = ["Slice", "Unverifiable", "slice_for_memory"]
+def _timestamp(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def after_injection(cfg, row: dict, injected_at: str, *, max_chars: int = 12000) -> list[dict] | None:
+    """Return bounded user/tool context after a retrieval injection.
+
+    ``None`` means that the archive or timestamps cannot support a deterministic
+    decision.  An empty list is readable evidence that there is no later context.
+    """
+    injected = _timestamp(injected_at)
+    if injected is None:
+        return None
+    path = _archive_file(row)
+    if path is None:
+        return None
+    try:
+        parser = get_parser(row.get("parser") or "copilot-events")
+        if path.suffix == ".gz":
+            with tempfile.TemporaryDirectory(prefix="mem0-dream-recall-") as directory:
+                uncompressed = Path(directory) / "events.jsonl"
+                uncompressed.write_bytes(_read(path))
+                parsed = parser.parse(uncompressed, 0)
+        else:
+            parsed = parser.parse(path, 0)
+    except Exception:
+        return None
+    records = parsed.records or parsed.events
+    if records and isinstance(records[0], dict):
+        from mem0_adapter.parsers.copilot_events import records_from_events
+
+        records = records_from_events(records)
+    selected: list[dict] = []
+    total = 0
+    for record in records:
+        if getattr(record, "kind", None) not in ("user", "tool"):
+            continue
+        stamp = _timestamp(getattr(record, "timestamp", None))
+        if stamp is None:
+            return None
+        if stamp <= injected:
+            continue
+        # Normalize each record independently.  The normalizer merges tool
+        # results into assistant messages, so record/message positions cannot
+        # be zipped when a transcript contains tool calls.
+        try:
+            messages = normalizer.to_messages([record], cfg)
+        except Exception:
+            return None
+        for message in messages:
+            content = str(message.get("content") or "")
+            if not content:
+                continue
+            remaining = max(0, int(max_chars) - total)
+            if remaining <= 0:
+                return selected
+            selected.append({"role": record.kind, "content": content[:remaining]})
+            total += min(len(content), remaining)
+    return selected
+
+
+__all__ = ["Slice", "Unverifiable", "slice_for_memory", "after_injection"]

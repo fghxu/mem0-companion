@@ -100,6 +100,60 @@ def test_tc_drm_32_rotated_archive_hash_mismatch_is_unverifiable(make_cfg, tmp_p
     assert result.reason == "rotated"
 
 
+def test_after_injection_returns_only_later_user_and_tool_records(make_cfg, tmp_path):
+    from mem0_adapter.dream import transcripts
+
+    cfg = make_cfg()
+    transcript = CopilotTranscript(tmp_path / "s", "s")
+    transcript.user("before injection")
+    injected_at = "2026-12-13T10:00:05Z"
+    transcript.user("after injection about port 6333")
+    transcript.assistant("assistant text is not pre-filter evidence")
+    transcript.tool_start("call-1", "shell", {"command": "echo port 6333"})
+    transcript.tool_complete("call-1", "port 6333 is listening")
+    archive = _archive(cfg, transcript)
+    row = {"archive_path": str(archive), "parser": "copilot-events"}
+    result = transcripts.after_injection(cfg, row, injected_at)
+    assert result is not None
+    assert [item["role"] for item in result] == ["user", "tool"]
+    assert "before injection" not in " ".join(item["content"] for item in result)
+    assert "assistant text" not in " ".join(item["content"] for item in result)
+    assert "port 6333" in result[0]["content"]
+    assert "port 6333 is listening" in result[1]["content"]
+
+
+def test_after_injection_distinguishes_empty_unreadable_and_missing_timestamps(make_cfg, tmp_path):
+    from mem0_adapter.dream import transcripts
+
+    cfg = make_cfg()
+    transcript = CopilotTranscript(tmp_path / "s", "s")
+    transcript.user("before")
+    archive = _archive(cfg, transcript)
+    row = {"archive_path": str(archive), "parser": "copilot-events"}
+    assert transcripts.after_injection(cfg, row, "2026-12-13T10:00:05Z") == []
+    assert transcripts.after_injection(cfg, row, "not-a-time") is None
+    assert transcripts.after_injection(cfg, {"archive_path": str(tmp_path / "missing")}, "2026-12-13T10:00:05Z") is None
+    archive.write_text('{"type":"user.message","data":{"content":"no timestamp"}}\n', encoding="utf-8")
+    assert transcripts.after_injection(cfg, row, "2026-12-13T10:00:05Z") is None
+
+
+def test_after_injection_bounds_content_and_handles_gzip(make_cfg, tmp_path):
+    import gzip
+    from mem0_adapter.dream import transcripts
+
+    cfg = make_cfg()
+    transcript = CopilotTranscript(tmp_path / "s", "s")
+    transcript.user("x" * 100)
+    archive = _archive(cfg, transcript)
+    compressed = archive.with_name("events.jsonl.gz")
+    with gzip.open(compressed, "wb") as handle:
+        handle.write(archive.read_bytes())
+    archive.unlink()
+    row = {"archive_path": str(compressed), "parser": "copilot-events"}
+    result = transcripts.after_injection(cfg, row, "2026-12-13T10:00:00Z", max_chars=10)
+    assert result == [{"role": "user", "content": "x" * 10}]
+
+
 def test_tc_drm_32_short_archive_is_unverifiable(make_cfg, tmp_path):
     """TC-DRM-32: an archive shorter than capture_cursor_end is UNVERIFIABLE."""
     from mem0_adapter.dream import transcripts

@@ -234,16 +234,20 @@ def _grounding_error(proposal: dict, slice_text: str, truncated_tool_lines: set[
     verified = proposal.get("how_verified") or {}
     if not quote and isinstance(verified, dict):
         quote = str(verified.get("evidence_quote") or verified.get("quote") or "")
+    if proposal.get("evidence_required") and not quote:
+        return "evidence-quote-missing"
     if quote and _normalized(quote) not in _normalized(slice_text):
         return "quote-not-in-slice"
     lines = str(slice_text or "").splitlines()
-    if quote and action in ("VERIFY", "VERIFIED", "PROCEDURE"):
+    if quote and action in ("VERIFY", "VERIFIED", "PROCEDURE", "QUARANTINE", "SUPERSEDE", "CORRECTION"):
         for line in truncated_tool_lines:
-            if 1 <= line <= len(lines) and quote in lines[line - 1]:
+            if any(
+                rendered.startswith(f"[{line}] ") and quote in rendered
+                for rendered in lines
+            ):
                 return "truncated-evidence"
-        if action == "PROCEDURE":
-            if not SUCCESS_RE.search(quote) or FAILURE_RE.search(quote):
-                return "invalid-success-quote"
+        if action == "PROCEDURE" and (not SUCCESS_RE.search(quote) or FAILURE_RE.search(quote)):
+            return "invalid-success-quote"
     return None
 
 

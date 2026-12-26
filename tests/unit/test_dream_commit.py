@@ -100,6 +100,24 @@ def test_tc_drm_45_coalesces_multiple_fields_into_one_patch(make_cfg):
     assert operations[0]["fields"] == {"epistemic_status": "verified", "categories": ["results"]}
 
 
+def test_stage_2_substages_keep_their_order_when_coalescing():
+    from mem0_adapter.dream import commit_core, committer
+
+    operations = [
+        {"proposal_id": "late", "stage": "3", "op_type": "QDRANT_PATCH", "target_memory_id": "m1", "fields": {"epistemic_status": "late"}},
+        {"proposal_id": "smart", "stage": "2C", "op_type": "QDRANT_PATCH", "target_memory_id": "m1", "fields": {"epistemic_status": "smart"}},
+        {"proposal_id": "fast", "stage": "2B", "op_type": "QDRANT_PATCH", "target_memory_id": "m1", "fields": {"epistemic_status": "fast"}},
+        {"proposal_id": "deterministic", "stage": "2A", "op_type": "QDRANT_PATCH", "target_memory_id": "m1", "fields": {"epistemic_status": "deterministic"}},
+    ]
+    merged = committer.coalesce_operations(operations)
+    assert merged[0]["fields"]["epistemic_status"] == "deterministic"
+    assert merged[0]["field_conflicts"] == ["epistemic_status", "epistemic_status", "epistemic_status"]
+    accepted, rejected = commit_core._coalesce_plan(operations)
+    assert [item["proposal_id"] for item in accepted] == ["deterministic"]
+    assert [item["proposal_id"] for item in rejected] == ["fast", "smart", "late"]
+    assert all(item["validation"]["reject_reason"] == "field-conflict" for item in rejected)
+
+
 def test_tc_drm_46_rollback_restores_only_after_values_and_reports_conflicts(make_cfg):
     """TC-DRM-46 (DRM-8.7-8.8): rollback preserves later live changes and reports conflicts."""
     from mem0_adapter.dream import rollback

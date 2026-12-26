@@ -21,6 +21,18 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# Stage 2 is split into deterministic, fast-tier and smart-tier passes.  Keep
+# the legacy umbrella stage after its more specific passes, and before Stage 3.
+STAGE_ORDER = {
+    "2A": 0, "2B": 1, "2C": 2, "2": 3,
+    "3": 4, "5": 5, "6": 6, "8": 7, "7A": 8,
+}
+
+
+def stage_priority(stage) -> int:
+    return STAGE_ORDER.get(str(stage), 99)
+
+
 def rows(cursor) -> list[dict]:
     names = [item[0] for item in cursor.description]
     return [dict(zip(names, row)) for row in cursor.fetchall()]
@@ -495,10 +507,9 @@ def _coalesce_plan(operations: list[dict]) -> tuple[list[dict], list[dict]]:
     whole atomic group prevents a later stage from partially applying a
     correction or consolidation.
     """
-    order = {"2": 0, "3": 1, "5": 2, "6": 3, "8": 4, "7A": 5}
     patches = sorted(
         (item for item in operations if item.get("op_type") == "QDRANT_PATCH"),
-        key=lambda item: order.get(str(item.get("stage")), 99),
+        key=lambda item: stage_priority(item.get("stage")),
     )
     rejected_groups: set[str] = set()
     rejection_records: dict[str, dict] = {}
@@ -753,8 +764,7 @@ def _guard_group(client, group: list[dict], points: dict[str, dict] | None = Non
 
 def _merged_patch(operations: list[dict]) -> dict:
     """Combine valid patches for one target into a single physical write."""
-    order = {"2": 0, "3": 1, "5": 2, "6": 3, "8": 4, "7A": 5}
-    ordered = sorted(operations, key=lambda item: order.get(str(item.get("stage")), 99))
+    ordered = sorted(operations, key=lambda item: stage_priority(item.get("stage")))
     merged = dict(ordered[0])
     merged["fields"] = {}
     merged["fields_json"] = {}

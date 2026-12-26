@@ -11,11 +11,11 @@ Baseline
 - adapter/core is never staged or modified. If changed, restore with git checkout -- adapter/core.
 
 Current phase/step
-- Phases 1A, 1B, 1C and 2 have been implemented and hardened on feature/dreaming-phase-1a. The remaining work is final review, documentation and publication.
+- Phases 1A, 1B, 1C and 2 have been implemented and hardened on feature/dreaming-phase-1a. The final hardening pass covers runtime recall, Stage 2A/2B/2C, Stage 3, scheduler adapters, status and commit ordering.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
-- Latest full unit result: 1543 passed, 1 deselected. Performance: 7 passed. Python compilation and git diff --check passed.
-- Two full-suite runs had the known intermittent test_mcp_audit.py::test_two_writers_no_interleaving failure; it passed in isolation and the following full runs passed.
+- Latest full unit result: 1577 passed, 1 deselected. Performance: 7 passed. Python compilation and git diff --check passed.
+- Focused Dream/status/scheduler/transcript/commit/analyzer tests passed. Earlier full-suite runs had the known intermittent test_mcp_audit.py::test_two_writers_no_interleaving failure; the latest full run passed and adapter/core remained unchanged.
 
 Done
 - Phase 1A RED tests and shared doubles are complete.
@@ -52,7 +52,10 @@ Done
 - Rollback test corrections: tests now assert the spec rule that only after-valued fields are restored, already-restored fields remain unchanged, and later live changes are conflicts rather than restored fields.
 - Phase 2 GREEN: user-scoped wiki pages, pagination, redirects, link validation, wiki-byte Anti-Borges accounting and opt-in shadow-alias swap with live-change replay.
 - Final report: Phase 1A complete (TC-DRM-01..26); Phase 1B complete (TC-DRM-27..43); Phase 1C complete (TC-DRM-44..55); Phase 2 complete (TC-DRM-56..57), with additional hardening for cluster deferral, wiki journal metadata, alias synchronization and recovery edge cases.
-- Baseline: 1010 passed, 1 skipped, 1 deselected. Latest full unit: 1543 passed, 1 deselected. Perf: 7 passed.
+- Final hardening: explicit data-dir loading without global environment mutation; host-aware scheduler adapters with checked errors, valid launchd/systemd/cron documents and idempotent fallback; scheduler status injected into Dream CLI while generic status remains side-effect-free.
+- Runtime hardening: post-injection recall context and evidence validation, deterministic conflict screening, Stage 2A/2B/2C ordering and suppression, Stage 3 triage handoff and no-archive merge behavior, shared commit stage ordering, and truncated-evidence validation.
+- Regression coverage: recall pre-filtering and unreadable archives, Stage 2C invalid/missing-slice suppression, Stage 3 handoff and merge eligibility, scheduler host/failure/fallback cases, transcript boundaries/gzip, status data-dir precedence, and commit sub-stage ordering.
+- Baseline: 1010 passed, 1 skipped, 1 deselected. Latest full unit: 1577 passed, 1 deselected. Perf: 7 passed.
 - Open items: min_dense_cosine and Dream threshold calibration; Phase 1B cloned-store plan/operator review; DRM-11.2/11.3 evaluation datasets; Phase 2 evaluation comparison.
 - Decisions: stayed on feature/dreaming-phase-1a per user override; spec took precedence over design; no adapter/core or requirements changes; no real Qdrant/LLM/network/install/scheduler operations.
 - Blockers: none for the current implementation. Delegated workers failed because their configured model was unavailable; implementation continued directly in the main session.
@@ -66,6 +69,11 @@ Decisions
 - Keep development defaults reinforce.enabled=false and bridge_spawn_wait_seconds=4.0 until the Phase 1A gate.
 - Keep min_dense_cosine=0.78; calibration is an open item.
 - No new runtime packages, no adapter/core changes, no real Qdrant/LLM/network/install/scheduler/bridge operations.
+- Stage 2 sub-stages coalesce in 2A, 2B, 2C, 2 order before 3, 5, 6, 8 and 7A; legacy stage 2 remains the umbrella.
+- Explicit --data-dir uses a copied environment. Generic status does not invoke OS scheduler commands; Dream CLI injects scheduler.status into its report.
+- Scheduler selection follows the host platform. Launchd uses Hour/Minute, systemd uses per-user units, and cron fallback is marker-based and idempotent. Launchd retry is limited to explicit already-loaded errors.
+- Unreadable recall context may be sent with context_unavailable=true but cannot produce a verified encounter. Failed or invalid Stage 2C re-asks suppress the fast finding. Stage 3 requires a triage handoff and permits MERGE with no archive-eligible sources.
+- Truncated evidence is matched by the rendered [n] message index.
 
 Deviations
 - The overnight document names C:\git\github\mem0-companion-online; the active repository is C:\git\mem0-companion.
@@ -74,7 +82,6 @@ Deviations
 
 Open items
 - Calibrate min_dense_cosine on evaluation scenario S15; no dataset is available.
-- Phase 1A exit-gate default flips and test_brg_05_* updates remain pending.
 - Phase 1B threshold calibration, cloned-store plan and operator review are open.
 - DRM-11.2 and DRM-11.3 evaluation gates need an unavailable dataset.
 - Phase 2 evaluation comparison is open.

@@ -12,9 +12,15 @@ from pathlib import Path
 def _config(data_dir: str | None):
     from mem0_adapter import config
 
-    if data_dir:
-        os.environ["MEM0_CODE_DATA_DIR"] = data_dir
-    return config.load_config(data_dir=data_dir)
+    if data_dir is None:
+        return config.load_config()
+    data_dir_keys = {prefix + "DATA_DIR" for prefix in config.ENV_PREFIXES}
+    env = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in data_dir_keys
+    }
+    env["MEM0_CODE_DATA_DIR"] = data_dir
+    return config.load_config(data_dir=data_dir, env=env)
 
 
 def _print(value, as_json: bool = False) -> None:
@@ -72,8 +78,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if result.get("status") == "FAILED" else 0
         if ns.command == "status":
             from mem0_adapter import status
+            from mem0_adapter.dream import scheduler
 
-            report = status.status_report()
+            report = status.status_report(
+                data_dir=cfg.data_dir, schedule_status=scheduler.status(cfg),
+            )
             _print({
                 "ledger": report.get("ledger"),
                 "dream": report.get("dream"),
@@ -121,8 +130,9 @@ def main(argv: list[str] | None = None) -> int:
             from mem0_adapter.dream import scheduler
 
             action = "install" if ns.install else "uninstall" if ns.uninstall else "status"
-            _print(getattr(scheduler, action)(cfg), ns.json)
-            return 0
+            result = getattr(scheduler, action)(cfg)
+            _print(result, ns.json)
+            return 1 if isinstance(result, dict) and result.get("status") == "error" else 0
         if ns.command == "audit-instructions":
             from mem0_adapter import ledger
 

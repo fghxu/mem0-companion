@@ -52,6 +52,19 @@ def test_tc_drm_35_evidence_quote_outside_slice_is_rejected(make_cfg):
     assert result["reject_rule"] == 5
 
 
+def test_drm_4_6_truncated_line_uses_rendered_message_index(make_cfg):
+    from mem0_adapter.dream import validator
+
+    proposal = {"proposal_id": "p1", "action_type": "VERIFY", "evidence_quote": "passed"}
+    result = validator.validate_proposal(
+        make_cfg(), proposal, snapshot={"points": {"m1": _memory()}},
+        slice_text="[0] USER: passed\n[7] TOOL: passed [truncated 20 chars]",
+        truncated_tool_lines={7},
+    )
+    assert result["status"] == "REJECTED"
+    assert result["reject_reason"] == "truncated-evidence"
+
+
 def test_tc_drm_36_user_asserted_memories_are_immune(make_cfg):
     """TC-DRM-36 (DRM-4.5, DRM-5.1): memory_add and verbatim memories are never archived."""
     from mem0_adapter.dream import validator

@@ -1,8 +1,10 @@
 """TC-DRM-51 and TC-DRM-52 for Dream locking and scheduler adapters."""
 from __future__ import annotations
 
+import plistlib
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,8 +78,146 @@ def test_tc_drm_52_systemd_and_launchd_texts_are_golden_shaped(make_cfg):
     assert "ExecStart=" in service
     assert "OnCalendar=*-*-* 02:30:00" in timer
     assert "Persistent=true" in timer
-    assert "StartCalendarInterval" in plist
-    assert "02:30:00" in plist
+    document = plistlib.loads(plist.encode("utf-8"))
+    assert document["StartCalendarInterval"] == {"Hour": 2, "Minute": 30}
+    assert document["ProgramArguments"][-2:] == ["--data-dir", str(cfg.data_dir)]
+
+
+def _result(returncode=0, *, stdout="", stderr=""):
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+@pytest.mark.parametrize("host,expected", [("win32", "windows"), ("darwin", "macos"), ("linux", "linux")])
+def test_scheduler_defaults_to_the_host_platform(make_cfg, monkeypatch, host, expected):
+    from mem0_adapter.dream import scheduler
+
+    monkeypatch.setattr(scheduler.sys, "platform", host)
+    assert scheduler._platform(None) == expected
+    assert scheduler._platform("windows") == "windows"
+
+
+def test_scheduler_command_failures_are_returned_without_raising(make_cfg, monkeypatch):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg()
+    monkeypatch.setattr(scheduler, "_run", lambda *args, **kwargs: _result(1, stderr="denied"))
+    for operation in (scheduler.install, scheduler.status, scheduler.uninstall):
+        result = operation(cfg, platform="windows")
+        assert result["status"] == "error"
+        assert result["error"] == "denied"
+    monkeypatch.setattr(scheduler, "_run", lambda *args, **kwargs: FileNotFoundError("missing"))
+    assert scheduler.status(cfg, platform="windows")["status"] == "error"
+
+
+def test_scheduler_missing_tasks_are_not_installed_and_uninstall_is_idempotent(make_cfg, monkeypatch):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg()
+    missing = _result(1, stderr="ERROR: The system cannot find the file specified.")
+    monkeypatch.setattr(scheduler, "_run", lambda *args, **kwargs: missing)
+    assert scheduler.status(cfg, platform="windows") == "not-installed"
+    assert scheduler.uninstall(cfg, platform="windows") == "uninstalled"
+    assert scheduler.uninstall(cfg, platform="windows") == "uninstalled"
+
+
+def test_launchd_install_replaces_only_an_already_loaded_service(make_cfg, monkeypatch, tmp_path):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg()
+    calls = []
+    responses = iter([
+        _result(1, stderr="Bootstrap failed: service already loaded"),
+        _result(0, stderr="Could not find service"),
+        _result(0),
+    ])
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return next(responses)
+
+    monkeypatch.setattr(scheduler, "_run", run)
+    monkeypatch.setattr(scheduler, "_domain", lambda: "gui/42")
+    assert scheduler.install(cfg, platform="macos", home=tmp_path) == "installed"
+    assert [call[1] for call in calls] == ["bootstrap", "bootout", "bootstrap"]
+    assert (tmp_path / "Library" / "LaunchAgents" / f"{scheduler.LAUNCHD_LABEL}.plist").is_file()
+
+
+def test_launchd_bootstrap_io_error_without_already_loaded_is_not_retried(make_cfg, monkeypatch, tmp_path):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg()
+    calls = []
+    monkeypatch.setattr(scheduler, "_run", lambda command, **kwargs: calls.append(command) or _result(1, stderr="Input/output error"))
+    result = scheduler.install(cfg, platform="macos", home=tmp_path)
+    assert result["status"] == "error"
+    assert len(calls) == 1
+
+
+def test_launchd_bootstrap_io_error_is_not_treated_as_already_loaded(make_cfg, monkeypatch, tmp_path):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg()
+    calls = []
+    monkeypatch.setattr(
+        scheduler, "_run",
+        lambda command, **kwargs: calls.append(command) or _result(1, stderr="Bootstrap failed: 5: Input/output error"),
+    )
+    result = scheduler.install(cfg, platform="macos", home=tmp_path)
+    assert result["status"] == "error"
+    assert len(calls) == 1
+
+
+def test_launchd_install_does_not_retry_unrelated_bootstrap_failure(make_cfg, monkeypatch, tmp_path):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg()
+    monkeypatch.setattr(scheduler, "_run", lambda *args, **kwargs: _result(1, stderr="permission denied"))
+    result = scheduler.install(cfg, platform="macos", home=tmp_path)
+    assert result["status"] == "error"
+    assert result["error"] == "permission denied"
+
+
+def test_systemd_install_writes_units_and_cron_fallback_is_idempotent(make_cfg, monkeypatch, tmp_path):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg(config_json={"dream": {"schedule_local_time": "02:30"}})
+    calls = []
+    cron = {"text": "0 1 * * * /bin/true\n"}
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if command[0] == "systemctl":
+            return FileNotFoundError("systemctl")
+        if command == ["crontab", "-l"]:
+            return _result(0 if cron["text"] else 1, stdout=cron["text"], stderr="no crontab for user")
+        if command == ["crontab", "-"]:
+            cron["text"] = kwargs["input_text"]
+            return _result(0)
+        raise AssertionError(command)
+
+    monkeypatch.setattr(scheduler, "_run", run)
+    assert scheduler.install(cfg, platform="linux", home=tmp_path) == "installed"
+    assert "30 2 * * *" in cron["text"]
+    assert cron["text"].count(scheduler.CRON_MARKER) == 1
+    assert not (tmp_path / ".config" / "systemd" / "user" / f"{scheduler.SYSTEMD_NAME}.service").exists()
+    assert not (tmp_path / ".config" / "systemd" / "user" / f"{scheduler.SYSTEMD_NAME}.timer").exists()
+    assert scheduler.install(cfg, platform="linux", home=tmp_path) == "installed"
+    assert cron["text"].count(scheduler.CRON_MARKER) == 1
+    assert scheduler.status(cfg, platform="linux") == "installed"
+    assert scheduler.uninstall(cfg, platform="linux", home=tmp_path) == "uninstalled"
+    assert scheduler.CRON_MARKER not in cron["text"]
+    assert scheduler.uninstall(cfg, platform="linux", home=tmp_path) == "uninstalled"
+
+
+def test_scheduler_rejects_invalid_schedule_without_running_commands(make_cfg, monkeypatch):
+    from mem0_adapter.dream import scheduler
+
+    cfg = make_cfg(config_json={"dream": {"schedule_local_time": "25:90"}})
+    monkeypatch.setattr(scheduler, "_run", lambda *args, **kwargs: pytest.fail("command must not run"))
+    for operation in (scheduler.install, scheduler.status, scheduler.uninstall):
+        result = operation(cfg, platform="macos")
+        assert result["status"] == "error"
+        assert "HH:MM" in result["error"]
 
 
 def test_tc_drm_57_shadow_alias_is_opt_in_and_swap_preserves_live_changes(make_cfg):
