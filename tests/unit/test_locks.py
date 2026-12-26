@@ -119,6 +119,7 @@ def test_tc_drm_03_second_process_waits_then_times_out_at_its_limit(tmp_path, lo
 
 def test_tc_drm_03_second_process_acquires_after_release(tmp_path):
     """TC-DRM-03: a waiting process acquires the lock once the holder releases it."""
+    from conftest import wait_lock_target_signal
     from mem0_adapter import locks
 
     path = tmp_path / "locks" / "wait.lock"
@@ -127,14 +128,14 @@ def test_tc_drm_03_second_process_acquires_after_release(tmp_path):
     queue = ctx.Queue()
     proc = None
     with locks.FileLock(path, timeout=2.0):
-        proc = ctx.Process(target=wait_lock_target, args=(str(path), 5.0, queue))
+        proc = ctx.Process(target=wait_lock_target_signal, args=(str(path), 5.0, queue))
         proc.start()
-        time.sleep(0.4)
-        assert queue.empty(), "child acquired the lock while the parent still held it"
+        assert queue.get(timeout=20) == ("waiting", 0.0)
+        time.sleep(0.5)
     try:
         status, elapsed = queue.get(timeout=20)
         assert status == "acquired"
-        assert elapsed >= 0.2
+        assert elapsed >= 0.3
     finally:
         if proc is not None:
             proc.join(10)
