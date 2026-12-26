@@ -260,6 +260,23 @@ TOOL_DEFS: list[dict[str, Any]] = [
         },
         "annotations": {"readOnlyHint": False, "idempotentHint": True, "openWorldHint": False},
     },
+    {
+        "name": "wiki_list",
+        "description": "List Dream wiki pages for the configured user.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "wiki_read",
+        "description": "Read one Dream wiki page by slug, following redirects.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"slug": {"type": "string", "minLength": 1}},
+            "required": ["slug"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False},
+    },
 ]
 
 
@@ -581,6 +598,9 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
         # (openai/anthropic/bedrock); for stack/auto it delegates to
         # local_swap.memory(), so the existing test seam still applies (PI-2.10).
         mem = llm_provider.memory(ctx.cfg)
+        insert_marker, barrier_result = capture._begin_alias_insert(ctx.cfg, ref.session_id)
+        if barrier_result:
+            return barrier_result
         try:
             if use_verbatim:
                 res = mem.add(
@@ -599,6 +619,8 @@ def call_memory_add(ctx, arguments: Any, params: Any = None) -> dict[str, Any]:
                 messages, user_id=ctx.cfg.user_id, run_id=ref.session_id,
                 metadata=metadata, infer=not use_verbatim,
             )
+        finally:
+            capture._unmark_alias_insert(insert_marker)
     except Exception as exc:  # noqa: BLE001 - a provider failure is a result, not an error
         return {
             "status": "error",
@@ -837,6 +859,28 @@ def call_memory_delete(ctx, arguments: Any) -> dict[str, Any]:
     except locks.LockTimeout:
         return {"status": "error", "retryable": True, "reason": "write-lock-timeout",
                 "memory_id": memory_id}
+
+
+def call_wiki_list(ctx, arguments: Any) -> dict[str, Any]:
+    args = _as_object(arguments)
+    _reject_unknown(args, set())
+    if not (getattr(ctx.cfg, "dream", {}) or {}).get("wiki_enabled", False):
+        raise ToolInputError("Unknown tool: wiki_list")
+    from mem0_adapter.dream import wiki
+
+    return {"status": "ok", "pages": wiki.list_pages(ctx.cfg)}
+
+
+def call_wiki_read(ctx, arguments: Any) -> dict[str, Any]:
+    args = _as_object(arguments)
+    _reject_unknown(args, {"slug"})
+    slug = _require_str(args, "slug")
+    if not (getattr(ctx.cfg, "dream", {}) or {}).get("wiki_enabled", False):
+        raise ToolInputError("Unknown tool: wiki_read")
+    from mem0_adapter.dream import wiki
+
+    content = wiki.read_page(ctx.cfg, slug)
+    return {"status": "ok" if content else "not-found", "slug": slug, "content": content}
 
 
 def call_memory_sources(ctx, arguments: Any) -> dict[str, Any]:
@@ -1128,6 +1172,12 @@ def _dispatch(ctx: ConversationContext, name: str, arguments: Any,
         return call_memory_update(ctx, arguments)
     if name == "memory_delete":
         return call_memory_delete(ctx, arguments)
+    if name in ("wiki_list", "wiki_read"):
+        if not (getattr(ctx.cfg, "dream", {}) or {}).get("wiki_enabled", False):
+            raise ToolInputError(f"Unknown tool: {name}")
+        if name == "wiki_list":
+            return call_wiki_list(ctx, arguments)
+        return call_wiki_read(ctx, arguments)
     raise ToolInputError(f"Unknown tool: {name}")
 
 
@@ -1159,7 +1209,9 @@ def handle_request(message: Any, ctx: ConversationContext) -> dict[str, Any] | N
     if method == "ping":
         return {"jsonrpc": "2.0", "id": request_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOL_DEFS}}
+        enabled = bool((getattr(ctx.cfg, "dream", {}) or {}).get("wiki_enabled", False))
+        tools = TOOL_DEFS if enabled else [tool for tool in TOOL_DEFS if tool["name"] not in ("wiki_list", "wiki_read")]
+        return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
     if method == "tools/call":
         params = message.get("params") or {}
         name = params.get("name")

@@ -16,9 +16,10 @@ def invert_fields(current: dict, changes: dict) -> dict:
             continue
         before, after = pair
         if current.get(field) == after:
-            restored[field] = before
+            if before != after:
+                restored[field] = before
         elif current.get(field) == before:
-            restored[field] = current.get(field)
+            continue
         else:
             conflicts.append(field)
     return {"fields": restored, "conflicts": conflicts}

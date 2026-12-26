@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 
-def synthesis_eligible(parents: list[dict], cfg) -> bool:
+def synthesis_eligible(parents: list[dict], cfg, *, provenance=None) -> bool:
     dream = getattr(cfg, "dream", {}) or {}
-    sessions = {
-        str((parent.get("metadata") or {}).get("session_id") or parent.get("session_id") or "")
-        for parent in parents
-    }
+    sessions = set()
+    for parent in parents:
+        payload = parent.get("payload") if isinstance(parent.get("payload"), dict) else parent
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        meta = {**payload, **metadata}
+        row = (provenance or {}).get(str(parent.get("id") or parent.get("memory_id") or "")) or {}
+        sessions.add(str(row.get("session_id") or meta.get("session_id") or ""))
     sessions.discard("")
     return (
         len(parents) >= int(dream.get("synthesis_min_sources", 3))
@@ -24,13 +27,19 @@ def procedure_artifact(cfg, proposal: dict) -> str | None:
     if not verified:
         return None
     lines = [f"# {proposal.get('title') or 'Procedure'}", ""]
+    if proposal.get("trigger_symptom"):
+        lines.extend([f"Trigger: {proposal['trigger_symptom']}", ""])
     lines.extend(f"{index}. {step}" for index, step in enumerate(proposal.get("steps") or [], 1))
     traps = proposal.get("traps") or []
     if traps:
         lines.extend(["", "Traps:"])
-        lines.extend(f"- {trap}" for trap in traps)
+        for trap in traps:
+            if isinstance(trap, dict):
+                lines.append(f"- {trap.get('approach') or 'Unknown approach'}: {trap.get('why_failed') or 'failed'}")
+            else:
+                lines.append(f"- {trap}")
     if verified.get("kind") == "transcript":
-        lines.extend(["", f"Verified: {verified.get('quote') or ''}"])
+        lines.extend(["", f"Verified: {verified.get('quote') or verified.get('evidence_quote') or ''}"])
     else:
         lines.extend(["", "Verified: user-asserted verbatim runbook"])
     return "\n".join(lines)

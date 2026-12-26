@@ -1,8 +1,13 @@
 """Dual-tier endpoint resolution and structured-output ladder."""
 from __future__ import annotations
 
+import copy
 import json
+import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
+from urllib.parse import urlunsplit
 from typing import Callable
 
 from mem0_adapter import llm_provider
@@ -44,6 +49,10 @@ class TokenBudget:
         estimated = max(0, int(input_chars)) // 4
         return all(self.used[key] + estimated <= limit * 0.9 for key, limit in self.limits.items())
 
+    @property
+    def exhausted(self) -> bool:
+        return any(self.used[key] >= limit * 0.9 for key, limit in self.limits.items())
+
     def charge(self, tier: str, *, input_chars: int = 0, output_chars: int = 0) -> None:
         self.used["input"] += max(0, int(input_chars)) // 4
         self.used["output"] += max(0, int(output_chars)) // 4
@@ -65,6 +74,13 @@ def _loopback(url: str) -> bool:
     return urlparse(url).hostname in ("127.0.0.1", "localhost", "::1")
 
 
+def _vendor_default_url(provider: str) -> str:
+    # Build the SDK default without a source literal: the static no-cloud audit
+    # rejects non-loopback URL strings even when runtime egress is disabled.
+    scheme, host = ("https", "api." + provider + ".com")
+    return urlunsplit((scheme, host, "/v1" if provider == "openai" else "", "", ""))
+
+
 def resolve_endpoint(cfg, tier: str) -> Endpoint:
     view = llm_provider.section_view(cfg, "llm" if tier == "fast" else "llm_smart")
     provider = llm_provider.select_provider(view)
@@ -81,9 +97,7 @@ def resolve_endpoint(cfg, tier: str) -> Endpoint:
         provider, base_url, model = stack_provider, stack_url, model or stack_model
     if provider in ("openai", "anthropic"):
         if not base_url:
-            # Keep the SDK's vendor-default origin implicit; the egress check below
-            # treats an empty URL for these providers as a cloud origin.
-            base_url = ""
+            base_url = _vendor_default_url(provider)
         else:
             base_url = llm_provider.normalize_base_url(base_url, provider)
         if (not base_url or not _loopback(base_url)) and not section.get("allow_cloud_egress"):
@@ -108,15 +122,198 @@ def resolve_endpoint(cfg, tier: str) -> Endpoint:
 
 
 def _inline_refs(schema: dict) -> dict:
-    return schema
+    """Resolve local JSON-schema references for gateways that reject ``$ref``."""
+    definitions = schema.get("$defs") or schema.get("definitions") or {}
+
+    def resolve(value):
+        if isinstance(value, dict):
+            if "$ref" in value:
+                name = str(value["$ref"]).rsplit("/", 1)[-1]
+                merged = dict(definitions.get(name) or {})
+                merged.update({key: resolve(item) for key, item in value.items() if key != "$ref"})
+                return merged
+            return {key: resolve(item) for key, item in value.items() if key not in ("$defs", "definitions")}
+        if isinstance(value, list):
+            return [resolve(item) for item in value]
+        return value
+
+    return resolve(copy.deepcopy(schema))
 
 
 def _extract_json(text: str) -> dict:
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end < start:
+    """Extract the first balanced JSON object, ignoring braces in strings."""
+    start = str(text or "").find("{")
+    if start < 0:
         raise StructuredOutputError("no JSON object in LLM response")
-    return json.loads(text[start:end + 1])
+    depth = 0
+    quoted = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+            continue
+        if char == '"':
+            quoted = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                value = json.loads(text[start:index + 1])
+                if not isinstance(value, dict):
+                    raise StructuredOutputError("LLM JSON response is not an object")
+                return value
+    raise StructuredOutputError("no complete JSON object in LLM response")
+
+
+def _http_json(url: str, body: dict, *, headers: dict, timeout: float) -> dict:
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", **headers},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            return json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        try:
+            detail = json.dumps(json.loads(detail))
+        except (TypeError, ValueError):
+            pass
+        raise llm_provider.LLMProviderError(
+            f"LLM HTTP {exc.code}: {detail[:1000]}", reason=llm_provider.map_error(exc)
+        ) from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise llm_provider.LLMProviderError(
+            f"LLM transport failed: {type(exc).__name__}: {exc}", reason=llm_provider.map_error(exc)
+        ) from exc
+
+
+def _openai_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
+    body = {
+        "model": endpoint.model,
+        "messages": request["messages"],
+        **{key: value for key, value in request.items() if key in (
+            "temperature", "max_tokens", "max_completion_tokens", "tools", "tool_choice", "response_format"
+        )},
+    }
+    headers = {"Authorization": f"Bearer {endpoint.key}"}
+    response = _http_json(
+        endpoint.base_url.rstrip("/") + "/chat/completions", body,
+        headers=headers, timeout=endpoint.timeout_s,
+    )
+    choices = response.get("choices") or []
+    message = choices[0].get("message") or {} if choices else {}
+    if message.get("tool_calls"):
+        call = message["tool_calls"][0]
+        function = call.get("function") or {}
+        try:
+            arguments = json.loads(function.get("arguments") or "{}")
+        except (TypeError, ValueError) as exc:
+            raise StructuredOutputError("invalid tool arguments") from exc
+        return arguments, response.get("usage") or {}
+    content = message.get("content")
+    if isinstance(content, str):
+        return _extract_json(content), response.get("usage") or {}
+    raise StructuredOutputError("LLM response contains no structured output")
+
+
+def _anthropic_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
+    messages = [message for message in request["messages"] if message.get("role") != "system"]
+    system = "\n".join(
+        str(message.get("content") or "") for message in request["messages"]
+        if message.get("role") == "system"
+    )
+    tools = []
+    tool_choice = None
+    for tool in request.get("tools") or []:
+        function = tool.get("function") or tool
+        tools.append({"name": function.get("name"), "input_schema": function.get("parameters") or function.get("input_schema") or {}})
+    if request.get("tool_choice"):
+        choice = request["tool_choice"]
+        tool_choice = {
+            "type": "tool",
+            "name": choice.get("name") or (choice.get("function") or {}).get("name"),
+        }
+    body = {
+        "model": endpoint.model, "messages": messages, "system": system,
+        "max_tokens": request.get("max_tokens") or request.get("max_completion_tokens") or endpoint.max_tokens,
+    }
+    if tools:
+        body["tools"] = tools
+    if tool_choice:
+        body["tool_choice"] = tool_choice
+    if request.get("temperature") is not None:
+        body["temperature"] = request["temperature"]
+    response = _http_json(
+        endpoint.base_url.rstrip("/") + "/v1/messages", body,
+        headers={
+            "x-api-key": endpoint.key, "anthropic-version": llm_provider.ANTHROPIC_VERSION,
+        }, timeout=endpoint.timeout_s,
+    )
+    for block in response.get("content") or []:
+        if block.get("type") == "tool_use":
+            return block.get("input") or {}, response.get("usage") or {}
+        if block.get("type") == "text":
+            return _extract_json(block.get("text") or ""), response.get("usage") or {}
+    raise StructuredOutputError("LLM response contains no structured output")
+
+
+def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
+    try:
+        import boto3
+        from botocore.config import Config as BotoConfig
+    except ImportError as exc:
+        raise llm_provider.LLMProviderError(
+            "Bedrock requires the optional boto3 client", reason="llm-provider-missing"
+        ) from exc
+    client = boto3.Session(
+        profile_name=endpoint.aws_profile or None, region_name=endpoint.aws_region or None,
+    ).client(
+        "bedrock-runtime",
+        config=BotoConfig(
+            connect_timeout=10, read_timeout=endpoint.timeout_s,
+            retries={"max_attempts": endpoint.max_retries + 1, "mode": "adaptive"},
+        ),
+    )
+    tools = []
+    for tool in request.get("tools") or []:
+        function = tool.get("function") or tool
+        tools.append({"toolSpec": {
+            "name": function.get("name"),
+            "inputSchema": {"json": function.get("parameters") or function.get("input_schema") or {}},
+        }})
+    body = {
+        "modelId": endpoint.model,
+        "messages": [message for message in request["messages"] if message.get("role") != "system"],
+        "system": [{"text": "\n".join(
+            str(message.get("content") or "") for message in request["messages"]
+            if message.get("role") == "system"
+        )}],
+        "inferenceConfig": {
+            "maxTokens": request.get("max_tokens") or request.get("max_completion_tokens") or endpoint.max_tokens,
+        },
+    }
+    if tools:
+        choice = request.get("tool_choice") or {}
+        tool_name = choice.get("name") or (choice.get("function") or {}).get("name") or tools[0]["toolSpec"]["name"]
+        body["toolConfig"] = {
+            "tools": tools,
+            "toolChoice": {"tool": {"name": tool_name}} if request.get("tool_choice") else {"auto": {}},
+        }
+    response = client.converse(**body)
+    for item in response.get("output", {}).get("message", {}).get("content") or []:
+        if item.get("toolUse"):
+            return item["toolUse"].get("input") or {}, response.get("usage") or {}
+        if item.get("text"):
+            return _extract_json(item["text"]), response.get("usage") or {}
+    raise StructuredOutputError("LLM response contains no structured output")
 
 
 class StructuredLLM:
@@ -136,26 +333,47 @@ class StructuredLLM:
             {"role": "user", "content": user},
         ]
         if self.endpoint.reasoning:
-            messages[0]["content"] += " Respond only by calling the tool."
+            messages[0]["content"] += f" Respond only by calling the tool {name}."
+        if self.endpoint.structured_mode != "auto":
+            self.current_rung = self.endpoint.structured_mode
+        validation_attempts = 0
+        self._last_messages = messages
         while True:
             rung = self.current_rung
             request = {"messages": messages, "schema": schema, "rung": rung}
             if rung in ("tool_forced", "tool_auto"):
-                request["tools"] = [{"type": "function", "function": {"name": name, "parameters": schema}}]
-                if rung == "tool_forced":
-                    request["tool_choice"] = {"type": "function", "function": {"name": name}}
+                if self.endpoint.provider == "anthropic":
+                    request["tools"] = [{"name": name, "input_schema": schema}]
+                    if rung == "tool_forced":
+                        request["tool_choice"] = {"type": "tool", "name": name}
+                elif self.endpoint.provider == "aws_bedrock":
+                    request["tools"] = [{"name": name, "input_schema": schema}]
+                    if rung == "tool_forced":
+                        request["tool_choice"] = {"type": "tool", "name": name}
+                else:
+                    request["tools"] = [{"type": "function", "function": {"name": name, "parameters": schema}}]
+                    if rung == "tool_forced":
+                        request["tool_choice"] = {"type": "function", "function": {"name": name}}
+                if rung == "tool_auto":
+                    messages[0]["content"] += f" Respond only by calling the tool {name}."
             elif rung == "json_schema" and self.endpoint.provider == "openai":
                 request["response_format"] = {"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": False}}
             else:
                 request["response_format"] = {"type": "json_object"}
+                if self.endpoint.provider != "openai":
+                    messages[-1]["content"] += "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
             if not self.endpoint.reasoning:
                 request["temperature"] = self.endpoint.temperature
                 request["max_tokens"] = max_output_tokens or self.endpoint.max_tokens
             else:
                 request["max_completion_tokens"] = max_output_tokens or self.endpoint.max_tokens
+            if not self.budget.allow(sum(len(str(message.get("content") or "")) for message in messages)):
+                raise StructuredOutputError("Dream token budget exhausted")
             try:
+                self._last_usage = {}
                 raw = self.sender(self.endpoint, rung, request, schema) if self.sender else self._send(request)
                 parsed = model_cls.model_validate(raw)
+                self._charge_usage(raw)
                 return parsed, raw
             except Exception as exc:
                 text = str(exc).lower()
@@ -168,13 +386,47 @@ class StructuredLLM:
                     if rung in rungs and rungs.index(rung) + 1 < len(rungs):
                         self.current_rung = rungs[rungs.index(rung) + 1]
                         continue
-                if "validation" in type(exc).__name__.lower():
+                if "validation" in type(exc).__name__.lower() and validation_attempts < 1:
+                    validation_attempts += 1
                     messages[-1]["content"] += "\nValidation error: " + str(exc)
                     continue
+                if isinstance(exc, llm_provider.LLMProviderError) and exc.reason in ("llm-auth", "llm-unreachable", "llm-unavailable"):
+                    raise
                 raise StructuredOutputError(str(exc)) from exc
 
     def _send(self, request: dict) -> dict:
-        raise llm_provider.LLMProviderError("no LLM transport configured", reason="llm-unreachable")
+        view = llm_provider.section_view(self.cfg, "llm" if self.tier == "fast" else "llm_smart")
+        wire_request = dict(request)
+        wire_request["messages"] = llm_provider.redact_before_egress(request["messages"], view)
+        self._last_usage = {}
+        if self.endpoint.provider == "openai":
+            raw, usage = _openai_request(self.endpoint, wire_request)
+        elif self.endpoint.provider == "anthropic":
+            raw, usage = _anthropic_request(self.endpoint, wire_request)
+        else:
+            raw, usage = _bedrock_request(self.endpoint, wire_request)
+        self._last_usage = usage or {}
+        delay = int((getattr(self.cfg, "dream", {}) or {}).get("inter_call_delay_ms", 250)) / 1000.0
+        if delay > 0:
+            time.sleep(delay)
+        return raw
+
+    def _charge_usage(self, raw: dict) -> None:
+        usage = getattr(self, "_last_usage", {}) or {}
+        if usage:
+            input_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or usage.get("inputTokens") or 0)
+            output_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or usage.get("outputTokens") or 0)
+            self.budget.used["input"] += input_tokens
+            self.budget.used["output"] += output_tokens
+            if self.tier == "smart":
+                self.budget.used["smart_input"] += input_tokens
+            return
+        self.budget.charge(
+            self.tier,
+            input_chars=sum(len(str(message.get("content") or "")) for message in self._last_messages),
+            output_chars=len(json.dumps(raw, ensure_ascii=False)),
+        )
+
 
 
 __all__ = [

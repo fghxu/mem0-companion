@@ -26,6 +26,7 @@ _VERBS = {
     "bridge": ("mem0_adapter.bridge", "main"),
     "conversation-mcp": ("mem0_adapter.conversation_mcp", "main"),
     "migrate": ("mem0_adapter.migrate", "main"),
+    "dream": ("mem0_adapter.dream.cli", "main"),
 }
 
 

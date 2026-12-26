@@ -48,8 +48,9 @@ def test_tc_drm_44_crash_after_insert_recovers_without_duplicate(make_cfg):
         con = led.con
         con.execute(
             "INSERT INTO dream_journal(user_id,run_id,seq,proposal_id,op_type,target_memory_id,insert_payload_json,status) "
-            "VALUES(?,?,1,?,'QDRANT_INSERT',?,'{}','PREPARED')",
-            (cfg.user_id, "dream-test", proposal_id, point_id),
+            "VALUES(?,?,1,?,'QDRANT_INSERT',?,?,'PREPARED')",
+            (cfg.user_id, "dream-test", proposal_id, point_id,
+             json.dumps({"data": "artifact", "hash": md5("artifact")})),
         )
         con.commit()
         result = committer.reconcile_runs(cfg, led, qdrant=q)
@@ -118,7 +119,8 @@ def test_tc_drm_46_prepared_partial_patch_is_inverted_field_by_field(make_cfg):
 
     current = {"text": "dream", "tags": "old"}
     result = rollback.invert_fields(current, {"text": ["old", "dream"], "tags": ["old", "dream"]})
-    assert result["fields"] == {"text": "old", "tags": "old"}
+    assert result["fields"] == {"text": "old"}
+    assert "tags" not in result["fields"]
     assert result["conflicts"] == []
 
 

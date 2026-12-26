@@ -171,7 +171,10 @@ def _heavy_modules_after_import(module_name: str) -> str:
         f"importlib.import_module({module_name!r})\n" + HEAVY_CHECK
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "adapter"), str(ROOT / "adapter" / "core")])
+    pythonpath = [str(ROOT / "adapter"), str(ROOT / "adapter" / "core")]
+    if os.environ.get("PYTHONPATH"):
+        pythonpath.append(os.environ["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath)
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                           env=env, cwd=str(ROOT), timeout=120)
     assert proc.returncode == 0, proc.stderr

@@ -31,6 +31,7 @@ def test_tc_drm_56_rename_leaves_moved_stub(make_cfg, tmp_path):
 
     cfg = make_cfg(config_json={"dream": {"wiki_enabled": True}})
     wiki.write_pages(cfg, [{"slug": "new-slug", "lines": ["content"]}], root=tmp_path)
+    wiki.write_pages(cfg, [{"slug": "old-slug", "lines": ["old content"]}], root=tmp_path)
     stub = wiki.rename_page(cfg, "old-slug", "new-slug", root=tmp_path)
     assert stub.read_text().strip() == "MOVED TO [[new-slug]]"
 
@@ -64,6 +65,7 @@ def test_tc_drm_56_wiki_tools_follow_redirects(make_cfg, tmp_path):
 
     cfg = make_cfg(config_json={"dream": {"wiki_enabled": True}})
     wiki.write_pages(cfg, [{"slug": "target", "lines": ["target content"]}], root=tmp_path)
+    wiki.write_pages(cfg, [{"slug": "old", "lines": ["old content"]}], root=tmp_path)
     wiki.rename_page(cfg, "old", "target", root=tmp_path)
     assert wiki.read_page(cfg, "old", root=tmp_path) == "target content"
     assert wiki.list_pages(cfg, root=tmp_path)

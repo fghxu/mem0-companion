@@ -100,6 +100,108 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _alias_barrier_path(cfg) -> Path:
+    return Path(cfg.shared_dir) / "locks" / "alias-swap.barrier"
+
+
+def _alias_marker(cfg, session_id: str) -> Path:
+    pending = Path(cfg.data_dir) / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+    return pending / f"alias-{session_id}.running"
+
+
+class _AliasInsertMarker:
+    """Path-compatible marker that owns the capture/alias critical section."""
+
+    def __init__(self, path: Path, lock):
+        self.path = path
+        self.lock = lock
+        self._released = False
+
+    def __getattr__(self, name):
+        return getattr(self.path, name)
+
+    def __fspath__(self):
+        return str(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+    def __eq__(self, other):
+        return self.path == other or str(self) == str(other)
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            self.path.unlink(missing_ok=True)
+        finally:
+            self.lock.__exit__(None, None, None)
+
+
+def _wait_for_alias_barrier(cfg, session_id: str) -> dict | None:
+    """Wait for an alias swap without marking a not-yet-started insert."""
+    del session_id
+    barrier = _alias_barrier_path(cfg)
+    if not barrier.exists():
+        return None
+    deadline = time.monotonic() + 60
+    while barrier.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if barrier.exists():
+        return {"status": "error", "reason": "alias-swap-timeout", "retryable": True}
+    return None
+
+
+def _begin_alias_insert(cfg, session_id: str):
+    """Atomically check the barrier and mark an insert before ``mem.add``.
+
+    The returned marker owns an alias-insert lock until ``_unmark_alias_insert``.
+    This closes the interval between checking the barrier and starting the add.
+    """
+    from mem0_adapter import locks
+
+    marker = _alias_marker(cfg, session_id)
+    barrier = _alias_barrier_path(cfg)
+    while True:
+        try:
+            lock = locks.alias_insert_lock(cfg)
+            lock.__enter__()
+        except locks.LockTimeout:
+            return None, {"status": "error", "reason": "write-lock-timeout", "retryable": True}
+        try:
+            if barrier.exists():
+                lock.__exit__(None, None, None)
+                result = _wait_for_alias_barrier(cfg, session_id)
+                if result:
+                    return None, result
+                continue
+            marker.write_text(_now_iso(), encoding="utf-8")
+        except Exception:
+            lock.__exit__(*__import__("sys").exc_info())
+            raise
+        return _AliasInsertMarker(marker, lock), None
+
+
+def _mark_alias_insert(cfg, session_id: str):
+    """Compatibility wrapper for callers that only need the marker."""
+    marker, error = _begin_alias_insert(cfg, session_id)
+    if error:
+        return None
+    return marker
+
+
+def _unmark_alias_insert(marker) -> None:
+    if marker is None:
+        return
+    release = getattr(marker, "release", None)
+    if release is not None:
+        release()
+        return
+    marker.unlink(missing_ok=True)
+
+
 TITLE_MAX_CHARS = 80
 
 
@@ -444,6 +546,9 @@ def capture_session(
             batch_tags = tags_mod.extract_hashtags(user_text)
             if batch_tags:
                 md["tags"] = batch_tags
+            insert_marker, barrier_result = _begin_alias_insert(cfg, session_id)
+            if barrier_result:
+                return barrier_result
             try:
                 res = mem.add(
                     batch,
@@ -461,6 +566,8 @@ def capture_session(
                 registry.log(reason, detail[:500])
                 _log(f"add() failed for {session_id}: {detail}")
                 return {"status": "error", "reason": f"add-failed: {reason}: {exc}"}
+            finally:
+                _unmark_alias_insert(insert_marker)
             for item in res.get("results", []):
                 event = item.get("event")
                 if event in ("ADD", "UPDATE") and item.get("id"):
@@ -529,6 +636,20 @@ def capture_session(
                 _log(f"dedupe post-pass failed for {session_id}: {exc}")
 
         duration_ms = (time.perf_counter() - started) * 1000
+        dream = getattr(cfg, "dream", {}) or {}
+        if dream.get("enabled") and dream.get("idle_trigger_enabled"):
+            try:
+                from mem0_adapter.dream import runctl
+                led = __import__("mem0_adapter.ledger", fromlist=["open_ledger"]).open_ledger(cfg)
+                try:
+                    counter = led.con.execute("SELECT adds_since_last_run FROM dream_counters WHERE user_id=?", (cfg.user_id,)).fetchone()
+                    checkpoint = led.con.execute("SELECT last_completed_at FROM dream_checkpoints WHERE user_id=?", (cfg.user_id,)).fetchone()
+                    adds = int(counter[0]) if counter else len(memory_ids)
+                    runctl.maybe_spawn_idle_run(cfg, adds=adds, last_completed_at=checkpoint[0] if checkpoint else None)
+                finally:
+                    led.close()
+            except Exception as exc:
+                _log(f"idle Dream trigger failed: {exc}")
         return {
             "status": "semantic-succeeded",
             "memory_count": len(memory_ids),
@@ -620,6 +741,9 @@ def _capture_message_only(cfg, registry, row, session_id, reason, repo, store,
         event_range = (msg_index, msg_index + len(batch) - 1)
         msg_index += len(batch)
         md = build_metadata(cfg, repo, row, parsed, event_range)
+        insert_marker, barrier_result = _begin_alias_insert(cfg, session_id)
+        if barrier_result:
+            return barrier_result
         try:
             res = mem.add(batch, user_id=cfg.user_id, run_id=session_id,
                           metadata=md, prompt=INSTRUCTIONS)
@@ -627,6 +751,8 @@ def _capture_message_only(cfg, registry, row, session_id, reason, repo, store,
             reason_code = llm_provider.map_error(exc)
             registry.log(reason_code, _provider_detail(cfg, reason_code, exc)[:500])
             return {"status": "error", "reason": f"add-failed: {reason_code}: {exc}"}
+        finally:
+            _unmark_alias_insert(insert_marker)
         for item in res.get("results", []):
             if item.get("event") in ("ADD", "UPDATE") and item.get("id"):
                 registry.link_memory(

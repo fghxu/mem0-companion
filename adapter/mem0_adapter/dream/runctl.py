@@ -1,7 +1,21 @@
-"""Plan-mode and run-control helpers."""
+"""Dream run lifecycle, guards, heartbeat and plan-mode helpers."""
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import sqlite3
+import threading
+import time
 from datetime import datetime, timezone
+from pathlib import Path
+
+from mem0_adapter import ledger as ledger_mod
+from mem0_adapter import locks
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def plan_only(cfg, *, proposals: list[dict], cluster_key: str = "") -> dict:
@@ -20,8 +34,6 @@ def new_run_id(*, now: datetime | None = None) -> str:
 
 
 def run_guard(cfg) -> str | None:
-    from mem0_adapter import locks
-
     try:
         with locks.dream_lock(cfg):
             return None
@@ -29,4 +41,346 @@ def run_guard(cfg) -> str | None:
         return "skipped: already-running"
 
 
-__all__ = ["plan_only", "new_run_id", "run_guard"]
+class Heartbeat:
+    def __init__(self, cfg, run_id: str, interval: float = 15.0):
+        self.cfg = cfg
+        self.run_id = run_id
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        # SQLite connections are thread-affine.  The heartbeat owns a short-lived
+        # connection instead of sharing the worker's connection across threads.
+        while not self._stop.wait(self.interval):
+            con = None
+            try:
+                con = sqlite3.connect(str(Path(self.cfg.shared_dir) / "memory-ledger.db"), timeout=30)
+                con.execute(
+                    "UPDATE dream_runs SET heartbeat_at=? WHERE run_id=?",
+                    (_now_iso(), self.run_id),
+                )
+                con.commit()
+            except Exception:
+                return
+            finally:
+                if con is not None:
+                    con.close()
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+
+def _insert_run(led, cfg, run_id: str, trigger: str, mode: str, status: str,
+                started_at: str, error: str | None = None) -> None:
+    led.con.execute(
+        "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,"
+        "data_dir,started_at,heartbeat_at,error_detail) VALUES(?,?,?,?, '3.0.0','1',?,?,?,?,?)",
+        (
+            run_id, cfg.user_id, trigger, mode, status, str(cfg.data_dir), started_at,
+            started_at, error,
+        ),
+    )
+    led.con.commit()
+
+
+def _finish_run(led, run_id: str, status: str, summary: dict, error: str | None = None) -> None:
+    led.con.execute(
+        "UPDATE dream_runs SET status=?,completed_at=?,summary_json=?,error_detail=? WHERE run_id=?",
+        (status, _now_iso(), json.dumps(summary, default=str), error, run_id),
+    )
+    led.con.commit()
+
+
+def _store_proposals(led, run_id: str, proposals: list[dict]) -> None:
+    for proposal in proposals:
+        proposal_id = str(proposal.get("proposal_id") or proposal.get("target_memory_id") or "")
+        validation = proposal.get("validation") or {}
+        status = validation.get("status") or "PROPOSED"
+        if status == "VALIDATED":
+            status = "VALIDATED"
+        led.con.execute(
+            "INSERT OR REPLACE INTO dream_proposals(proposal_id,user_id,run_id,stage,action_type,status,"
+            "reject_rule,reject_reason,cluster_key,source_memory_ids_json,target_memory_id,proposal_json,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                proposal_id, led.user_id, run_id, str(proposal.get("stage") or "1"),
+                str(proposal.get("action_type") or "UNKNOWN"), status,
+                validation.get("reject_rule"), validation.get("reject_reason"), proposal.get("cluster_key") or "",
+                json.dumps(proposal.get("parents") or proposal.get("supporting_ids") or []),
+                proposal.get("target_memory_id"), json.dumps(proposal, default=str), _now_iso(),
+            ),
+        )
+    led.con.commit()
+
+
+def _write_log(cfg, event: str, **fields) -> None:
+    directory = Path(cfg.shared_dir) / "dream" / "logs"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "dream.jsonl"
+    try:
+        if path.exists() and path.stat().st_size > 10 * 1024 * 1024:
+            for index in range(4, 0, -1):
+                source = path if index == 1 else directory / f"dream.jsonl.{index - 1}"
+                destination = directory / f"dream.jsonl.{index}"
+                if source.exists():
+                    os.replace(source, destination)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"at": _now_iso(), "event": event, **fields}, default=str) + "\n")
+    except OSError:
+        pass
+
+
+def _publish_orientation(cfg, index: dict) -> None:
+    from mem0_adapter import orientation
+
+    path = orientation.index_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def maybe_spawn_idle_run(cfg, *, adds: int, last_completed_at: str | None, spawn=None) -> dict | None:
+    """Evaluate the capture-worker volume trigger without starting a hook run."""
+    dream = getattr(cfg, "dream", {}) or {}
+    if not dream.get("enabled") or not dream.get("idle_trigger_enabled"):
+        return None
+    if adds < int(dream.get("volume_trigger_count", 40)):
+        return None
+    if last_completed_at:
+        try:
+            last = datetime.fromisoformat(str(last_completed_at).replace("Z", "+00:00"))
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            elapsed = (datetime.now(timezone.utc) - last).total_seconds() / 3600
+            if elapsed < float(dream.get("min_interval_hours", 6)):
+                return None
+        except (TypeError, ValueError):
+            return None
+    command = ["python", "-m", "mem0_adapter", "dream", "run", "--trigger", "idle", "--delay", "900"]
+    if spawn is None:
+        def spawn():
+            kwargs = {"creationflags": __import__("subprocess").DETACHED_PROCESS | __import__("subprocess").CREATE_NEW_PROCESS_GROUP} if __import__("os").name == "nt" else {"start_new_session": True}
+            __import__("subprocess").Popen(command, **kwargs)
+    spawn()
+    return {"status": "spawned", "command": command}
+
+
+def _proposal_cluster_keys(snapshot, proposals: list[dict]) -> set[str]:
+    members_by_key = {
+        key: set(members) for members, key in getattr(snapshot, "cluster_keys", {}).items()
+    }
+    result: set[str] = set()
+    for proposal in proposals:
+        explicit = str(proposal.get("cluster_key") or "")
+        if explicit:
+            result.add(explicit)
+            continue
+        ids = {
+            str(value) for value in [
+                proposal.get("target_memory_id"),
+                *(proposal.get("parents") or []),
+                *(proposal.get("source_memory_ids") or []),
+            ] if value
+        }
+        for members, key in members_by_key.items():
+            if ids & members:
+                result.add(key)
+    return result
+
+
+def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None) -> dict[str, str]:
+    if applied_ids is None:
+        processed = _proposal_cluster_keys(snapshot, proposals)
+    else:
+        applied = {str(value) for value in applied_ids}
+        processed = _proposal_cluster_keys(
+            snapshot, [item for item in proposals if str(item.get("proposal_id")) in applied]
+        )
+    evaluated_clusters = getattr(snapshot, "evaluated_clusters", None)
+    if evaluated_clusters is None:
+        evaluated_clusters = [
+            members for members in getattr(snapshot, "cluster_keys", {})
+            if list(members) not in getattr(snapshot, "deferred_clusters", [])
+        ]
+    evaluated = {
+        key for members, key in getattr(snapshot, "cluster_keys", {}).items()
+        if list(members) in evaluated_clusters
+    }
+    return {
+        key: "PROCESSED" if key in processed else "CLEAN"
+        for key in evaluated
+    }
+
+
+def _persist_cluster_cache(led, run_id: str, snapshot, statuses: dict[str, str]) -> None:
+    for members, key in getattr(snapshot, "cluster_keys", {}).items():
+        if key not in statuses:
+            continue
+        led.con.execute(
+            "INSERT OR REPLACE INTO dream_cluster_cache"
+            "(user_id,cluster_key,status,member_count,run_id,evaluated_at) VALUES(?,?,?,?,?,?)",
+            (led.user_id, key, statuses.get(key, "CLEAN"), len(members), run_id, _now_iso()),
+        )
+    led.con.commit()
+
+
+def run(
+    cfg, *, trigger: str = "cli", force: bool = False, orient_only: bool = False,
+    no_llm: bool = False, stages: str | None = None, qdrant=None, led=None,
+    collector=None, committer=None, pipeline=None, mode: str | None = None,
+    llm_factory=None, memory_factory=None, limit_clusters: int | None = None,
+) -> dict:
+    """Run Stages 1-10 with the required guards and ledger lifecycle."""
+    from mem0_adapter.dream import collector as collector_mod
+    from mem0_adapter.dream import committer as committer_mod
+    from mem0_adapter.dream import quiescence, resources, runtime
+
+    dream = getattr(cfg, "dream", {}) or {}
+    if limit_clusters is not None and (
+        isinstance(limit_clusters, bool) or not isinstance(limit_clusters, int) or limit_clusters < 1
+    ):
+        raise ValueError("limit_clusters must be a positive integer")
+    if not dream.get("enabled", False) and not force:
+        return {"status": "skipped: disabled"}
+    own_ledger = False
+    led = led
+    try:
+        own_ledger = led is None
+        with locks.dream_lock(cfg):
+            resources.apply_process_limits(cfg)
+            led = led or ledger_mod.open_ledger(cfg)
+            run_id = new_run_id()
+            started_at = _now_iso()
+            mode = "orient" if orient_only else str(mode or dream.get("mode") or "plan")
+            try:
+                resource_error = resources.check(cfg)
+                busy = quiescence.check(cfg, trigger, force)
+                if resource_error or busy:
+                    status = "DEFERRED_RESOURCE" if resource_error else "DEFERRED_BUSY"
+                    _insert_run(led, cfg, run_id, trigger, mode, status, started_at, resource_error or busy)
+                    return {"status": status, "run_id": run_id}
+                # DRM-8.7 requires stale-run recovery before every Stage 1.
+                # This is recovery of an earlier run, not a plan-mode mutation.
+                committer_mod.reconcile_runs(
+                    cfg, led, qdrant=qdrant, memory_factory=memory_factory,
+                )
+                _insert_run(led, cfg, run_id, trigger, mode, "RUNNING", started_at)
+                with Heartbeat(cfg, run_id):
+                    pipeline_started = time.monotonic()
+                    collect_options = {
+                        "qdrant": qdrant, "led": led, "run_started_at": started_at,
+                        "with_vector": not orient_only,
+                    }
+                    if mode == "plan" and not orient_only:
+                        collect_options["plan_cache"] = True
+                    if limit_clusters is not None:
+                        collect_options["limit_clusters"] = limit_clusters
+                    snapshot = (collector or collector_mod).collect(cfg, **collect_options)
+                    result = (pipeline or runtime).execute(
+                        cfg, snapshot, run_id=run_id, no_llm=no_llm, stages=stages,
+                        started_at=pipeline_started, orient_only=orient_only, qdrant=qdrant,
+                        llm_factory=llm_factory, memory_factory=memory_factory,
+                        log=lambda event, **fields: _write_log(cfg, event, run_id=run_id, **fields),
+                    )
+                    proposals = result["proposals"]
+                    _store_proposals(led, run_id, proposals)
+                    cache_statuses = _cache_statuses(snapshot, proposals)
+                    summary = {
+                        "snapshot": snapshot.as_dict(), "proposals": proposals,
+                        "errors": result.get("errors") or [],
+                        "llm_calls": result.get("llm_calls", 0),
+                        "token_usage": result.get("token_usage") or {},
+                        "antiborges": result.get("antiborges") or {},
+                        "cluster_cache": cache_statuses,
+                    }
+                    if (result.get("validation") or {}).get("circuit_breaker"):
+                        _finish_run(led, run_id, "CIRCUIT_BREAKER_TRIPPED", summary)
+                        return {"status": "CIRCUIT_BREAKER_TRIPPED", "run_id": run_id, "proposals": proposals}
+                    if mode == "plan" and not orient_only:
+                        _finish_run(led, run_id, "PLANNED", summary)
+                        return {
+                            "status": "PLANNED", "run_id": run_id, "proposals": proposals,
+                            "operations": result.get("operations") or [],
+                            "errors": result.get("errors") or [],
+                            "token_usage": result.get("token_usage") or {},
+                            "antiborges": result.get("antiborges") or {},
+                        }
+
+                    commit_result = {
+                        "status": "COMPLETED", "applied": 0, "aborted": 0,
+                        "write_failures": [], "mismatches": [], "applied_proposal_ids": [],
+                    }
+                    if result.get("operations"):
+                        busy = quiescence.check(cfg, trigger, force)
+                        if busy:
+                            _finish_run(led, run_id, "DEFERRED_BUSY", summary, busy)
+                            return {"status": "DEFERRED_BUSY", "run_id": run_id}
+                        commit_result = (committer or committer_mod).commit_operations(
+                            cfg, led, result["operations"], qdrant=qdrant,
+                            run_started_at=started_at, deferred_min_at=snapshot.deferred_min_at,
+                            memory_factory=memory_factory,
+                        )
+                        status = commit_result.get("status") or "COMPLETED"
+                        if status == "SKIPPED":
+                            status = "PARTIAL" if result.get("partial") else "COMPLETED"
+                        if result.get("partial") and status == "COMPLETED":
+                            status = "PARTIAL"
+                        commit_result = {**commit_result, "status": status}
+                        cache_statuses = _cache_statuses(
+                            snapshot, proposals, commit_result.get("applied_proposal_ids") or []
+                        )
+                    else:
+                        status = "PARTIAL" if result.get("partial") else "COMPLETED"
+                        commit_result["status"] = status
+                        if status == "COMPLETED":
+                            watermark = collector_mod.deferred_watermark(
+                                run_started_at=started_at,
+                                deferred_min_at=snapshot.deferred_min_at,
+                            )
+                            led.con.execute(
+                                "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,last_completed_at,total_runs) "
+                                "VALUES(?,?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET "
+                                "last_run_id=excluded.last_run_id,watermark_at=excluded.watermark_at,"
+                                "last_completed_at=excluded.last_completed_at,total_runs=dream_checkpoints.total_runs+1",
+                                (led.user_id, "3.0.0", run_id, watermark, _now_iso()),
+                            )
+                            led.con.execute(
+                                "UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?",
+                                (_now_iso(), led.user_id),
+                            )
+                            led.con.commit()
+
+                    # The plan-mode restriction forbids this table write.  A
+                    # partial apply must leave the previous cache untouched: a
+                    # cluster whose proposal did not apply is not known CLEAN.
+                    if status == "COMPLETED":
+                        _persist_cluster_cache(led, run_id, snapshot, cache_statuses)
+                    summary["cluster_cache"] = cache_statuses
+                    _finish_run(led, run_id, status, {**summary, **commit_result})
+                    return {
+                        "status": status, "run_id": run_id, "proposals": proposals,
+                        **commit_result,
+                    }
+            except Exception as exc:
+                _finish_run(led, run_id, "FAILED", {}, str(exc))
+                _write_log(cfg, "run_failed", run_id=run_id, error=str(exc))
+                return {"status": "FAILED", "run_id": run_id, "error": str(exc)}
+            finally:
+                if own_ledger:
+                    led.close()
+                shutil.rmtree(Path(cfg.shared_dir) / "dream" / "tmp" / run_id, ignore_errors=True)
+    except locks.LockTimeout:
+        return {"status": "skipped: already-running"}
+
+
+__all__ = [
+    "plan_only", "new_run_id", "run_guard", "Heartbeat", "maybe_spawn_idle_run",
+    "run", "_cache_statuses", "_persist_cluster_cache",
+]

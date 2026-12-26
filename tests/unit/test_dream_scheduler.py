@@ -93,3 +93,135 @@ def test_tc_drm_57_shadow_alias_is_opt_in_and_swap_preserves_live_changes(make_c
     assert result["barrier_removed"] is True
     assert result["replayed"] == ["live-1"]
     assert result["alias"] == "mem0_active"
+
+
+def test_shadow_alias_swap_replays_changes_deletions_and_catch_up(make_cfg, monkeypatch):
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"commit_mode": "shadow_alias"}})
+    events = []
+
+    class Client:
+        def __init__(self, base="http://localhost", collection="mem0"):
+            self.base = base
+            self.collection = collection
+            self.records = []
+
+        def scroll_all_with_vectors(self):
+            events.append(("scroll", self.collection))
+            return [dict(point) for point in self.records]
+
+        def collection_params(self):
+            return {"size": 1, "distance": "Cosine"}
+
+        def create(self, params):
+            events.append(("create", self.collection))
+
+        def upsert(self, points):
+            events.append(("upsert", self.collection, [point["id"] for point in points]))
+            by_id = {point["id"]: point for point in self.records}
+            by_id.update({point["id"]: point for point in points})
+            self.records = list(by_id.values())
+
+        def delete(self, ids):
+            events.append(("delete", self.collection, list(ids)))
+            self.records = [point for point in self.records if point["id"] not in ids]
+
+        def set_alias(self, alias, shadow):
+            events.append(("alias", alias, shadow))
+
+    client = Client()
+    client.records = [
+        {"id": "same", "payload": {"data": "same", "created_at": "2026-01-01"}, "vector": [1]},
+        {"id": "changed", "payload": {"data": "old", "created_at": "2026-01-01"}, "vector": [1]},
+        {"id": "deleted", "payload": {"data": "delete", "created_at": "2026-01-01"}, "vector": [1]},
+    ]
+    shadow = Client(collection="mem0_dream_run")
+    clients = {"mem0": client, "mem0_dream_run": shadow}
+
+    def factory(base, collection):
+        return clients[collection]
+
+    monkeypatch.setattr(Client, "__new__", lambda cls, base="http://localhost", collection="mem0": factory(base, collection))
+    original_scroll = client.scroll_all_with_vectors
+    scans = 0
+
+    def scroll():
+        nonlocal scans
+        scans += 1
+        if scans == 2:
+            client.records = [
+                {"id": "same", "payload": {"data": "same", "created_at": "2026-01-01"}, "vector": [1]},
+                {"id": "changed", "payload": {"data": "new", "created_at": "2026-01-02"}, "vector": [2]},
+                {"id": "new", "payload": {"data": "new", "created_at": "2026-01-02"}, "vector": [1]},
+            ]
+        if scans == 3:
+            client.records.append(
+                {"id": "late", "payload": {"data": "late", "created_at": "2026-01-03"}, "vector": [1]}
+            )
+        return original_scroll()
+
+    monkeypatch.setattr(client, "scroll_all_with_vectors", scroll)
+    monkeypatch.setattr(committer, "_alias_topology", lambda cfg, alias: events.append(("topology", alias)))
+    result = committer.shadow_alias_swap(
+        cfg, copy_start="2026-01-01T00:00:00Z", live_points=[], qdrant=client, run_id="run"
+    )
+    assert result["replayed"] == ["changed", "new", "deleted"]
+    assert result["catch_up"] == ["late"]
+    assert ("alias", "mem0_active", "mem0_dream_run") in events
+    assert ("delete", "mem0_dream_run", ["deleted"]) in events
+    assert ("upsert", "mem0_dream_run", ["late"]) in events
+    assert events[-1] == ("topology", "mem0_active")
+    assert not (Path(cfg.shared_dir) / "locks" / "alias-swap.barrier").exists()
+
+
+def test_shadow_alias_swap_drains_sibling_harness_inserts(make_cfg, monkeypatch):
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"commit_mode": "shadow_alias"}})
+    sibling = Path(cfg.data_dir).parent / "claude-code-plugin"
+    sibling.mkdir(parents=True, exist_ok=True)
+    (sibling / "provenance.db").touch()
+    pending = sibling / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+    marker = pending / "alias-sibling.running"
+    marker.write_text("running", encoding="utf-8")
+    import time
+
+    real_monotonic = time.monotonic
+    clock = iter([0, 61])
+
+    def monotonic():
+        try:
+            return next(clock)
+        except StopIteration:
+            return real_monotonic()
+
+    monkeypatch.setattr(time, "monotonic", monotonic)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    class Client:
+        def __init__(self, base="http://localhost", collection="mem0"):
+            self.base = base
+            self.collection = collection
+
+        def scroll_all_with_vectors(self):
+            return []
+
+        def collection_params(self):
+            return {}
+
+        def create(self, params):
+            pass
+
+        def upsert(self, points):
+            pass
+
+        def set_alias(self, alias, shadow):
+            pass
+
+    with pytest.raises(TimeoutError, match="in-flight inserts"):
+        committer.shadow_alias_swap(
+            cfg, copy_start="2026-01-01T00:00:00Z", live_points=[], qdrant=Client(), run_id="run"
+        )
+    assert not (Path(cfg.shared_dir) / "locks" / "alias-swap.barrier").exists()

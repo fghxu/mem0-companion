@@ -94,15 +94,28 @@ class QdrantRest:
             {"keys": list(keys), "points": list(point_ids)},
         )
 
-    def scroll_filtered(
-        self, flt: dict | None, *, with_vector: bool = False, limit: int = 250
-    ) -> list[dict]:
+    def scroll_filtered_page(
+        self, flt: dict | None, *, with_vector: bool = False, limit: int = 250,
+        offset: Any = None,
+    ) -> dict:
+        body: dict[str, Any] = {
+            "filter": flt or {}, "limit": limit, "with_payload": True,
+            "with_vector": bool(with_vector),
+        }
+        if offset is not None:
+            body["offset"] = offset
         out = _request(
-            "POST", f"{self.base}/collections/{self.collection}/points/scroll",
-            {"filter": flt or {}, "limit": limit, "with_payload": True,
-             "with_vector": bool(with_vector)},
+            "POST", f"{self.base}/collections/{self.collection}/points/scroll", body,
         )
-        result = out.get("result") or {}
+        return out.get("result") or {}
+
+    def scroll_filtered(
+        self, flt: dict | None, *, with_vector: bool = False, limit: int = 250,
+        offset: Any = None,
+    ) -> list[dict]:
+        result = self.scroll_filtered_page(
+            flt, with_vector=with_vector, limit=limit, offset=offset,
+        )
         return list(result.get("points") or [])
 
     def create_payload_index(self, field: str, schema: str) -> None:
@@ -172,6 +185,54 @@ class QdrantRest:
             return False
 
 
+def scroll_filtered_records(
+    client, flt: dict | None, *, with_vector: bool = False, limit: int = 250,
+) -> list[dict]:
+    """Read every filtered page across Qdrant client API variants."""
+    records: list[dict] = []
+    offset: Any = None
+    seen_offsets: set[str] = set()
+    while True:
+        offset_supported = True
+        if hasattr(client, "scroll_filtered_page"):
+            page = client.scroll_filtered_page(
+                flt, with_vector=with_vector, limit=limit, offset=offset,
+            )
+        else:
+            try:
+                page = client.scroll_filtered(
+                    flt, with_vector=with_vector, limit=limit, offset=offset,
+                )
+            except TypeError:
+                offset_supported = False
+                page = client.scroll_filtered(flt, with_vector=with_vector, limit=limit)
+        if isinstance(page, dict):
+            result = page.get("result") or {}
+            page_records = page.get("points") or result.get("points") or []
+            next_offset = page.get("next_page_offset") or result.get("next_page_offset")
+        else:
+            page_records = page or []
+            next_offset = None
+        records.extend(page_records)
+        if not page_records:
+            break
+        if isinstance(page, dict):
+            if next_offset is None:
+                break
+            offset = next_offset
+        else:
+            if not offset_supported or len(page_records) < limit:
+                break
+            offset = page_records[-1].get("id")
+            if offset is None:
+                break
+        marker = str(offset)
+        if marker in seen_offsets:
+            break
+        seen_offsets.add(marker)
+    return records
+
+
 def ensure_payload_indexes(cfg, client: QdrantRest | None = None) -> None:
     client = client or QdrantRest.for_cfg(cfg)
     for field, schema in (
@@ -181,4 +242,4 @@ def ensure_payload_indexes(cfg, client: QdrantRest | None = None) -> None:
         client.create_payload_index(field, schema)
 
 
-__all__ = ["QdrantRest", "_request", "ensure_payload_indexes"]
+__all__ = ["QdrantRest", "_request", "ensure_payload_indexes", "scroll_filtered_records"]

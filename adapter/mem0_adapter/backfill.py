@@ -359,8 +359,16 @@ def backfill_session(cfg, item: dict, *, mem, searcher, registry, infer: bool = 
         md = build_metadata(cfg, None, row, parsed, event_range)
         md["origin"] = "backfill"
         md["machine"] = machine
-        res = mem.add(batch, user_id=cfg.user_id, run_id=sid, metadata=md,
-                      prompt=INSTRUCTIONS, infer=infer)
+        from mem0_adapter import capture
+
+        insert_marker, barrier_result = capture._begin_alias_insert(cfg, sid)
+        if barrier_result:
+            return barrier_result
+        try:
+            res = mem.add(batch, user_id=cfg.user_id, run_id=sid, metadata=md,
+                          prompt=INSTRUCTIONS, infer=infer)
+        finally:
+            capture._unmark_alias_insert(insert_marker)
         for it in res.get("results", []):
             event = it.get("event")
             if event in ("ADD", "UPDATE") and it.get("id"):

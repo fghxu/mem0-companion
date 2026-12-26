@@ -984,6 +984,32 @@ def test_drm_7_4_bridge_only_calls_retrieve_hits_with_mode_and_timeout(make_cfg,
     assert seen["timeout"] == pytest.approx(0.12)
 
 
+def test_drm_7_4_empty_bridge_result_skips_recall_postprocessing(make_cfg, monkeypatch):
+    """DRM-7.4/7.6: an empty bridge result needs no registry, ranking, or dedupe work."""
+    from mem0_adapter import local_swap, recall
+
+    cfg = make_cfg(config_json={"warm_bridge": True})
+    monkeypatch.setattr(local_swap, "_retrieve_hits", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        local_swap, "_attach_reopen_status",
+        lambda *args: (_ for _ in ()).throw(AssertionError("registry work performed")),
+    )
+    monkeypatch.setattr(
+        local_swap, "_dup_marked_ids",
+        lambda *args: (_ for _ in ()).throw(AssertionError("registry work performed")),
+    )
+    monkeypatch.setattr(
+        recall, "rank",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("ranking performed")),
+    )
+    result = local_swap.local_search_memories(
+        None, SimpleNamespace(project_id="projX", identity="id"), None, "query",
+        cfg=cfg, retrieval="bridge_only", bridge_timeout=0.12,
+    )
+    assert result.succeeded
+    assert result.memories == []
+
+
 def test_drm_7_4_default_retrieval_keeps_legacy_four_arg_call(make_cfg, monkeypatch):
     """§8.6.3: retrieval='auto' calls _retrieve_hits(cfg, query, filters, limit) unchanged."""
     from mem0_adapter import local_swap

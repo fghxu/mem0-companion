@@ -109,4 +109,9 @@ def dream_lock(cfg) -> FileLock:
     return FileLock(Path(cfg.shared_dir) / "locks" / "dream.lock", 0)
 
 
-__all__ = ["FileLock", "LockTimeout", "qdrant_write_lock", "dream_lock"]
+def alias_insert_lock(cfg) -> FileLock:
+    """Serialize capture inserts with alias barrier creation and draining."""
+    return FileLock(Path(cfg.shared_dir) / "locks" / "alias-insert.lock", 10.0)
+
+
+__all__ = ["FileLock", "LockTimeout", "qdrant_write_lock", "dream_lock", "alias_insert_lock"]

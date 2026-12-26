@@ -463,6 +463,11 @@ def local_search_memories(
             )
         else:
             hits = _retrieve_hits(cfg, query, filters, fetch_limit)
+        if not hits:
+            elapsed = (time.perf_counter() - started) * 1000
+            if track_session:
+                store.operation(repo, session_id, operation, elapsed, True, item_count=0)
+            return memory_core.MemorySearchResult(True, 0, 0, [])
         hits = _attach_reopen_status(cfg, hits)
         # v1 never writes categories -> category searches return empty (SPEC §8.6 gap).
         if category:
