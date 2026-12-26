@@ -839,6 +839,10 @@ def call_memory_delete(ctx, arguments: Any) -> dict[str, Any]:
                     if result.status == "ok":
                         archived_ids.add(artifact_id)
                         ctx.ledger.set_artifact_state(ctx.cfg.user_id, artifact_id, "source_deleted")
+                    elif result.status != "missing":
+                        return {"status": "error", "retryable": True,
+                                "reason": "cascade-incomplete", "memory_id": memory_id,
+                                "deleted": True}
             except Exception:
                 return {"status": "error", "retryable": True, "reason": "cascade-incomplete",
                         "memory_id": memory_id, "deleted": True}
