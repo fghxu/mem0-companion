@@ -100,6 +100,38 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _dream_after_capture(cfg, n_active: int) -> None:
+    """Best effort: count active adds, then evaluate the volume trigger."""
+    dream = getattr(cfg, "dream", {}) or {}
+    if not dream.get("enabled") or not dream.get("idle_trigger_enabled"):
+        return
+    try:
+        from mem0_adapter import ledger
+        from mem0_adapter.dream import runctl
+
+        led = ledger.open_ledger(cfg)
+        try:
+            if n_active > 0:
+                led.increment_adds(cfg.user_id, n_active)
+            counter = led.con.execute(
+                "SELECT adds_since_last_run FROM dream_counters WHERE user_id=?",
+                (cfg.user_id,),
+            ).fetchone()
+            checkpoint = led.con.execute(
+                "SELECT last_completed_at FROM dream_checkpoints WHERE user_id=?",
+                (cfg.user_id,),
+            ).fetchone()
+            adds = int(counter[0]) if counter else 0
+            runctl.maybe_spawn_idle_run(
+                cfg, adds=adds,
+                last_completed_at=checkpoint[0] if checkpoint else None,
+            )
+        finally:
+            led.close()
+    except Exception as exc:
+        _log(f"idle Dream trigger failed: {exc}")
+
+
 def _alias_barrier_path(cfg) -> Path:
     return Path(cfg.shared_dir) / "locks" / "alias-swap.barrier"
 
@@ -636,20 +668,11 @@ def capture_session(
                 _log(f"dedupe post-pass failed for {session_id}: {exc}")
 
         duration_ms = (time.perf_counter() - started) * 1000
-        dream = getattr(cfg, "dream", {}) or {}
-        if dream.get("enabled") and dream.get("idle_trigger_enabled"):
-            try:
-                from mem0_adapter.dream import runctl
-                led = __import__("mem0_adapter.ledger", fromlist=["open_ledger"]).open_ledger(cfg)
-                try:
-                    counter = led.con.execute("SELECT adds_since_last_run FROM dream_counters WHERE user_id=?", (cfg.user_id,)).fetchone()
-                    checkpoint = led.con.execute("SELECT last_completed_at FROM dream_checkpoints WHERE user_id=?", (cfg.user_id,)).fetchone()
-                    adds = int(counter[0]) if counter else len(memory_ids)
-                    runctl.maybe_spawn_idle_run(cfg, adds=adds, last_completed_at=checkpoint[0] if checkpoint else None)
-                finally:
-                    led.close()
-            except Exception as exc:
-                _log(f"idle Dream trigger failed: {exc}")
+        n_active = max(
+            0,
+            len(active_new_memories) - int(dedupe_stats.get("merged") or 0),
+        )
+        _dream_after_capture(cfg, n_active)
         return {
             "status": "semantic-succeeded",
             "memory_count": len(memory_ids),
@@ -778,6 +801,7 @@ def _capture_message_only(cfg, registry, row, session_id, reason, repo, store,
         event_count=len(parsed.records), lines_skipped=0,
         content_hash=content_hash, status="ok",
     )
+    _dream_after_capture(cfg, len(new_memories))
     return {
         "status": "semantic-succeeded",
         "memory_count": len(memory_ids),

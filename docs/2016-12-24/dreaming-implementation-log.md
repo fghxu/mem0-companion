@@ -14,7 +14,8 @@ Current phase/step
 - Phases 1A, 1B, 1C and 2 have been implemented and hardened on feature/dreaming-phase-1a. The final hardening pass covers runtime recall, Stage 2A/2B/2C, Stage 3, scheduler adapters, status and commit ordering.
 - RED commits: 272eaaf, 717d4c6, aaf673f, 0f262ff, ce46f25, ee73742, 95288d3.
 - Test-only fixture correction: a94917e adds parser_version="1" to the MCP session fixture.
-- Latest full unit result: 1577 passed, 1 deselected. Performance: 7 passed. Python compilation and git diff --check passed.
+- Latest full unit result: 1580 passed, 1 deselected, with one unrelated pre-existing/environmental failure in test_no_cloud_runtime.py::test_net_03_patched_memory_core_makes_no_cloud_request_with_key_set (invalid empty user identity; also fails in isolation). Performance: 7 passed. Python compilation and git diff --check passed.
+- PATCH-DREAM-001 F-2 RED: ddc0432. F-2 GREEN: capture now increments active adds after reinforcement/dedupe, evaluates the persisted counter on both full and message-only paths, and treats ledger/trigger failures as best effort. Focused F-2 and reinforcement regression tests pass; the disabled-Dream path no longer creates a ledger.
 - Focused Dream/status/scheduler/transcript/commit/analyzer tests passed. Earlier full-suite runs had the known intermittent test_mcp_audit.py::test_two_writers_no_interleaving failure; the latest full run passed and adapter/core remained unchanged.
 
 Done
