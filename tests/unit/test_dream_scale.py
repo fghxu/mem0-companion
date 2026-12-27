@@ -157,6 +157,100 @@ def test_p4_2_summary_never_serializes_vectors(make_cfg):
     assert "1.0" not in serialized
 
 
+def _decay_runner(make_cfg, points, **dream):
+    from mem0_adapter.dream import collector, runtime
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, **dream}})
+    snapshot = collector.Snapshot(points=points)
+    return runtime._Runner(
+        cfg, snapshot, "run-decay", no_llm=True, stages=None,
+        started=time.monotonic(), llm_factory=None, memory_factory=None, log=None,
+    )
+
+
+def _old_point(memory_id: str, *, encounters: int = 1, decay_factor=None):
+    payload = {
+        "user_id": "user", "data": memory_id, "hash": memory_id,
+        "created_at": "2025-01-01", "last_seen_at": "2025-01-01",
+        "encounter_count": encounters, "categories": [],
+    }
+    if decay_factor is not None:
+        payload["decay_factor"] = decay_factor
+    return {"id": memory_id, "payload": payload, "classification": "atomic"}
+
+
+def test_p4_3_decay_is_quantized_and_skips_noops(make_cfg, monkeypatch):
+    from datetime import datetime, timezone
+    from mem0_adapter.dream import runtime
+
+    monkeypatch.setattr(runtime, "datetime", type("DateTime", (datetime,), {
+        "now": classmethod(lambda cls, tz=None: datetime(2026, 1, 1, tzinfo=timezone.utc)),
+    }))
+    runner = _decay_runner(
+        make_cfg,
+        {
+            "old": _old_point("old"),
+            "same": _old_point("same", decay_factor=0.55),
+            "frequent": _old_point("frequent", encounters=3),
+        },
+        decay_after_days=90,
+    )
+    runtime._decay(runner)
+    proposals = {item["target_memory_id"]: item for item in runner.proposals}
+    assert "same" not in proposals
+    assert proposals["old"]["fields"]["decay_factor"] == 0.55
+    assert proposals["frequent"]["fields"]["decay_factor"] == 0.70
+
+
+def test_p4_3_decay_cap_is_oldest_first(make_cfg, monkeypatch):
+    from datetime import datetime, timezone
+    from mem0_adapter.dream import runtime
+
+    monkeypatch.setattr(runtime, "datetime", type("DateTime", (datetime,), {
+        "now": classmethod(lambda cls, tz=None: datetime(2026, 1, 1, tzinfo=timezone.utc)),
+    }))
+    points = {
+        f"m{index}": _old_point(f"m{index}")
+        for index in range(5)
+    }
+    points["m0"]["payload"]["last_seen_at"] = "2024-01-01"
+    points["m1"]["payload"]["last_seen_at"] = "2024-06-01"
+    runner = _decay_runner(make_cfg, points, max_decay_mutations_per_run=2)
+    runtime._decay(runner)
+    assert len(runner.proposals) == 2
+    assert [item["target_memory_id"] for item in runner.proposals] == ["m0", "m1"]
+
+
+def test_p4_3_score_only_mutations_use_separate_cap(make_cfg):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_mutations_per_run": 50, "max_decay_mutations_per_run": 2,
+    }})
+    proposals = [
+        {"action_type": "LEDGER_ONLY", "fields": {"decay_factor": 0.75},
+         "operations": [{"op_type": "QDRANT_PATCH"}]}
+        for _ in range(3)
+    ]
+    assert validator.check_blast_radius(
+        cfg, proposals, active_managed_count=100, total_mutations=3,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+    cfg.dream["max_decay_mutations_per_run"] = 3
+    assert validator.check_blast_radius(
+        cfg, proposals, active_managed_count=100, total_mutations=3,
+    ) is None
+
+
+def test_p4_3_destructive_batch_still_trips(make_cfg):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {"max_archive_fraction": 0.25}})
+    proposals = [{"action_type": "ARCHIVE"} for _ in range(11)]
+    assert validator.check_blast_radius(
+        cfg, proposals, active_managed_count=40, total_mutations=11,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
 @pytest.mark.perf
 def test_p4_2_numpy_cluster_scale_is_bounded(make_cfg):
     from mem0_adapter.dream import collector
