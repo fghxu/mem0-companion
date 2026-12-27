@@ -114,6 +114,30 @@ def test_p4_2_collect_stores_float32_vectors_without_eager_numpy(make_cfg, monke
     assert snapshot.vectors["m1"].dtype == np.float32
 
 
+def test_p4_2_collect_defers_numpy_until_clustering(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector
+
+    pytest.importorskip("numpy")
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", {
+        "user_id": "test-user", "data": "fact", "hash": "h", "updated_at": "u",
+    }, vector=[0.1, 0.2])
+    real_import = builtins.__import__
+    imports = []
+
+    def recording_import(name, *args, **kwargs):
+        if name == "numpy" or name.startswith("numpy."):
+            imports.append(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", recording_import)
+    snapshot = collector.collect(make_cfg(), qdrant=qdrant)
+    assert imports == []
+    assert snapshot.vectors["m1"] == [0.1, 0.2]
+    collector._cluster(snapshot, make_cfg())
+    assert imports
+
+
 def test_p4_2_runtime_cosine_uses_exact_vectors(make_cfg):
     from datetime import datetime, timezone
     from mem0_adapter.dream import collector, runtime

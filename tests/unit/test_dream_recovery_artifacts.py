@@ -163,6 +163,27 @@ def test_p4_5_retention_prunes_only_recorded_dream_artifacts(make_cfg):
         led.close()
 
 
+def test_p4_5_retention_uses_legacy_backup_path(make_cfg):
+    from mem0_adapter.dream import commit_core
+
+    cfg = make_cfg(config_json={"dream": {"snapshot_retention_count": 1}})
+    qdrant = RetentionQdrant(["snap-0", "snap-1"])
+    led = _run(cfg, "current")
+    backup_dir = Path(cfg.shared_dir) / "dream" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _record_snapshot_run(led, cfg, "old", "snap-0", "2026-01-01T00:00:00Z")
+        _record_snapshot_run(led, cfg, "new", "snap-1", "2026-01-02T00:00:00Z")
+        led.con.execute("UPDATE dream_runs SET ledger_backup_path=NULL WHERE run_id='old'")
+        led.con.commit()
+        legacy_backup = backup_dir / "memory-ledger-old.db"
+        legacy_backup.write_bytes(b"backup")
+        assert commit_core.prune_recovery_artifacts(cfg, led, qdrant) == ["snap-0"]
+        assert not legacy_backup.exists()
+    finally:
+        led.close()
+
+
 def test_p4_5_retention_delete_failure_does_not_fail_commit(make_cfg, monkeypatch):
     from mem0_adapter.dream import commit_core
 
@@ -289,6 +310,37 @@ def test_p4_8_dry_run_lists_new_insert_and_ledger_only_rows(make_cfg):
         assert {item["journal_id"] for item in plan["would_restore"]} == {
             row[0] for row in led.con.execute("SELECT id FROM dream_journal")
         }
+        assert plan["would_conflict"] == []
+    finally:
+        led.close()
+
+
+def test_p4_8_dry_run_lists_noop_patch_and_index_rows(make_cfg, tmp_path):
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", {"user_id": cfg.user_id, "data": "old", "hash": "old", "rev": 1})
+    path = tmp_path / "index.json"
+    path.write_text("after", encoding="utf-8")
+    led = _run(cfg)
+    try:
+        led.con.execute(
+            "INSERT INTO dream_journal(user_id,run_id,seq,op_type,target_memory_id,fields_json,status) "
+            "VALUES(?,?,1,'QDRANT_PATCH','m1',?,'APPLIED')",
+            (cfg.user_id, "run-recovery", json.dumps({"data": ["old", "old"]})),
+        )
+        led.con.execute(
+            "INSERT INTO dream_journal(user_id,run_id,seq,op_type,target_memory_id,fields_json,insert_payload_json,status) "
+            "VALUES(?,?,2,'INDEX_WRITE','orientation',?,?,'APPLIED')",
+            (
+                cfg.user_id, "run-recovery", json.dumps({"content": ["after", "after"]}),
+                json.dumps({"path": str(path)}),
+            ),
+        )
+        led.con.commit()
+        plan = committer.rollback_run(cfg, led, "run-recovery", qdrant=qdrant, dry_run=True)
+        assert {item["journal_id"] for item in plan["would_restore"]} == {1, 2}
         assert plan["would_conflict"] == []
     finally:
         led.close()
