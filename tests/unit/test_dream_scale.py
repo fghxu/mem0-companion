@@ -65,6 +65,54 @@ def test_p4_2_edges_are_exact_ordered_and_match_fallback(make_cfg, monkeypatch):
     assert list(collector._edges(vectors, order, 0.88)) == expected
 
 
+def test_p4_2_cluster_equivalence_at_planted_boundaries(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector
+
+    pytest.importorskip("numpy")
+    import numpy as np
+
+    rng = np.random.default_rng(19)
+    vectors = {
+        f"random-{index}": rng.normal(size=16).tolist()
+        for index in range(296)
+    }
+    vectors.update({
+        "near-a": [1.0, 0.0] + [0.0] * 14,
+        "near-b": [0.999, (1 - 0.999**2) ** 0.5] + [0.0] * 14,
+        "tight-a": [1.0, 0.0] + [0.0] * 14,
+        "tight-b": [0.88, (1 - 0.88**2) ** 0.5] + [0.0] * 14,
+        "theme-a": [0.0, 1.0] + [0.0] * 14,
+        "theme-b": [0.80, (1 - 0.80**2) ** 0.5] + [0.0] * 14,
+    })
+    snapshot = _snapshot(vectors)
+    cfg = make_cfg(config_json={"dream": {"max_clusters_per_run": 100}})
+    with_numpy = collector._cluster(snapshot, cfg)
+
+    real_import = builtins.__import__
+
+    def without_numpy(name, *args, **kwargs):
+        if name == "numpy" or name.startswith("numpy."):
+            raise ImportError("numpy disabled")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_numpy)
+    assert collector._cluster(snapshot, cfg) == with_numpy
+
+
+def test_p4_2_cached_matrix_uses_eligible_order(make_cfg):
+    from mem0_adapter.dream import collector
+
+    pytest.importorskip("numpy")
+    import numpy as np
+
+    snapshot = _snapshot({
+        "a": [1.0, 0.0], "b": [1.0, 0.0], "c": [0.0, 1.0],
+    })
+    snapshot.points["c"]["classification"] = "unmanaged"
+    snapshot.vector_matrix = np.asarray([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    assert collector._cluster(snapshot, make_cfg()) == [["a", "b"]]
+
+
 def test_p4_2_numpy_fallback_logs_once(make_cfg, monkeypatch):
     from mem0_adapter.dream import collector
 
@@ -349,6 +397,26 @@ def test_p4_3_destructive_batch_still_trips(make_cfg):
     assert validator.check_blast_radius(
         cfg, proposals, active_managed_count=40, total_mutations=11,
     ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
+@pytest.mark.perf
+def test_p4_2_encounter_index_scale_is_bounded(make_cfg):
+    from mem0_adapter.dream import collector
+
+    snapshot = _snapshot({
+        f"m{index}": [float(index % 2), float((index + 1) % 2)]
+        for index in range(2000)
+    })
+    snapshot.encounters = [
+        {"memory_id": f"m{index}", "seen_at": f"2026-01-{index % 28 + 1:02d}"}
+        for index in range(2000)
+    ]
+    snapshot.encounters_by_memory = {}
+    for row in snapshot.encounters:
+        snapshot.encounters_by_memory.setdefault(row["memory_id"], []).append(row)
+    started = time.monotonic()
+    collector._cluster(snapshot, make_cfg(config_json={"dream": {"max_clusters_per_run": 1}}))
+    assert time.monotonic() - started < 1.0
 
 
 @pytest.mark.perf
