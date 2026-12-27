@@ -512,7 +512,8 @@ def projected_antiborges_ratio(
 
 def _score_only_decay(proposal: dict) -> bool:
     operations = proposal.get("operations") or []
-    return bool(operations) and all(
+    fields = proposal.get("fields") or {}
+    return bool(operations) and set(fields) == {"decay_factor"} and all(
         operation.get("op_type") == "QDRANT_PATCH"
         and set(operation.get("fields") or {}) == {"decay_factor"}
         for operation in operations

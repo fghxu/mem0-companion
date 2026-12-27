@@ -356,7 +356,18 @@ def _dry_run_rollback(client, rows: list[dict]) -> dict:
         if op_type in ("QDRANT_PATCH", "QDRANT_INSERT"):
             current_records = client.retrieve([target], with_vector=False)
             current = (current_records[0].get("payload") or {}) if current_records else {}
+            inserted = json.loads(record.get("insert_payload_json") or "{}")
+            expected_token = json.loads(record.get("expected_token_json") or "{}")
+            is_new_insert = op_type == "QDRANT_INSERT" and not expected_token and not inserted.get("update_artifact_id")
             changes = {}
+            if is_new_insert and not fields:
+                if current:
+                    changes["archived"] = {
+                        "current": current.get("archived"), "restore_to": True, "will_restore": True,
+                    }
+                    changes["dream_state"] = {
+                        "current": current.get("dream_state"), "restore_to": "rolled_back", "will_restore": True,
+                    }
             for field, pair in fields.items():
                 if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                     continue
@@ -377,6 +388,11 @@ def _dry_run_rollback(client, rows: list[dict]) -> dict:
                     "journal_id": record["id"], "op_type": op_type,
                     "target_memory_id": target, "fields": changes,
                 })
+        elif op_type == "LEDGER_ONLY":
+            would_restore.append({
+                "journal_id": record["id"], "op_type": op_type,
+                "target_memory_id": target, "fields": {},
+            })
         elif op_type == "INDEX_WRITE":
             content = fields.get("content") or []
             if isinstance(content, list) and len(content) == 2:
