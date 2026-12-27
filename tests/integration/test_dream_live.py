@@ -12,7 +12,6 @@ import socket
 import sys
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -47,6 +46,8 @@ pytestmark = [
 
 @pytest.fixture
 def scope(tmp_path, monkeypatch):
+    pytest.importorskip("mem0")
+    pytest.importorskip("fastembed")
     uid = f"smoke-test-{uuid.uuid4().hex[:12]}"
     collection = f"mem0_smoke_{uuid.uuid4().hex[:12]}"
     data_dir = tmp_path / "data"
@@ -63,27 +64,29 @@ def scope(tmp_path, monkeypatch):
     local_swap._inject_stack_path(cfg)
     from mem0 import Memory
 
-    memory = Memory.from_config({
-        "vector_store": {"provider": "qdrant", "config": {
-            "host": "127.0.0.1", "port": 6333, "collection_name": collection,
-            "embedding_model_dims": 384,
-        }},
-        "embedder": {"provider": "fastembed", "config": {
-            "model": "BAAI/bge-small-en-v1.5", "embedding_dims": 384,
-        }},
-        "llm": {"provider": "ollama", "config": {
-            "model": "unused", "ollama_base_url": "http://127.0.0.1:11434",
-        }},
-        "history_db_path": str(tmp_path / "history.db"),
-    })
-    monkeypatch.setattr(local_swap, "_MEMORY_SINGLETON", memory)
+    memory = None
     client = QdrantRest.for_cfg(cfg)
-    yield uid, cfg, client, memory
     try:
-        memory.close()
+        memory = Memory.from_config({
+            "vector_store": {"provider": "qdrant", "config": {
+                "host": "127.0.0.1", "port": 6333, "collection_name": collection,
+                "embedding_model_dims": 384,
+            }},
+            "embedder": {"provider": "fastembed", "config": {
+                "model": "BAAI/bge-small-en-v1.5", "embedding_dims": 384,
+            }},
+            "llm": {"provider": "openai", "config": {
+                "model": "unused", "api_key": "dummy",
+                "openai_base_url": "http://127.0.0.1:9/v1",
+            }},
+            "history_db_path": str(tmp_path / "history.db"),
+        })
+        monkeypatch.setattr(local_swap, "_MEMORY_SINGLETON", memory)
+        yield uid, cfg, client, memory
+    finally:
+        if memory is not None:
+            memory.close()
         client.drop()
-    except Exception as exc:  # pragma: no cover - best-effort cleanup
-        print(f"[test] scratch cleanup failed for {uid}: {exc}", file=sys.stderr)
 
 
 def _seed(scope, text, *, session_id, session_start, created_at):
@@ -220,16 +223,6 @@ def test_dream_live_apply_archives_newer_duplicate_and_journals(scope):
         led.close()
 
 
-class _HybridEmbedding:
-    def __init__(self, memory, searcher):
-        self.memory = memory
-        self.searcher = searcher
-
-    def embed(self, text, action="add"):
-        dense = self.memory.embedding_model.embed(text, action)
-        return {"": dense, "bm25": self.searcher._embed_sparse(text)}
-
-
 def _fake_llm_factory(old_id, new_id, merged_text):
     from mem0_adapter.dream import models as dream_models
 
@@ -273,14 +266,10 @@ def test_dream_live_merge_inserts_hybrid_point_and_rollback_restores(scope):
         client, new_id, 0.9, (1.0 - 0.9 ** 2) ** 0.5, searcher._embed_sparse(new_text),
     )
     _mark_examined(scope, [old_id, new_id])
-    memory_factory = lambda: SimpleNamespace(
-        embedding_model=_HybridEmbedding(memory, searcher),
-    )
-
     result = runctl.run(
         cfg, force=True, mode="apply", stages="2B,3",
         llm_factory=_fake_llm_factory(old_id, new_id, merged_text),
-        memory_factory=memory_factory,
+        memory_factory=lambda: memory,
     )
 
     assert result["status"] == "COMPLETED", result
@@ -301,7 +290,9 @@ def test_dream_live_merge_inserts_hybrid_point_and_rollback_restores(scope):
 
     led = ledger.open_ledger(cfg)
     try:
-        rolled = committer.rollback_run(cfg, led, result["run_id"])
+        rolled = committer.rollback_run(
+            cfg, led, result["run_id"], memory_factory=lambda: memory,
+        )
         assert rolled["status"] == "ROLLED_BACK", rolled
     finally:
         led.close()

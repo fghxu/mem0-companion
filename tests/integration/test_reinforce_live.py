@@ -44,6 +44,8 @@ pytestmark = [
 
 @pytest.fixture
 def scope(tmp_path, monkeypatch):
+    pytest.importorskip("mem0")
+    pytest.importorskip("fastembed")
     uid = f"smoke-test-{uuid.uuid4().hex[:12]}"
     collection = f"mem0_smoke_{uuid.uuid4().hex[:12]}"
     data_dir = tmp_path / "data"
@@ -57,27 +59,29 @@ def scope(tmp_path, monkeypatch):
     local_swap._inject_stack_path(cfg)
     from mem0 import Memory
 
-    memory = Memory.from_config({
-        "vector_store": {"provider": "qdrant", "config": {
-            "host": "127.0.0.1", "port": 6333, "collection_name": collection,
-            "embedding_model_dims": 384,
-        }},
-        "embedder": {"provider": "fastembed", "config": {
-            "model": "BAAI/bge-small-en-v1.5", "embedding_dims": 384,
-        }},
-        "llm": {"provider": "ollama", "config": {
-            "model": "unused", "ollama_base_url": "http://127.0.0.1:11434",
-        }},
-        "history_db_path": str(tmp_path / "history.db"),
-    })
-    monkeypatch.setattr(local_swap, "_MEMORY_SINGLETON", memory)
+    memory = None
     client = QdrantRest.for_cfg(cfg)
-    yield uid, cfg, client, memory
     try:
-        memory.close()
+        memory = Memory.from_config({
+            "vector_store": {"provider": "qdrant", "config": {
+                "host": "127.0.0.1", "port": 6333, "collection_name": collection,
+                "embedding_model_dims": 384,
+            }},
+            "embedder": {"provider": "fastembed", "config": {
+                "model": "BAAI/bge-small-en-v1.5", "embedding_dims": 384,
+            }},
+            "llm": {"provider": "openai", "config": {
+                "model": "unused", "api_key": "dummy",
+                "openai_base_url": "http://127.0.0.1:9/v1",
+            }},
+            "history_db_path": str(tmp_path / "history.db"),
+        })
+        monkeypatch.setattr(local_swap, "_MEMORY_SINGLETON", memory)
+        yield uid, cfg, client, memory
+    finally:
+        if memory is not None:
+            memory.close()
         client.drop()
-    except Exception as exc:  # pragma: no cover - best-effort cleanup
-        print(f"[test] scratch cleanup failed for {uid}: {exc}", file=sys.stderr)
 
 
 def _seed(scope, text, *, session_id, session_start, created_at):

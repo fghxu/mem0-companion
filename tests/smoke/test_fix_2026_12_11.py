@@ -2704,8 +2704,10 @@ def test_s712_dedupe_merge_survivor_keeps_both_ranges(isolated_env, cfg):
             def delete(self, mid):
                 pass
 
-        monkey_dedupe_cfg = SimpleNamespace(dedupe=90,
-                                            dedupe_similarity_threshold=None)
+        monkey_dedupe_cfg = SimpleNamespace(
+            dedupe=90, dedupe_similarity_threshold=None,
+            reinforce=cfg.reinforce, shared_dir=cfg.shared_dir,
+        )
         stats = dedupe_mod.run_post_pass(monkey_dedupe_cfg, reg,
                                          new_memories=[{"id": "new-mem", "text": "new text"}],
                                          searcher=Searcher(), mem=Mem(),
