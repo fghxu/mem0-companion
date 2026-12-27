@@ -361,13 +361,19 @@ def _dry_run_rollback(client, rows: list[dict]) -> dict:
             is_new_insert = op_type == "QDRANT_INSERT" and not expected_token and not inserted.get("update_artifact_id")
             changes = {}
             if is_new_insert and not fields:
-                if current:
+                if current and inserted.get("hash") and current.get("hash") == inserted.get("hash"):
                     changes["archived"] = {
                         "current": current.get("archived"), "restore_to": True, "will_restore": True,
                     }
                     changes["dream_state"] = {
                         "current": current.get("dream_state"), "restore_to": "rolled_back", "will_restore": True,
                     }
+                elif current:
+                    would_conflict.append({
+                        "journal_id": record["id"], "op_type": op_type,
+                        "target_memory_id": target, "field": "hash",
+                        "current": current.get("hash"), "expected_after": inserted.get("hash"),
+                    })
             for field, pair in fields.items():
                 if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                     continue

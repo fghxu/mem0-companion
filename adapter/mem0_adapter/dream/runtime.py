@@ -652,7 +652,10 @@ def _duplicates(run: _Runner) -> set[str]:
                 if entities.conflicts(_text(left), _text(right)):
                     continue
                 same_hash = bool(_payload(left).get("hash")) and _payload(left).get("hash") == _payload(right).get("hash")
-                cosine = collector._cosine(run.snapshot.vectors.get(left_id, []), run.snapshot.vectors.get(right_id, []))
+                cosine = collector._cosine(
+                    collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, left_id),
+                    collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, right_id),
+                )
                 near = cosine >= 0.95 and not entities.conflicts(_text(left), _text(right)) and not entities.new_entities(_text(left), _text(right)) and not entities.new_entities(_text(right), _text(left))
                 if not same_hash and not near:
                     continue
@@ -696,12 +699,18 @@ def _triage(run: _Runner, handled: set[str]) -> set[tuple[str, ...]] | None:
         member_ids = {_id(point) for point in members}
         tight = float((getattr(run.cfg, "dream", {}) or {}).get("tight_cosine_threshold", 0.88))
         escalated = any(
-            collector._cosine(run.snapshot.vectors.get(_id(left), []), run.snapshot.vectors.get(_id(right), [])) >= tight
+            collector._cosine(
+                collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, _id(left)),
+                collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, _id(right)),
+            ) >= tight
             and entities.conflicts(_text(left), _text(right))
             for index, left in enumerate(members) for right in members[index + 1:]
         )
         near = any(
-            tight <= collector._cosine(run.snapshot.vectors.get(_id(left), []), run.snapshot.vectors.get(_id(right), [])) < 0.95
+            tight <= collector._cosine(
+                collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, _id(left)),
+                collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, _id(right)),
+            ) < 0.95
             for index, left in enumerate(members) for right in members[index + 1:]
         )
         if not escalated and not near:
@@ -947,7 +956,10 @@ def _synthesis(run: _Runner) -> None:
             try:
                 vector = run.memory().embedding_model.embed(parsed.text, "add")
                 for point in existing:
-                    if collector._cosine(vector, run.snapshot.vectors.get(_id(point), [])) >= 0.85:
+                    if collector._cosine(
+                        vector,
+                        collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, _id(point)),
+                    ) >= 0.85:
                         proposal["update_artifact_id"] = _id(point)
                         proposal["target_memory_id"] = _id(point)
                         proposal["operations"] = [_insert(proposal, run.snapshot, run.cfg, run.run_id, kind="synthesis",
