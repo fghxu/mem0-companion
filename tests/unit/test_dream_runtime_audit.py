@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1399,6 +1400,77 @@ def test_wiki_source_cas_rejects_changed_parent(make_cfg):
     })
     assert result["status"] == "ABORTED_CAS"
     assert result["reject_reason"] == "cas-changed"
+
+
+def _runner_for_error_tests(make_cfg, client, events=None):
+    from mem0_adapter.dream import collector, runtime
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True}})
+    runner = runtime._Runner(
+        cfg, collector.Snapshot(), "run-errors", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=lambda _tier: client, memory_factory=None,
+        log=lambda event, **fields: events.append((event, fields)) if events is not None else None,
+    )
+    return runner
+
+
+def test_runner_disables_auth_tier_and_sanitizes_errors(make_cfg):
+    from mem0_adapter import llm_provider
+    from mem0_adapter.dream import models
+
+    marker = "sk-private-memory-marker-123456"
+    secret = "api_key=super-secret-value"
+    calls = []
+    events = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append(model)
+            raise llm_provider.LLMProviderError(
+                f"{marker} {secret} " + "x" * 400, reason="llm-auth",
+            )
+
+    runner = _runner_for_error_tests(make_cfg, Client(), events)
+    for index in range(5):
+        assert runner.call(
+            "smart", models.OrientationProposal, [{"text": marker}],
+            "7B", f"unit-{index}", prompt_key="7B.orientation",
+        ) is None
+    assert len(calls) == 1
+    assert runner.partial is True
+    assert len([event for event, _ in events if event == "llm_tier_disabled"]) == 1
+    persisted = json.dumps(runner.errors) + json.dumps(events)
+    assert marker not in persisted
+    assert secret not in persisted
+    assert all(len(item["error"]) <= 300 for item in runner.errors)
+
+
+def test_runner_disables_after_three_consecutive_unavailable_failures(make_cfg):
+    from mem0_adapter import llm_provider
+    from mem0_adapter.dream import models
+
+    outcomes = iter([
+        "error", "error", "success", "error", "error", "error", "error",
+    ])
+    calls = []
+    events = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append(model)
+            outcome = next(outcomes)
+            if outcome == "error":
+                raise llm_provider.LLMProviderError("temporary outage", reason="llm-unavailable")
+            return models.OrientationProposal(), {}
+
+    runner = _runner_for_error_tests(make_cfg, Client(), events)
+    for index in range(7):
+        runner.call(
+            "smart", models.OrientationProposal, [{"text": "record"}],
+            "7B", f"unit-{index}", prompt_key="7B.orientation",
+        )
+    assert len(calls) == 6
+    assert len([event for event, _ in events if event == "llm_tier_disabled"]) == 1
 
 
 def test_dream_insert_uses_mem0_lemmatized_text(make_cfg, monkeypatch):

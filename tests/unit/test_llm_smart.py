@@ -235,6 +235,115 @@ def test_bedrock_request_matches_converse_service_model(monkeypatch):
     assert sent["inferenceConfig"]["temperature"] == 0.1
 
 
+def test_structured_llm_does_not_retry_sdk_validation_error(make_cfg):
+    from pydantic import BaseModel
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        value: str
+
+    class ParamValidationError(Exception):
+        pass
+
+    marker = "private-prompt-marker"
+    calls = []
+
+    def sender(endpoint, rung, request, schema):
+        calls.append(request)
+        raise ParamValidationError(f"invalid request containing {marker}")
+
+    cfg = _cfg(make_cfg, smart={"provider": "openai", "base_url": "http://127.0.0.1:3030/v1"})
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
+    with pytest.raises(dream_llm.StructuredOutputError) as exc:
+        structured.call(Output, system="system", user=marker)
+    assert len(calls) == 1
+    assert marker not in json.dumps(calls)
+
+
+def test_structured_llm_pydantic_validation_gets_one_repair(make_cfg):
+    from pydantic import BaseModel, ValidationError
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        value: str
+
+    calls = []
+
+    def sender(endpoint, rung, request, schema):
+        calls.append(request)
+        if len(calls) == 1:
+            try:
+                Output.model_validate({})
+            except ValidationError as exc:
+                raise exc
+        return {"value": "ok"}
+
+    cfg = _cfg(make_cfg, smart={"provider": "openai", "base_url": "http://127.0.0.1:3030/v1"})
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
+    result, _ = structured.call(Output, system="system", user="user")
+    assert result.value == "ok"
+    assert len(calls) == 2
+
+
+def test_bedrock_errors_have_safe_provider_reasons(monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    from botocore.exceptions import ClientError
+    from mem0_adapter import llm_provider
+    from mem0_adapter.dream import llm as dream_llm
+
+    class FakeClient:
+        def __init__(self, code):
+            self.code = code
+
+        def converse(self, **kwargs):
+            raise ClientError(
+                {"Error": {"Code": self.code, "Message": "service detail"}},
+                "Converse",
+            )
+
+    for code, reason in (
+        ("AccessDeniedException", "llm-auth"),
+        ("ThrottlingException", "llm-throttled"),
+        ("ValidationException", "llm-config"),
+    ):
+        def session(_code=code, **kwargs):
+            return types.SimpleNamespace(client=lambda *a, **k: FakeClient(_code))
+
+        monkeypatch.setattr(boto3, "Session", session)
+        with pytest.raises(llm_provider.LLMProviderError) as exc:
+            dream_llm._bedrock_request(
+                _bedrock_endpoint(),
+                {"messages": [{"role": "user", "content": "private-prompt"}]},
+            )
+        assert exc.value.reason == reason
+        assert code in str(exc.value)
+        assert "private-prompt" not in str(exc.value)
+
+
+def test_http_client_errors_use_llm_config_reason(monkeypatch):
+    import urllib.error
+    from mem0_adapter.dream import llm as dream_llm
+
+    class FakeError(urllib.error.HTTPError):
+        def __init__(self, code):
+            super().__init__("http://127.0.0.1:3030/v1/chat/completions", code, "bad", {}, None)
+
+        def read(self):
+            return b"{}"
+
+    monkeypatch.setattr(
+        dream_llm.urllib.request, "urlopen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(FakeError(400)),
+    )
+    from mem0_adapter import llm_provider
+
+    with pytest.raises(llm_provider.LLMProviderError) as exc:
+        dream_llm._http_json(
+            "http://127.0.0.1:3030/v1/chat/completions", {}, headers={}, timeout=1,
+        )
+    assert exc.value.reason == "llm-config"
+
+
 def test_bedrock_request_preserves_content_blocks_and_omits_reasoning_temperature(monkeypatch):
     boto3 = pytest.importorskip("boto3")
     from mem0_adapter.dream import llm as dream_llm
