@@ -575,3 +575,54 @@ def test_c1_persistent_temperature_rejection_stops_after_retry(make_cfg, monkeyp
     with pytest.raises(dream_llm.ProviderError):
         structured.call(Output, system="system", user="user")
     assert len(requests) == 2
+
+
+def test_c2_provider_diagnostic_uses_only_allowlisted_parts():
+    from mem0_adapter.dream import llm as dream_llm
+
+    error = dream_llm.ProviderError(
+        "private prompt marker", reason="llm-config",
+        code="ValidationException", params=("temperature",),
+    )
+    assert dream_llm._diagnostic(error) == (
+        "ProviderError (llm-config; ValidationException; rejected: temperature)"
+    )
+    assert "private prompt marker" not in dream_llm._diagnostic(error)
+
+
+def test_c2_plain_provider_error_keeps_reason_without_message():
+    from mem0_adapter import llm_provider
+    from mem0_adapter.dream import llm as dream_llm
+
+    error = llm_provider.LLMProviderError(
+        "private prompt marker api_key=super-secret-value", reason="llm-auth",
+    )
+    assert dream_llm._diagnostic(error) == "LLMProviderError (llm-auth)"
+
+
+def test_c2_validation_repair_contains_location_and_rule_not_input(make_cfg):
+    from typing import Literal
+    from pydantic import BaseModel, Field
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        categories: list[Literal["workflows", "results"]] = Field(max_length=2)
+
+    marker = "private-invalid-category"
+    calls = []
+
+    def sender(endpoint, rung, request, schema):
+        calls.append(request)
+        if len(calls) == 1:
+            return {"categories": [marker]}
+        return {"categories": ["workflows"]}
+
+    cfg = _cfg(make_cfg, smart={"provider": "openai", "base_url": "http://127.0.0.1:3030/v1"})
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
+    result, _ = structured.call(Output, system="system", user="user")
+    assert result.categories == ["workflows"]
+    assert len(calls) == 2
+    repair = calls[1]["messages"][-1]["content"]
+    assert "Your previous reply was invalid:" in repair
+    assert "categories.0: Input should be" in repair
+    assert marker not in repair

@@ -1841,6 +1841,31 @@ def test_c1_other_rejections_do_not_drop_temperature(make_cfg):
         assert structured.temperature_dropped is False
 
 
+def test_c2_runner_provider_diagnostic_excludes_prompt_marker(make_cfg):
+    from mem0_adapter.dream import models
+
+    marker = "private-provider-prompt-marker"
+    events = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            from mem0_adapter.dream import llm
+
+            raise llm.ProviderError(
+                f"{marker} top_p is unsupported", reason="llm-config",
+                code="ValidationException", params=("top_p",),
+            )
+
+    runner = _runner_for_error_tests(make_cfg, Client(), events)
+    assert runner.call(
+        "smart", models.OrientationProposal, [{"text": marker}],
+        "7B", "unit", prompt_key="7B.orientation",
+    ) is None
+    persisted = json.dumps(runner.errors) + json.dumps(events)
+    assert "rejected: top_p" in persisted
+    assert marker not in persisted
+
+
 def test_dream_insert_uses_mem0_lemmatized_text(make_cfg, monkeypatch):
     from mem0_adapter.dream import collector, runtime
     from mem0.utils import lemmatization
