@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import plistlib
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,8 +55,11 @@ def test_tc_drm_52_windows_task_xml_is_deterministic_and_idempotent(make_cfg, mo
     assert '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' in xml
     assert "CalendarTrigger" in xml
     assert "02:30:00" in xml
-    assert "StartWhenAvailable>true" in xml
-    assert "ExecutionTimeLimit>PT15M" in xml
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    root = ET.fromstring(xml.split("?>", 1)[1])
+    assert root.find("t:Settings/t:StartWhenAvailable", ns).text == "true"
+    assert root.find("t:Triggers/t:CalendarTrigger/t:StartWhenAvailable", ns) is None
+    assert root.find("t:Settings/t:ExecutionTimeLimit", ns).text == "PT15M"
     assert "MultipleInstancesPolicy>IgnoreNew" in xml
     assert "Priority>7" in xml
     calls = []
