@@ -1209,7 +1209,7 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
                                     led.con.execute(
                                         "UPDATE dream_proposals SET status='REJECTED',reject_reason=? "
                                         "WHERE proposal_id=? AND user_id=?",
-                                        (f"write-failed: {write_failures[-1]}", operation.get("proposal_id"), led.user_id),
+                                        (f"write-failed: {_diagnostic(write_error)}", operation.get("proposal_id"), led.user_id),
                                     )
                                 else:
                                     led.con.execute(
@@ -1446,7 +1446,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
                                 if is_write_failure:
                                     led.con.execute(
                                         "UPDATE dream_proposals SET status='REJECTED',reject_reason=? WHERE proposal_id=? AND user_id=?",
-                                        (f"write-failed: {write_failures[-1]}", operation.get("proposal_id"), led.user_id),
+                                        (f"write-failed: {_diagnostic(write_error)}", operation.get("proposal_id"), led.user_id),
                                     )
                                 else:
                                     led.con.execute(

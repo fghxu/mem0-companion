@@ -170,15 +170,27 @@ def _summary_proposals(proposals: list[dict]) -> list[dict]:
     return result
 
 
-def _write_log(cfg, event: str, **fields) -> None:
+def _redact_log_value(value):
     from mem0_adapter import llm_provider
 
-    fields = {
-        key: llm_provider._redact_secrets(value)[:300]
-        if isinstance(value, str) else _diagnostic(value)
-        if isinstance(value, BaseException) else value
-        for key, value in fields.items()
-    }
+    if isinstance(value, str):
+        return llm_provider._redact_secrets(value)[:300]
+    if isinstance(value, BaseException):
+        return _diagnostic(value)
+    if isinstance(value, dict):
+        return {
+            _redact_log_value(key) if isinstance(key, str) else key: _redact_log_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_log_value(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _diagnostic(value)
+
+
+def _write_log(cfg, event: str, **fields) -> None:
+    fields = {key: _redact_log_value(value) for key, value in fields.items()}
     directory = Path(cfg.shared_dir) / "dream" / "logs"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "dream.jsonl"
@@ -356,7 +368,10 @@ def run(
                 if resource_error or busy:
                     status = "DEFERRED_RESOURCE" if resource_error else "DEFERRED_BUSY"
                     _insert_run(led, cfg, run_id, trigger, mode, status, started_at, resource_error or busy)
-                    return {"status": status, "run_id": run_id}
+                    result = {"status": status, "run_id": run_id}
+                    if mode == "apply" or orient_only:
+                        result.update({"errors": [], "llm_calls": 0, "token_usage": {}})
+                    return result
                 # DRM-8.7 requires stale-run recovery before every Stage 1.
                 # This is recovery of an earlier run, not a plan-mode mutation.
                 committer_mod.reconcile_runs(
