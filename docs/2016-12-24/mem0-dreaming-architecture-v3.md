@@ -1949,7 +1949,7 @@ The rungs, tried in order (`structured_mode="auto"`):
 Rules:
 
 1. Schema. `S = model_cls.__name__`, and `schema = _inline_refs(model_cls.model_json_schema())`, which resolves `$defs` and `$ref` because several gateways reject references.
-2. Capability errors. An HTTP 400 or 422 whose message mentions `tool`, `tool_choice`, `function`, `response_format` or `json_schema` moves the endpoint `(provider, base_url, model)` down one rung for the rest of the run. Other errors go through `llm_provider.map_error`.
+2. Capability errors. An HTTP 400 or 422 whose message mentions `tool`, `tool_choice`, `function`, `response_format` or `json_schema` moves the endpoint `(provider, base_url, model)` down one rung for the rest of the run. Other errors go through `llm_provider.map_error`. A 400, a 422 or a Bedrock `ValidationException` that names `temperature` stops sending it to that tier for the rest of the run, and the call is retried at once without using a rung or a repair.
 3. Validation. The output is parsed with `model_cls.model_validate`. On a `ValidationError`, one repair call is made at the same rung with the error text appended. A second failure raises `StructuredOutputError`, and the caller rejects that unit of work.
 4. Reasoning models (`reasoning=true`):
    - The ladder starts at `tool_auto`.

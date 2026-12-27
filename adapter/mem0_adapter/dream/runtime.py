@@ -273,6 +273,7 @@ class _Runner:
         self.budget = llm.TokenBudget(cfg)
         self.clients: dict[str, Any] = {}
         self.disabled_tiers: set[str] = set()
+        self.temperature_logged: set[str] = set()
         self.consecutive_failures: dict[str, int] = {}
         self.proposals: list[dict] = []
         self.slices: dict[str, dict] = {}
@@ -333,9 +334,11 @@ class _Runner:
             )
             self.llm_calls += 1
             self.consecutive_failures[tier] = 0
+            self._note_client(tier)
             self.log("llm_call", stage=stage, tier=tier, unit=unit)
             return parsed, raw
         except Exception as exc:
+            self._note_client(tier)
             self.partial = True
             reason = getattr(exc, "reason", None)
             message = llm._diagnostic(exc)
@@ -348,6 +351,12 @@ class _Runner:
                 if self.consecutive_failures[tier] >= 3:
                     self._disable_tier(tier, stage)
             return None
+
+    def _note_client(self, tier: str) -> None:
+        client = self.clients.get(tier)
+        if getattr(client, "temperature_dropped", False) and tier not in self.temperature_logged:
+            self.temperature_logged.add(tier)
+            self.log("llm_temperature_dropped", tier=tier)
 
     def _disable_tier(self, tier: str, stage: str) -> None:
         if tier in self.disabled_tiers:

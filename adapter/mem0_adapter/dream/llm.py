@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +35,41 @@ class Endpoint:
 
 class StructuredOutputError(RuntimeError):
     pass
+
+
+class ProviderError(llm_provider.LLMProviderError):
+    """Provider failure with prompt-safe diagnostics: no free text."""
+
+    def __init__(self, message, *, reason, code="", params=()):
+        super().__init__(message, reason=reason)
+        self.code = code
+        self.params = tuple(params)
+
+
+_PARAM_ALIASES = {
+    "temperature": "temperature", "top_p": "top_p", "top_k": "top_k",
+    "max_tokens": "max_tokens", "max_completion_tokens": "max_completion_tokens",
+    "tool_choice": "tool_choice", "toolchoice": "tool_choice",
+    "tools": "tools", "toolconfig": "tools",
+    "response_format": "response_format", "json_schema": "json_schema",
+    "reasoning": "reasoning",
+}
+_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{2,63}$")
+
+
+def _rejected_params(text: str) -> tuple[str, ...]:
+    low = str(text or "").lower()
+    found = []
+    for name, canonical in _PARAM_ALIASES.items():
+        pattern = r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])"
+        if canonical not in found and re.search(pattern, low):
+            found.append(canonical)
+    return tuple(found)
+
+
+def _safe_code(value) -> str:
+    text = str(value or "")
+    return text if _CODE_RE.match(text) else ""
 
 
 def _diagnostic(value) -> str:
@@ -203,8 +239,9 @@ def _http_json(url: str, body: dict, *, headers: dict, timeout: float) -> dict:
         except (TypeError, ValueError):
             pass
         reason = "llm-config" if exc.code in (400, 422) else llm_provider.map_error(exc)
-        raise llm_provider.LLMProviderError(
-            f"LLM HTTP {exc.code}: {_diagnostic(detail)}", reason=reason
+        raise ProviderError(
+            f"LLM HTTP {exc.code}: {_diagnostic(detail)}", reason=reason,
+            code=f"http-{exc.code}", params=_rejected_params(detail),
         ) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise llm_provider.LLMProviderError(
@@ -374,8 +411,9 @@ def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
         error = exc.response.get("Error", {})
         code = str(error.get("Code") or "ClientError")
         message = str(error.get("Message") or "")[:300]
-        raise llm_provider.LLMProviderError(
-            f"Bedrock {code}: {_diagnostic(message)}", reason=_bedrock_reason(code)
+        raise ProviderError(
+            f"Bedrock {code}: {_diagnostic(message)}", reason=_bedrock_reason(code),
+            code=_safe_code(code), params=_rejected_params(message),
         ) from None
     except bexc.BotoCoreError as exc:
         raise llm_provider.LLMProviderError(
@@ -397,6 +435,8 @@ class StructuredLLM:
         self.endpoint = resolve_endpoint(cfg, tier)
         self.sender = sender
         self.current_rung = "tool_auto" if self.endpoint.reasoning else "tool_forced"
+        self.send_temperature = True
+        self.temperature_dropped = False
 
     def call(self, model_cls, *, system: str, user: str, max_output_tokens: int | None = None):
         schema = _inline_refs(model_cls.model_json_schema())
@@ -436,7 +476,8 @@ class StructuredLLM:
                 if self.endpoint.provider != "openai":
                     messages[-1]["content"] += "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
             if not self.endpoint.reasoning:
-                request["temperature"] = self.endpoint.temperature
+                if self.send_temperature and self.endpoint.temperature is not None:
+                    request["temperature"] = self.endpoint.temperature
                 request["max_tokens"] = max_output_tokens or self.endpoint.max_tokens
             else:
                 request["max_completion_tokens"] = max_output_tokens or self.endpoint.max_tokens
@@ -449,6 +490,14 @@ class StructuredLLM:
                 self._charge_usage(raw)
                 return parsed, raw
             except Exception as exc:
+                if (
+                    self.send_temperature and "temperature" in request
+                    and isinstance(exc, ProviderError)
+                    and exc.reason == "llm-config" and "temperature" in exc.params
+                ):
+                    self.send_temperature = False
+                    self.temperature_dropped = True
+                    continue
                 if type(exc).__name__ in {"ParamValidationError", "ValidationException"}:
                     raise StructuredOutputError(_sdk_diagnostic(exc)) from None
                 if isinstance(exc, llm_provider.LLMProviderError) and exc.reason in {
