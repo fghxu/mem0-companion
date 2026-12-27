@@ -78,7 +78,9 @@ Hard rules:
    of their other entities.
 5. Merged text length is between 25 percent of the longest archived member and
    130 percent of all archived members together, and at most 1600 characters.
-6. At most 2 categories and 8 tags.""",
+6. categories: zero to two of project_knowledge, decisions_and_constraints, workflows,
+   problems_and_fixes, results, personal_profile. Never invent a category.
+7. At most 8 tags.""",
     "4.reflect": """Task: find patterns across sessions that will help future work. Return a
 ReflectionBatch with at most 5 memos.
 Memo kinds: pattern (a recurring way things are done), preference (how the user likes
@@ -96,7 +98,8 @@ Hard rules:
 2. text is 15 to 1200 characters and self-contained. It states its conditions and scope,
    and keeps exact commands, paths and values.
 3. Add no fact that the supporting memories do not state.
-4. domain_category is one of the allowed values.""",
+4. domain_category is one of project_knowledge, decisions_and_constraints, workflows,
+   problems_and_fixes, results, personal_profile.""",
     "5.refresh": """Task: write one durable knowledge note from a memo and its supporting memories.
 Return a SynthesisProposal.
 Hard rules:
@@ -104,7 +107,8 @@ Hard rules:
 2. text is 15 to 1200 characters and self-contained. It states its conditions and scope,
    and keeps exact commands, paths and values.
 3. Add no fact that the supporting memories do not state.
-4. domain_category is one of the allowed values.
+4. domain_category is one of project_knowledge, decisions_and_constraints, workflows,
+   problems_and_fixes, results, personal_profile.
 This replaces an existing synthesis whose sources changed. Use only the current
 supporting memories, and drop any claim they no longer support.""",
     "6.procedure": """Task: turn a recurring problem or trap into a step-by-step procedure that is proven to
@@ -117,7 +121,8 @@ Hard rules:
    (exit code 0, passed, succeeded, works now, resolved) and contain no failure words
    (error:, exception, traceback, exit code 1-9, not found, failed).
 4. how_verified.kind="user_asserted" only for a parent with verbatim=true.
-5. If no slice proves success, set confidence below 0.3.""",
+5. If no slice proves success, set confidence below 0.3.
+6. domain_category is workflows or problems_and_fixes.""",
     "7A.categories": """Task: give each memory exactly one primary category. Return a CategoryBatch with one
 assignment per input memory_id.
 Categories:

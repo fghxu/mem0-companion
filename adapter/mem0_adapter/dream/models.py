@@ -14,6 +14,11 @@ Verdict = Literal[
     "VERIFIED", "CONTRADICTED_CORRECTABLE", "CONTRADICTED_NO_FIX", "UNVERIFIABLE"
 ]
 
+DomainCategory = Literal[
+    "project_knowledge", "decisions_and_constraints", "workflows",
+    "problems_and_fixes", "results", "personal_profile",
+]
+
 
 class TranscriptVerdict(BaseModel):
     memory_id: str
@@ -56,7 +61,7 @@ class ConsolidationProposal(BaseModel):
     winner_id: str | None = None
     text: str | None = Field(default=None, max_length=1600)
     archive_ids: list[str] = Field(default_factory=list)
-    categories: list[str] = Field(default_factory=list, max_length=2)
+    categories: list[DomainCategory] = Field(default_factory=list, max_length=2)
     tags: list[str] = Field(default_factory=list, max_length=8)
 
 
@@ -80,10 +85,7 @@ class SynthesisProposal(BaseModel):
     theme: str = Field(max_length=120)
     text: str = Field(min_length=15, max_length=1200)
     supporting_ids: list[str] = Field(min_length=2, max_length=20)
-    domain_category: Literal[
-        "project_knowledge", "decisions_and_constraints", "workflows",
-        "problems_and_fixes", "results", "personal_profile",
-    ]
+    domain_category: DomainCategory
     tags: list[str] = Field(default_factory=list, max_length=8)
     confidence: float = Field(ge=0.0, le=1.0)
 
@@ -114,10 +116,7 @@ class ProcedureProposal(BaseModel):
 
 class CategoryAssignment(BaseModel):
     memory_id: str
-    category: Literal[
-        "project_knowledge", "decisions_and_constraints", "workflows",
-        "problems_and_fixes", "results", "personal_profile",
-    ]
+    category: DomainCategory
 
 
 class CategoryBatch(BaseModel):
@@ -143,7 +142,7 @@ class OrientationProposal(BaseModel):
 
 
 __all__ = [
-    "Verdict", "TranscriptVerdict", "RecallVerdict", "ClusterFinding", "ClusterTriage",
+    "Verdict", "DomainCategory", "TranscriptVerdict", "RecallVerdict", "ClusterFinding", "ClusterTriage",
     "ConsolidationProposal", "ReflectionMemo", "ReflectionBatch", "SynthesisProposal",
     "Trap", "HowVerified", "ProcedureProposal", "CategoryAssignment", "CategoryBatch",
     "OrientationBullet", "ProjectSummary", "OrientationProposal",
