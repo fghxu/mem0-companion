@@ -98,7 +98,6 @@ Replace the substring assertion with a structural one:
 import xml.etree.ElementTree as ET
 ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 root = ET.fromstring(xml.split("?>", 1)[1])
-```
 assert root.find("t:Settings/t:StartWhenAvailable", ns).text == "true"
 assert root.find("t:Triggers/t:CalendarTrigger/t:StartWhenAvailable", ns) is None
 ```
@@ -201,7 +200,7 @@ vectors gave identical pair sets at thresholds 0.88 and 0.75.
 ### 3.6 Acceptance
 
 On the operator's copy of the real collection, `dream plan --force --no-llm` finishes in
-under 60 seconds, down from 24 minutes. The pair counts match the baseline (822
+under 60 seconds, down from 24 minutes. The pair counts match the baseline (822 pairs at or
 above 0.88 on 5,397 vectors).
 
 ### 3.7 Not in this patch (future)
