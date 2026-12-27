@@ -1944,7 +1944,7 @@ The rungs, tried in order (`structured_mode="auto"`):
    - Bedrock Converse: `toolConfig={"tools": [{"toolSpec": {"name": S, "inputSchema": {"json": schema}}}], "toolChoice": {"tool": {"name": S}}}`.
 2. `tool_auto`: the same single tool, with automatic tool choice. The system prompt adds "Respond only by calling the tool S."
 3. `json_schema`: OpenAI only. `response_format={"type": "json_schema", "json_schema": {"name": S, "schema": schema, "strict": False}}`. Other dialects skip this rung.
-4. `json_object`: OpenAI `response_format={"type": "json_object"}`. Other dialects get plain text with the instruction "Reply with one JSON object that matches this schema: ...". The first balanced `{...}` is extracted.
+4. `json_object`: every provider gets `response_format={"type": "json_object"}` and the instruction "Reply with one JSON object that matches this schema: ..." exactly once. The first balanced `{...}` is extracted.
 
 Rules:
 

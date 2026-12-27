@@ -486,8 +486,10 @@ class StructuredLLM:
                 request["response_format"] = {"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": False}}
             else:
                 request["response_format"] = {"type": "json_object"}
-                if self.endpoint.provider != "openai":
-                    messages[-1]["content"] += "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
+                if "Reply with one JSON object" not in messages[-1]["content"]:
+                    messages[-1]["content"] += (
+                        "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
+                    )
             if not self.endpoint.reasoning:
                 if self.send_temperature and self.endpoint.temperature is not None:
                     request["temperature"] = self.endpoint.temperature
