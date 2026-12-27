@@ -74,12 +74,25 @@ def _safe_code(value) -> str:
 
 def _diagnostic(value) -> str:
     if isinstance(value, BaseException):
-        reason = getattr(value, "reason", None)
-        suffix = f" ({reason})" if reason else ""
-        return f"{type(value).__name__}{suffix}"[:300]
+        parts = [str(getattr(value, "reason", "") or "")]
+        if isinstance(value, ProviderError):
+            parts.append(value.code)
+            if value.params:
+                parts.append("rejected: " + ", ".join(value.params))
+        detail = "; ".join(part for part in parts if part)
+        label = type(value).__name__
+        return (f"{label} ({detail})" if detail else label)[:300]
     from mem0_adapter import llm_provider
 
     return llm_provider._redact_secrets(str(value))[:300]
+
+
+def _validation_detail(exc: ValidationError) -> str:
+    items = exc.errors(include_url=False, include_context=False)
+    return "; ".join(
+        f"{'.'.join(str(part) for part in item.get('loc') or ())}: {item.get('msg')}"
+        for item in items[:5]
+    )[:600]
 
 
 def _sdk_diagnostic(exc: BaseException) -> str:
@@ -506,7 +519,7 @@ class StructuredLLM:
                     raise
                 if isinstance(exc, ValidationError) and validation_attempts < 1:
                     validation_attempts += 1
-                    messages[-1]["content"] += "\nValidation error: " + _diagnostic(exc)
+                    messages[-1]["content"] += "\nYour previous reply was invalid: " + _validation_detail(exc)
                     continue
                 text = str(exc).lower()
                 if any(word in text for word in ("tool", "tool_choice", "function", "response_format", "json_schema")):
