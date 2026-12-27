@@ -441,3 +441,137 @@ def test_structured_llm_config_capability_error_still_falls_back(make_cfg):
     result, _ = structured.call(Output, system="system", user="user")
     assert result.value == "ok"
     assert [call["rung"] for call in calls] == ["tool_forced", "tool_auto"]
+
+
+def test_c1_rejected_params_and_safe_code_are_allowlisted():
+    from mem0_adapter.dream import llm as dream_llm
+
+    assert dream_llm._rejected_params(
+        "Temperature is deprecated; toolChoice is unsupported; temperatures and my_temperature are ignored"
+    ) == ("temperature", "tool_choice")
+    assert dream_llm._safe_code("ValidationException") == "ValidationException"
+    assert dream_llm._safe_code("not a code") == ""
+    assert dream_llm._safe_code("x" * 65) == ""
+
+
+def test_c1_http_error_carries_safe_code_and_rejected_params(monkeypatch):
+    import urllib.error
+    from mem0_adapter.dream import llm as dream_llm
+
+    class FakeError(urllib.error.HTTPError):
+        def __init__(self):
+            super().__init__("http://127.0.0.1:3030/v1/chat/completions", 400, "bad", {}, None)
+
+        def read(self):
+            return b'{"error":"temperature is deprecated"}'
+
+    monkeypatch.setattr(
+        dream_llm.urllib.request, "urlopen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(FakeError()),
+    )
+    with pytest.raises(dream_llm.ProviderError) as exc:
+        dream_llm._http_json(
+            "http://127.0.0.1:3030/v1/chat/completions", {}, headers={}, timeout=1,
+        )
+    assert exc.value.code == "http-400"
+    assert exc.value.params == ("temperature",)
+
+
+def test_c1_temperature_none_is_not_sent(monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    from mem0_adapter.dream import llm as dream_llm
+
+    sent = {}
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            sent.update(kwargs)
+            return {"output": {"message": {"content": [{"toolUse": {"input": {}}}]}}}
+
+    monkeypatch.setattr(
+        boto3, "Session",
+        lambda **_: types.SimpleNamespace(client=lambda *a, **k: FakeClient()),
+    )
+    dream_llm._bedrock_request(
+        _bedrock_endpoint(temperature=None),
+        {"messages": [{"role": "user", "content": "u"}], "temperature": None},
+    )
+    assert "temperature" not in sent["inferenceConfig"]
+
+
+def test_c1_bedrock_temperature_rejection_drops_once_and_retries(make_cfg, monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    from botocore.exceptions import ClientError
+    from pydantic import BaseModel
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        value: str
+
+    requests = []
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            requests.append(kwargs)
+            if "temperature" in kwargs["inferenceConfig"]:
+                raise ClientError(
+                    {"Error": {
+                        "Code": "ValidationException",
+                        "Message": "`temperature` is deprecated for this model.",
+                    }},
+                    "Converse",
+                )
+            return {"output": {"message": {"content": [{"toolUse": {"input": {"value": "ok"}}}]}}}
+
+    monkeypatch.setattr(
+        boto3, "Session",
+        lambda **_: types.SimpleNamespace(client=lambda *a, **k: FakeClient()),
+    )
+    cfg = _cfg(make_cfg, smart={
+        "provider": "aws_bedrock", "model": "amazon.nova-lite-v1:0",
+        "allow_cloud_egress": True, "temperature": 0.1,
+    })
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg))
+    for _ in range(5):
+        result, _ = structured.call(Output, system="system", user="user")
+        assert result.value == "ok"
+    assert len(requests) == 6
+    assert "temperature" in requests[0]["inferenceConfig"]
+    assert all("temperature" not in request["inferenceConfig"] for request in requests[1:])
+    assert structured.temperature_dropped is True
+
+
+def test_c1_persistent_temperature_rejection_stops_after_retry(make_cfg, monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    from botocore.exceptions import ClientError
+    from pydantic import BaseModel
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        value: str
+
+    requests = []
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            requests.append(kwargs)
+            raise ClientError(
+                {"Error": {
+                    "Code": "ValidationException",
+                    "Message": "temperature is deprecated for this model",
+                }},
+                "Converse",
+            )
+
+    monkeypatch.setattr(
+        boto3, "Session",
+        lambda **_: types.SimpleNamespace(client=lambda *a, **k: FakeClient()),
+    )
+    cfg = _cfg(make_cfg, smart={
+        "provider": "aws_bedrock", "model": "amazon.nova-lite-v1:0",
+        "allow_cloud_egress": True, "temperature": 0.1,
+    })
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg))
+    with pytest.raises(dream_llm.ProviderError):
+        structured.call(Output, system="system", user="user")
+    assert len(requests) == 2

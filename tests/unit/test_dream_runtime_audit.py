@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -1763,6 +1764,81 @@ def test_runner_disables_after_three_consecutive_unavailable_failures(make_cfg):
         )
     assert len(calls) == 6
     assert len([event for event, _ in events if event == "llm_tier_disabled"]) == 1
+
+
+def test_c1_runner_logs_temperature_drop_once_without_partial(make_cfg, monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    from botocore.exceptions import ClientError
+    from mem0_adapter.dream import collector, models, runtime
+
+    requests = []
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            requests.append(kwargs)
+            if "temperature" in kwargs["inferenceConfig"]:
+                raise ClientError(
+                    {"Error": {
+                        "Code": "ValidationException",
+                        "Message": "temperature is deprecated for this model",
+                    }},
+                    "Converse",
+                )
+            return {"output": {"message": {"content": [{"toolUse": {"input": {}}}]}}}
+
+    monkeypatch.setattr(
+        boto3, "Session",
+        lambda **_: types.SimpleNamespace(client=lambda *a, **k: FakeClient()),
+    )
+    cfg = make_cfg(config_json={"llm_smart": {
+        "provider": "aws_bedrock", "model": "amazon.nova-lite-v1:0",
+        "allow_cloud_egress": True, "temperature": 0.1,
+    }, "dream": {"inter_call_delay_ms": 1}})
+    events = []
+    runner = runtime._Runner(
+        cfg, collector.Snapshot(), "run-temperature", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=None, memory_factory=None,
+        log=lambda event, **fields: events.append((event, fields)),
+    )
+    for index in range(5):
+        assert runner.call(
+            "smart", models.OrientationProposal, [{"text": "record"}],
+            "7B", f"unit-{index}", prompt_key="7B.orientation",
+        ) is not None
+    assert len(requests) == 6
+    assert runner.errors == []
+    assert runner.partial is False
+    assert len([event for event, _ in events if event == "llm_temperature_dropped"]) == 1
+
+
+def test_c1_other_rejections_do_not_drop_temperature(make_cfg):
+    from pydantic import BaseModel
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        value: str
+
+    for reason, message in (
+        ("llm-config", "top_p is unsupported"),
+        ("llm-throttled", "temperature is throttled"),
+    ):
+        calls = []
+
+        def sender(endpoint, rung, request, schema):
+            calls.append(request)
+            raise dream_llm.ProviderError(
+                message, reason=reason, params=dream_llm._rejected_params(message),
+            )
+
+        cfg = make_cfg(config_json={"llm_smart": {
+            "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+        }})
+        structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
+        with pytest.raises(dream_llm.ProviderError):
+            structured.call(Output, system="system", user="user")
+        assert len(calls) == 1
+        assert structured.send_temperature is True
+        assert structured.temperature_dropped is False
 
 
 def test_dream_insert_uses_mem0_lemmatized_text(make_cfg, monkeypatch):
