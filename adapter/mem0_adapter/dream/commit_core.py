@@ -17,6 +17,12 @@ from mem0_adapter import ledger as ledger_columns
 from mem0_adapter import locks, payload_ops
 
 
+def _diagnostic(value) -> str:
+    from mem0_adapter.dream import llm
+
+    return llm._diagnostic(value)
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -1154,7 +1160,7 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
 
                     failed_groups: list[list[dict]] = []
                     if write_error is not None:
-                        write_failures.append(str(write_error))
+                        write_failures.append(_diagnostic(write_error))
                         failed_groups = valid_groups
                         aborted_groups.extend(valid_groups)
                         valid_groups = []
@@ -1397,7 +1403,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
 
                     failed_groups = valid_groups if write_error is not None else []
                     if write_error is not None:
-                        write_failures.append(str(write_error))
+                        write_failures.append(_diagnostic(write_error))
                         aborted_groups.extend(valid_groups)
                         valid_groups = []
 

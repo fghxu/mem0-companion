@@ -120,7 +120,19 @@ def _store_proposals(led, run_id: str, proposals: list[dict]) -> None:
     led.con.commit()
 
 
+def _diagnostic(value) -> str:
+    from mem0_adapter.dream import llm
+
+    return llm._diagnostic(value)
+
+
 def _write_log(cfg, event: str, **fields) -> None:
+    from mem0_adapter import llm_provider
+
+    fields = {
+        key: _diagnostic(value) if isinstance(value, str) else value
+        for key, value in fields.items()
+    }
     directory = Path(cfg.shared_dir) / "dream" / "logs"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "dream.jsonl"
@@ -406,9 +418,10 @@ def run(
                         "token_usage": summary["token_usage"], **commit_result,
                     }
             except Exception as exc:
-                _finish_run(led, run_id, "FAILED", {}, str(exc))
-                _write_log(cfg, "run_failed", run_id=run_id, error=str(exc))
-                return {"status": "FAILED", "run_id": run_id, "error": str(exc)}
+                message = _diagnostic(exc)
+                _finish_run(led, run_id, "FAILED", {}, message)
+                _write_log(cfg, "run_failed", run_id=run_id, error=message)
+                return {"status": "FAILED", "run_id": run_id, "error": message}
             finally:
                 if own_ledger:
                     led.close()
