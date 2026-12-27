@@ -170,7 +170,9 @@ def _decay_runner(make_cfg, points, **dream):
 
 def _old_point(memory_id: str, *, encounters: int = 1, decay_factor=None):
     payload = {
-        "user_id": "user", "data": memory_id, "hash": memory_id,
+        "user_id": "test-user",
+        "data": "The service configuration is stored in a durable technical fact with operational details.",
+        "hash": memory_id,
         "created_at": "2025-01-01", "last_seen_at": "2025-01-01",
         "encounter_count": encounters, "categories": [],
     }
@@ -221,6 +223,104 @@ def test_p4_3_decay_cap_is_oldest_first(make_cfg, monkeypatch):
     assert [item["target_memory_id"] for item in runner.proposals] == ["m0", "m1"]
 
 
+def test_p4_3_repeated_plan_and_quantized_progression(make_cfg, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from mem0_adapter.dream import runtime
+
+    current = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(runtime, "datetime", type("DateTime", (datetime,), {
+        "now": classmethod(lambda cls, tz=None: current),
+    }))
+    runner = _decay_runner(make_cfg, {"old": _old_point("old")})
+    runtime._decay(runner)
+    first = runner.proposals[0]["fields"]["decay_factor"]
+    assert first == 0.55
+
+    repeated = _decay_runner(make_cfg, {"old": _old_point("old")})
+    runtime._decay(repeated)
+    assert repeated.proposals[0]["fields"]["decay_factor"] == first
+
+    applied = _decay_runner(make_cfg, {
+        "old": _old_point("old", decay_factor=first),
+    })
+    runtime._decay(applied)
+    assert applied.proposals == []
+
+    current += timedelta(days=120)
+    advanced = _decay_runner(make_cfg, {
+        "old": _old_point("old", decay_factor=first),
+    })
+    runtime._decay(advanced)
+    assert advanced.proposals[0]["fields"]["decay_factor"] == 0.50
+
+
+def test_p4_3_full_plan_keeps_duplicates_within_decay_cap(make_cfg, monkeypatch):
+    from datetime import datetime, timezone
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector, committer, quiescence, resources, runtime, runctl
+
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    monkeypatch.setattr(runtime, "datetime", type("DateTime", (datetime,), {
+        "now": classmethod(lambda cls, tz=None: datetime(2026, 1, 1, tzinfo=timezone.utc)),
+    }))
+    points = {
+        f"old-{index}": _old_point(f"old-{index}")
+        for index in range(500)
+    }
+    for index in range(3):
+        for suffix in ("a", "b"):
+            memory_id = f"duplicate-{index}-{suffix}"
+            point = _old_point(memory_id)
+            point["payload"].update({
+                "data": "The service configuration is stored in a durable technical fact with operational details.",
+                "hash": "same-hash",
+            })
+            points[memory_id] = point
+    snapshot = collector.Snapshot(points=points)
+    from mem0_adapter import payload_ops
+    snapshot.tokens = {
+        memory_id: payload_ops.token(point["payload"])
+        for memory_id, point in points.items()
+    }
+    snapshot.clusters = [[f"duplicate-{index}-a", f"duplicate-{index}-b"] for index in range(3)]
+    snapshot.vectors = {
+        memory_id: [1.0, 0.0] for memory_id in points
+    }
+    for memory_id in points:
+        snapshot.provenance[memory_id] = {
+            "session_id": f"session-{memory_id}", "created_at": "2025-01-01", "updated_at": "2025-01-01",
+        }
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    cfg = make_cfg(config_json={"dream": {
+        "enabled": True, "mode": "plan", "max_decay_mutations_per_run": 500,
+    }})
+    qdrant = FakeQdrantRest()
+    for memory_id, point in points.items():
+        qdrant.add_point(memory_id, point["payload"])
+    result = runctl.run(
+        cfg, force=True, mode="plan", no_llm=True, qdrant=qdrant, collector=Collector,
+    )
+    assert result["status"] == "PLANNED", result
+    decay = [item for item in result["proposals"] if item["stage"] == "8"]
+    duplicates = [item for item in result["proposals"] if item["action_type"] == "DEDUPE"]
+    assert len(decay) <= 500
+    assert len(duplicates) == 3, [(item["target_memory_id"], item["action_type"], item.get("validation")) for item in result["proposals"] if item["action_type"] != "LEDGER_ONLY" or item.get("validation", {}).get("original_status")]
+    assert all(item["validation"]["status"] == "VALIDATED" for item in duplicates)
+    led = ledger.open_ledger(cfg)
+    try:
+        assert led.con.execute("SELECT COUNT(*) FROM dream_proposals").fetchone()[0] == len(result["proposals"])
+    finally:
+        led.close()
+
+
 def test_p4_3_score_only_mutations_use_separate_cap(make_cfg):
     from mem0_adapter.dream import validator
 
@@ -229,7 +329,7 @@ def test_p4_3_score_only_mutations_use_separate_cap(make_cfg):
     }})
     proposals = [
         {"action_type": "LEDGER_ONLY", "fields": {"decay_factor": 0.75},
-         "operations": [{"op_type": "QDRANT_PATCH"}]}
+         "operations": [{"op_type": "QDRANT_PATCH", "fields": {"decay_factor": 0.75}}]}
         for _ in range(3)
     ]
     assert validator.check_blast_radius(

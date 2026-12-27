@@ -510,8 +510,17 @@ def projected_antiborges_ratio(
     ) / active_atomic_chars
 
 
+def _score_only_decay(proposal: dict) -> bool:
+    operations = proposal.get("operations") or []
+    return bool(operations) and all(
+        operation.get("op_type") == "QDRANT_PATCH"
+        and set(operation.get("fields") or {}) == {"decay_factor"}
+        for operation in operations
+    )
+
+
 def check_blast_radius(cfg, proposals: list[dict], *, active_managed_count: int,
-                       total_mutations: int) -> str | None:
+                       total_mutations: int, decay_mutations: int | None = None) -> str | None:
     dream = getattr(cfg, "dream", {}) or {}
     archives = sum(
         1 for proposal in proposals
@@ -521,7 +530,15 @@ def check_blast_radius(cfg, proposals: list[dict], *, active_managed_count: int,
         dream.get("max_archive_fraction", 0.25)
     ):
         return "CIRCUIT_BREAKER_TRIPPED"
-    if total_mutations > int(dream.get("max_mutations_per_run", 50)):
+    if decay_mutations is None:
+        decay_mutations = sum(
+            len(proposal.get("operations") or [])
+            for proposal in proposals if _score_only_decay(proposal)
+        )
+    destructive_mutations = total_mutations - decay_mutations
+    if destructive_mutations > int(dream.get("max_mutations_per_run", 50)):
+        return "CIRCUIT_BREAKER_TRIPPED"
+    if decay_mutations > int(dream.get("max_decay_mutations_per_run", 500)):
         return "CIRCUIT_BREAKER_TRIPPED"
     return None
 
@@ -552,10 +569,13 @@ def validate_batch(cfg, proposals: list[dict], *, snapshot: dict, slices: dict |
         len(p.get("operations") or []) for p in active
         if p.get("action_type") not in ("MEMO", "INDEX_WRITE")
     )
+    decay_mutations = sum(
+        len(p.get("operations") or []) for p in active if _score_only_decay(p)
+    )
     if breaker := check_blast_radius(
         cfg, active,
         active_managed_count=int(snapshot.get("active_managed_count") or 0),
-        total_mutations=mutations,
+        total_mutations=mutations, decay_mutations=decay_mutations,
     ):
         for item in results:
             if item.get("status") == "VALIDATED":

@@ -58,6 +58,7 @@ EXPECTED_DREAM_DEFAULTS = {
     "max_cluster_size": 20,
     "max_clusters_per_run": 25,
     "max_mutations_per_run": 50,
+    "max_decay_mutations_per_run": 500,
     "max_archive_fraction": 0.25,
     "max_dream_to_atomic_char_ratio": 0.65,
     "max_wall_seconds": 600,

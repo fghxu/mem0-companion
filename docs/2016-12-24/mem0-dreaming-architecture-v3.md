@@ -1622,7 +1622,7 @@ Per proposal, in this order. The first failing rule rejects the proposal with `r
 
 Run-level rules:
 
-11. Blast radius. When the active managed corpus has 40 or more memories and the proposed archives exceed `max_archive_fraction` of it, or total mutations exceed `max_mutations_per_run`, the run ends with `CIRCUIT_BREAKER_TRIPPED` before Stage 10.
+11. Blast radius. When the active managed corpus has 40 or more memories and the proposed archives exceed `max_archive_fraction` of it, or destructive mutations exceed `max_mutations_per_run`, the run ends with `CIRCUIT_BREAKER_TRIPPED` before Stage 10. Score-only `decay_factor` patches use the separate `max_decay_mutations_per_run` cap.
 12. Anti-Borges. The projected ratio is `(active artifact chars plus new artifact chars, minus archived artifact chars) divided by active atomic chars`. It must stay at or below `max_dream_to_atomic_char_ratio`, with the absolute allowance of 4000 characters. Excess insert proposals are rejected in order of ascending confidence, then `proposal_id`, until the ratio holds.
 
 ### 9.11 Stage 10: two-phase commit (`dream/committer.py`)

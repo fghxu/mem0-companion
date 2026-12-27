@@ -1169,6 +1169,7 @@ def _decay(run: _Runner) -> None:
     now = datetime.now(timezone.utc)
     cited = {str(row.get("parent_memory_id")) for row in run.snapshot.lineage
              if (run.snapshot.artifacts.get(str(row.get("child_memory_id"))) or {}).get("dream_state") == "active"}
+    candidates = []
     for memory_id, point in run.snapshot.points.items():
         if not _managed_atomic(point) or memory_id in run.snapshot.in_flight_ids:
             continue
@@ -1177,7 +1178,7 @@ def _decay(run: _Runner) -> None:
         if isinstance(categories, str):
             categories = [categories]
         if (_asserted(point) or "decisions_and_constraints" in categories or "personal_profile" in categories
-                or int(meta.get("encounter_count") or 1) >= 2 or memory_id in cited or run.snapshot.access_counts.get(memory_id, 0)):
+                or int(meta.get("encounter_count") or 1) == 2 or memory_id in cited or run.snapshot.access_counts.get(memory_id, 0)):
             continue
         last = meta.get("last_seen_at") or meta.get("session_start") or meta.get("created_at")
         parsed = _parse_time(last)
@@ -1193,10 +1194,11 @@ def _decay(run: _Runner) -> None:
             elif age >= float(dream.get("derivable_decay_days", 14)):
                 fields = {"decay_factor": 0.5}
         elif age >= float(dream.get("decay_after_days", 90)):
-            if encounters >= 3:
-                fields = {"decay_factor": min(1.0, max(float(dream.get("decay_floor", 0.40)), age / 2))}
-            elif encounters == 1:
-                fields = {"decay_factor": max(float(dream.get("decay_floor", 0.40)), (1 + age / 90) ** -0.35)}
+            effective_age = age / 2 if encounters >= 3 else age
+            fields = {"decay_factor": max(
+                float(dream.get("decay_floor", 0.40)),
+                (1 + effective_age / 90) ** -0.35,
+            )}
             if (
                 encounters == 1
                 and age >= float(dream.get("stale_archive_days", 180))
@@ -1204,9 +1206,24 @@ def _decay(run: _Runner) -> None:
             ):
                 fields = {"archived": True, "dream_state": "archived"}
         if fields:
-            action = "ARCHIVE" if fields.get("archived") else "LEDGER_ONLY"
-            run.add(action, stage="8", target=memory_id, fields=fields,
-                    operations=[_patch(memory_id, fields, run.snapshot, {})])
+            candidates.append((parsed, str(memory_id), point, fields))
+
+    floor = float(dream.get("decay_floor", 0.40))
+    decay_cap = int(dream.get("max_decay_mutations_per_run", 500))
+    score_only_count = 0
+    for parsed, memory_id, point, fields in sorted(candidates, key=lambda item: (item[0], item[1])):
+        if "decay_factor" in fields:
+            current = float(_meta(point).get("decay_factor") or 1.0)
+            quantized = max(floor, round(fields["decay_factor"] / 0.05) * 0.05)
+            fields = {"decay_factor": round(quantized, 2)}
+            if abs(current - fields["decay_factor"]) < 0.05 - 1e-9:
+                continue
+            if score_only_count >= decay_cap:
+                continue
+            score_only_count += 1
+        action = "ARCHIVE" if fields.get("archived") else "LEDGER_ONLY"
+        run.add(action, stage="8", target=memory_id, fields=fields,
+                operations=[_patch(memory_id, fields, run.snapshot, {})])
 
 
 def _wiki(run: _Runner) -> None:
