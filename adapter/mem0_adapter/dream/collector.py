@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,9 @@ from mem0_adapter import federation, payload_ops
 @dataclass
 class Snapshot:
     points: dict[str, dict] = field(default_factory=dict)
-    vectors: dict[str, list[float]] = field(default_factory=dict)
+    vectors: dict[str, Any] = field(default_factory=dict)
+    vector_matrix: Any = field(default=None, repr=False)
+    encounters_by_memory: dict[str, list[dict]] = field(default_factory=dict)
     provenance: dict[str, dict] = field(default_factory=dict)
     states: dict[str, dict] = field(default_factory=dict)
     artifacts: dict[str, dict] = field(default_factory=dict)
@@ -66,7 +69,11 @@ class Snapshot:
 
     def as_dict(self) -> dict:
         points = {
-            memory_id: {**point, "provenance": self.provenance.get(memory_id) or {}}
+            memory_id: {
+                key: value for key, value in {
+                    **point, "provenance": self.provenance.get(memory_id) or {}
+                }.items() if key != "vector"
+            }
             for memory_id, point in self.points.items()
         }
         return {
@@ -311,15 +318,81 @@ def _vector(point: dict) -> list[float] | None:
         return None
 
 
-def _cosine(left: list[float], right: list[float]) -> float:
-    if not left or not right or len(left) != len(right):
+def _cosine(left, right) -> float:
+    if left is None or right is None or len(left) == 0 or len(right) == 0 or len(left) != len(right):
         return 0.0
     dot = sum(a * b for a, b in zip(left, right))
     left_norm = math.sqrt(sum(value * value for value in left))
     right_norm = math.sqrt(sum(value * value for value in right))
     if not left_norm or not right_norm:
         return 0.0
-    return dot / (left_norm * right_norm)
+    return float(dot / (left_norm * right_norm))
+
+
+class Stage1TimeoutError(RuntimeError):
+    pass
+
+
+def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None, matrix=None):
+    order = list(order)
+    try:
+        import numpy as np
+    except ImportError:
+        if on_numpy_missing is not None:
+            on_numpy_missing()
+        pairs_since_check = 0
+        for i, left in enumerate(order):
+            if on_timeout is not None:
+                on_timeout()
+            for j in range(i + 1, len(order)):
+                pairs_since_check += 1
+                if on_timeout is not None and pairs_since_check % 256 == 0:
+                    on_timeout()
+                if _cosine(vectors[left], vectors[order[j]]) >= threshold:
+                    yield i, j
+        return
+
+    if not order:
+        return
+    if matrix is None:
+        dimension = len(vectors[order[0]])
+        matrix = np.zeros((len(order), dimension), dtype=np.float32)
+        valid = np.zeros(len(order), dtype=bool)
+        for index, memory_id in enumerate(order):
+            value = vectors[memory_id]
+            try:
+                row = np.asarray(value, dtype=np.float32)
+            except (TypeError, ValueError):
+                continue
+            if row.ndim != 1 or len(row) != dimension or not np.isfinite(row).all():
+                continue
+            norm = np.linalg.norm(row)
+            if norm > 0:
+                matrix[index] = row / norm
+                valid[index] = True
+    else:
+        valid = np.linalg.norm(matrix, axis=1) > 0
+    for start in range(0, len(order), 1024):
+        if on_timeout is not None:
+            on_timeout()
+        stop = min(start + 1024, len(order))
+        block = matrix[start:stop]
+        remaining = matrix[start:]
+        sims = block @ remaining.T
+        valid_block = valid[start:stop, None]
+        valid_remaining = valid[start:][None, :]
+        sims = np.where(valid_block & valid_remaining, sims, 0.0)
+        rows, columns = np.nonzero(sims >= threshold - 1e-4)
+        for row, column in zip(rows, columns):
+            i, j = start + int(row), start + int(column)
+            if j <= i:
+                continue
+            similarity = float(sims[row, column])
+            if abs(similarity - threshold) <= 1e-4 and _cosine(
+                vectors[order[i]], vectors[order[j]]
+            ) < threshold:
+                continue
+            yield i, j
 
 
 def cluster_key(cfg, *, pipeline_version: str, prompt_version: str,
@@ -343,11 +416,34 @@ def cluster_key(cfg, *, pipeline_version: str, prompt_version: str,
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None) -> list[list[str]]:
+def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, started_at=None) -> list[list[str]]:
     dream = getattr(cfg, "dream", {}) or {}
     tight = float(dream.get("tight_cosine_threshold", 0.88))
     theme = float(dream.get("theme_cosine_threshold", 0.80))
     max_clusters = int(dream.get("max_clusters_per_run", 25))
+    started_at = time.monotonic() if started_at is None else started_at
+
+    def check_timeout() -> None:
+        if time.monotonic() - started_at > float(dream.get("max_wall_seconds", 600)):
+            raise Stage1TimeoutError()
+
+    numpy_missing_logged = False
+
+    def numpy_missing() -> None:
+        nonlocal numpy_missing_logged
+        if numpy_missing_logged:
+            return
+        numpy_missing_logged = True
+        from mem0_adapter.dream import runctl
+
+        runctl._write_log(cfg, "dream_numpy_missing")
+
+    encounters_by_memory = getattr(snapshot, "encounters_by_memory", None)
+    if encounters_by_memory is None:
+        encounters_by_memory = {}
+        for row in snapshot.encounters:
+            encounters_by_memory.setdefault(str(row.get("memory_id") or ""), []).append(row)
+        snapshot.encounters_by_memory = encounters_by_memory
     if limit_clusters is not None:
         if isinstance(limit_clusters, bool) or not isinstance(limit_clusters, int) or limit_clusters < 1:
             raise ValueError("limit_clusters must be a positive integer")
@@ -374,29 +470,34 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None) -> l
         if left_root != right_root:
             parent[right_root] = left_root
 
-    for index, left in enumerate(eligible):
-        for right in eligible[index + 1:]:
-            if _cosine(snapshot.vectors[left], snapshot.vectors[right]) >= tight:
-                union(left, right)
+    matrix = getattr(snapshot, "vector_matrix", None)
+    for i, j in _edges(
+        snapshot.vectors, eligible, tight,
+        on_numpy_missing=numpy_missing, on_timeout=check_timeout, matrix=matrix,
+    ):
+        union(eligible[i], eligible[j])
     groups: dict[str, list[str]] = {}
     for memory_id in eligible:
         groups.setdefault(find(memory_id), []).append(memory_id)
     clusters = [sorted(group) for group in groups.values() if len(group) >= 2]
-    for index, left in enumerate(eligible):
-        for right in eligible[index + 1:]:
-            if find(left) == find(right):
-                continue
-            left_payload = snapshot.points[left].get("payload") or snapshot.points[left]
-            right_payload = snapshot.points[right].get("payload") or snapshot.points[right]
-            same_project = (
-                left_payload.get("project_id") and left_payload.get("project_id") == right_payload.get("project_id")
-                and left_payload.get("categories") == right_payload.get("categories")
-            )
-            if _cosine(snapshot.vectors[left], snapshot.vectors[right]) >= theme - (0.05 if same_project else 0):
-                left_session = str((snapshot.provenance.get(left) or {}).get("session_id") or "")
-                right_session = str((snapshot.provenance.get(right) or {}).get("session_id") or "")
-                if left_session != right_session:
-                    clusters.append(sorted([left, right]))
+    for i, j in _edges(
+        snapshot.vectors, eligible, min(theme - 0.05, tight),
+        on_numpy_missing=numpy_missing, on_timeout=check_timeout, matrix=matrix,
+    ):
+        left, right = eligible[i], eligible[j]
+        if find(left) == find(right):
+            continue
+        left_payload = snapshot.points[left].get("payload") or snapshot.points[left]
+        right_payload = snapshot.points[right].get("payload") or snapshot.points[right]
+        same_project = (
+            left_payload.get("project_id") and left_payload.get("project_id") == right_payload.get("project_id")
+            and left_payload.get("categories") == right_payload.get("categories")
+        )
+        if _cosine(snapshot.vectors[left], snapshot.vectors[right]) >= theme - (0.05 if same_project else 0):
+            left_session = str((snapshot.provenance.get(left) or {}).get("session_id") or "")
+            right_session = str((snapshot.provenance.get(right) or {}).get("session_id") or "")
+            if left_session != right_session:
+                clusters.append(sorted([left, right]))
     clusters.sort(key=lambda group: max(
         str((snapshot.provenance.get(memory_id) or {}).get("updated_at") or "")
         for memory_id in group
@@ -412,8 +513,7 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None) -> l
                 (snapshot.provenance.get(memory_id) or {}).get("created_at"),
                 (snapshot.provenance.get(memory_id) or {}).get("updated_at"),
                 (snapshot.states.get(memory_id) or {}).get("updated_at"),
-                *(row.get("seen_at") for row in snapshot.encounters
-                  if str(row.get("memory_id")) == memory_id),
+                *(row.get("seen_at") for row in encounters_by_memory.get(memory_id, [])),
             ]
             seed_at = min((value for value in timestamps if value), default=None)
             if seed_at:
@@ -446,7 +546,7 @@ def _point_for_cache(snapshot: Snapshot, memory_id: str) -> dict:
 def collect(
     cfg, *, qdrant=None, led=None, registries: Iterable | None = None,
     run_started_at: str | None = None, with_vector: bool = True,
-    plan_cache: bool = False, limit_clusters: int | None = None,
+    plan_cache: bool = False, limit_clusters: int | None = None, started_at=None,
 ) -> Snapshot:
     """Build a Stage 1 snapshot using only SQLite timestamps for seed selection."""
     from mem0_adapter import ledger as ledger_mod
@@ -545,6 +645,27 @@ def collect(
                     snapshot.in_flight_ids.add(memory_id)
         snapshot.lineage = lineage
         snapshot.encounters = encounters
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        if np is not None and snapshot.vectors:
+            dimension = len(next(iter(snapshot.vectors.values())))
+            matrix = np.zeros((len(snapshot.vectors), dimension), dtype=np.float32)
+            for index, (memory_id, value) in enumerate(snapshot.vectors.items()):
+                try:
+                    row = np.asarray(value, dtype=np.float32)
+                except (TypeError, ValueError):
+                    continue
+                if row.ndim != 1 or len(row) != dimension or not np.isfinite(row).all():
+                    continue
+                norm = np.linalg.norm(row)
+                if norm > 0:
+                    matrix[index] = row / norm
+            snapshot.vector_matrix = matrix
+        snapshot.encounters_by_memory = {}
+        for row in encounters:
+            snapshot.encounters_by_memory.setdefault(str(row.get("memory_id") or ""), []).append(row)
         snapshot.access_counts = _access_counts(
             cfg, now - __import__("datetime").timedelta(days=int((getattr(cfg, "dream", {}) or {}).get("decay_after_days", 90)))
         )
@@ -559,7 +680,7 @@ def collect(
             timestamps = [
                 provenance.get("created_at"), provenance.get("updated_at"),
                 (state or {}).get("updated_at"),
-                *(row.get("seen_at") for row in encounters if str(row.get("memory_id")) == memory_id),
+                *(row.get("seen_at") for row in snapshot.encounters_by_memory.get(memory_id, [])),
             ]
             seed_at = max((value for value in timestamps if value), default=None)
             if memory_id in snapshot.in_flight_ids and seed_at:
@@ -604,7 +725,9 @@ def collect(
             for deferred_at, _ in candidates[limit:]:
                 if deferred_at:
                     snapshot.deferred_min_at = min(snapshot.deferred_min_at or deferred_at, deferred_at)
-        snapshot.clusters = _cluster(snapshot, cfg, limit_clusters=limit_clusters)
+        snapshot.clusters = _cluster(
+            snapshot, cfg, limit_clusters=limit_clusters, started_at=started_at,
+        )
         selected_ids = {
             memory_id for cluster in snapshot.clusters for memory_id in cluster
         }

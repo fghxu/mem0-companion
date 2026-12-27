@@ -136,6 +136,8 @@ def test_p4_2_deferral_uses_encounter_index(make_cfg):
         "c": [0.0, 1.0], "d": [0.0, 1.0],
     })
     snapshot.encounters = NoIteration()
+    for memory_id in snapshot.provenance:
+        snapshot.provenance[memory_id] = {}
     snapshot.encounters_by_memory = {
         "c": [{"memory_id": "c", "seen_at": "2026-01-02"}],
         "d": [{"memory_id": "d", "seen_at": "2026-01-03"}],

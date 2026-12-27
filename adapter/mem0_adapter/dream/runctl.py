@@ -394,7 +394,7 @@ def run(
                     pipeline_started = time.monotonic()
                     collect_options = {
                         "qdrant": qdrant, "led": led, "run_started_at": started_at,
-                        "with_vector": not orient_only,
+                        "with_vector": not orient_only, "started_at": pipeline_started,
                     }
                     if mode == "plan" and not orient_only:
                         collect_options["plan_cache"] = True
@@ -500,6 +500,13 @@ def run(
                         "errors": summary["errors"], "llm_calls": summary["llm_calls"],
                         "token_usage": summary["token_usage"], **commit_result,
                     }
+            except collector_mod.Stage1TimeoutError:
+                _finish_run(led, run_id, "FAILED", {}, "stage1-timeout")
+                _write_log(cfg, "run_failed", run_id=run_id, error="stage1-timeout")
+                return {
+                    "status": "FAILED", "run_id": run_id, "error": "stage1-timeout",
+                    "errors": [{"error": "stage1-timeout"}], "llm_calls": 0, "token_usage": {},
+                }
             except Exception as exc:
                 message = _diagnostic(exc)
                 failure_summary = locals().get("summary") or {}
