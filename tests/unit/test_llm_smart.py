@@ -250,7 +250,7 @@ def test_structured_llm_does_not_retry_sdk_validation_error(make_cfg):
 
     def sender(endpoint, rung, request, schema):
         calls.append(request)
-        raise ParamValidationError(f"invalid request containing {marker}")
+        raise ParamValidationError(f"invalid tool_choice request containing {marker}")
 
     cfg = _cfg(make_cfg, smart={"provider": "openai", "base_url": "http://127.0.0.1:3030/v1"})
     structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)

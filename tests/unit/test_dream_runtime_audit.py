@@ -1418,7 +1418,7 @@ def test_runner_disables_auth_tier_and_sanitizes_errors(make_cfg):
     from mem0_adapter import llm_provider
     from mem0_adapter.dream import models
 
-    marker = "sk-private-memory-marker-123456"
+    marker = "private-memory-marker"
     secret = "api_key=super-secret-value"
     calls = []
     events = []
@@ -1449,7 +1449,7 @@ def test_run_partial_summary_contains_sanitized_errors(make_cfg, monkeypatch):
     from mem0_adapter import ledger, llm_provider
     from mem0_adapter.dream import collector, models, runctl, resources, quiescence, committer
 
-    marker = "sk-private-summary-marker-123456"
+    marker = "private-summary-marker"
     cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
     monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
     monkeypatch.setattr(resources, "check", lambda _: None)
@@ -1489,7 +1489,7 @@ def test_run_partial_summary_contains_sanitized_errors(make_cfg, monkeypatch):
 def test_runner_sanitizes_arbitrary_exception_text(make_cfg):
     from mem0_adapter.dream import models
 
-    marker = "sk-private-arbitrary-marker-123456"
+    marker = "private-arbitrary-marker"
     events = []
 
     class Client:
@@ -1510,7 +1510,7 @@ def test_runner_sanitizes_arbitrary_exception_text(make_cfg):
 def test_run_failure_log_is_sanitized(make_cfg, monkeypatch):
     from mem0_adapter.dream import runctl, resources, quiescence, committer
 
-    marker = "sk-private-run-failure-marker-123456"
+    marker = "private-run-failure-marker"
     cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
     monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
     monkeypatch.setattr(resources, "check", lambda _: None)
