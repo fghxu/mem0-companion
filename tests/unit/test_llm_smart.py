@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -182,3 +183,77 @@ def test_token_budget_stops_calls_at_ninety_percent(make_cfg):
     assert budget.allow(359) is True
     budget.charge("fast", input_chars=360, output_chars=0)
     assert budget.allow(4) is False
+
+
+def _bedrock_endpoint(**overrides):
+    values = {
+        "tier": "smart", "provider": "aws_bedrock", "base_url": "",
+        "model": "amazon.nova-lite-v1:0", "key": "", "timeout_s": 1.0,
+        "max_retries": 0, "max_tokens": 128, "temperature": 0.1,
+        "reasoning": False, "aws_region": "us-east-1", "aws_profile": "",
+        "structured_mode": "auto",
+    }
+    values.update(overrides)
+    from mem0_adapter.dream.llm import Endpoint
+
+    return Endpoint(**values)
+
+
+def test_bedrock_request_matches_converse_service_model(monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    botocore_session = pytest.importorskip("botocore.session")
+    from botocore.validate import ParamValidator
+    from mem0_adapter.dream import llm as dream_llm
+
+    sent = {}
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            sent.update(kwargs)
+            return {"output": {"message": {"content": [{"toolUse": {"input": {}}}]}}}
+
+    monkeypatch.setattr(
+        boto3, "Session",
+        lambda **_: types.SimpleNamespace(client=lambda *a, **k: FakeClient()),
+    )
+    request = {
+        "messages": [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+        ],
+        "tools": [{"name": "T", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "tool", "name": "T"},
+        "temperature": 0.1,
+    }
+    dream_llm._bedrock_request(_bedrock_endpoint(), request)
+    shape = (
+        botocore_session.get_session().get_service_model("bedrock-runtime")
+        .operation_model("Converse").input_shape
+    )
+    report = ParamValidator().validate(sent, shape)
+    assert not report.has_errors(), report.generate_report()
+    assert sent["inferenceConfig"]["temperature"] == 0.1
+
+
+def test_bedrock_request_preserves_content_blocks_and_omits_reasoning_temperature(monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    from mem0_adapter.dream import llm as dream_llm
+
+    sent = {}
+
+    class FakeClient:
+        def converse(self, **kwargs):
+            sent.update(kwargs)
+            return {"output": {"message": {"content": [{"toolUse": {"input": {}}}]}}}
+
+    monkeypatch.setattr(
+        boto3, "Session",
+        lambda **_: types.SimpleNamespace(client=lambda *a, **k: FakeClient()),
+    )
+    blocks = [{"text": "already structured"}]
+    dream_llm._bedrock_request(
+        _bedrock_endpoint(reasoning=True),
+        {"messages": [{"role": "user", "content": blocks}]},
+    )
+    assert sent["messages"] == [{"role": "user", "content": blocks}]
+    assert "temperature" not in sent["inferenceConfig"]
