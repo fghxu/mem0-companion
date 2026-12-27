@@ -4,19 +4,25 @@
 
 - Date: 2026-12-26.
 - Baseline: branch `feature/dreaming-phase-1a` at `550613e` (the common code).
-- Origin: the common code was merged into a local repository and run against AWS Bedrock and a real Qdrant stack. The merge found bugs that no test caught. This document is the reviewed and corrected fix list for the common code. It is self-contained, because the merge notes live only in the local repository.
-- Authority: [the spec](./memory-dreaming-smart-runtime-recall-spec.md) wins over [the design](./mem0-dreaming-architecture-v3.md). This patch overrides neither unless it says so.
+- Origin: the common code was merged into a local repository and run against AWS Bedrock and a 
+	real Qdrant stack. The merge found bugs that no test caught. This document is the reviewed 
+	and corrected fix list for the common code. It is self-contained, because the merge notes 
+	live only in the local repository.
+- Authority: [the spec](./memory-dreaming-smart-runtime-recall-spec.md) wins over 
+	[the design](./mem0-dreaming-architecture-v3.md). This patch overrides neither unless it 
+	says so.
 - Reader: the coding agent. Read the whole document before starting.
 
 ### 1.1 Working rules
 
 1. Stay on `feature/dreaming-phase-1a`. Never modify `adapter/core/` or a requirements file.
-2. TDD per fix: a RED commit `test(fix-B<n>): ...`, then a GREEN commit `fix(B<n>): ...`. Never weaken an existing test.
-3. After each fix, run all three suites. Deselect the vendoring test, because it re-syncs `adapter/core` from the upstream checkout:
+2. TDD per fix: a RED commit `test(fix-B<n>): ...`, then a GREEN commit `fix(B<n>): ...`. 
+	Never weaken an existing test.
+3. After each fix, run all three suites. Deselect the vendoring test, because it re-syncs 
+	`adapter/core` from the upstream checkout:
 
 ```powershell
-python -m pytest tests\unit -q --deselect
-tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once
+python -m pytest tests\unit -q --deselect tests/unit/test_vendoring.py::test_ven_02_patch_block_appended_exactly_once
 python -m pytest tests\smoke -q
 python -m pytest tests\perf\test_orientation_latency.py -q
 ```
@@ -26,34 +32,65 @@ python -m pytest tests\perf\test_orientation_latency.py -q
 6. Append each fix to `docs/2016-12-24/dreaming-implementation-log.md`.
 ## 2. Review Of The Merge Analysis
 
-The merge agent reported four bugs, three smaller fixes and six open observations. Every claim was re-checked against `550613e`. Bugs 1, 3 and 4 were reproduced on the common code with offline scripts (botocore's own request validator, direct function calls, and `recall.score_and_rank`). No network or Qdrant was needed. The core of B-1 to B-4 was then prototyped in a scratch checkout. The Dream, LLM, commit and lineage unit tests pass with that prototype once three test doubles are adapted (named in B-3). The prototype is not part of this document; the specs below are what to implement.
+The merge agent reported four bugs, three smaller fixes and six open observations. Every claim 
+was re-checked against `550613e`. Bugs 1, 3 and 4 were reproduced on the common code with
+
+offline scripts (botocore's own request validator, direct function calls, and 
+`recall.score_and_rank`). No network or Qdrant was needed. The core of B-1 to B-4 was then 
+prototyped in a scratch checkout. The Dream, LLM, commit and lineage unit tests pass with that 
+prototype once three test doubles are adapted (named in B-3). The prototype is not part of 
+this document; the specs below are what to implement.
 
 ### 2.1 The four bugs
 
-1. Bug 1, Bedrock message format. Confirmed. botocore rejects the request that `_bedrock_request` builds (`messages[0].content` must be a list). Fix: B-1.
-2. Bug 3, swapped unpacking in `_proposal_cluster_keys`. Confirmed, and wider than reported. Almost every proposal type (verification, correction, synthesis, procedure, category, orientation) is added without a `cluster_key`. Any run that finds at least one cluster therefore raises `TypeError`, after the LLM stages already ran. The only existing test calls `_cache_statuses(snapshot, [])` with an empty proposal list, which never reaches the loop. Fix: B-2.
-3. Bug 4, missing BM25 vector. Confirmed, but the root cause is a spec deviation. DRM-3.5 says Dream points MUST be written with Mem0's `vector_store.insert`. The code writes a REST `client.upsert` with a dense vector only. The merge agent's local fix (a `point_vector` helper) is not accepted as written: it keeps the deviation, reads the private members `_has_bm25_slot` and `_encode_bm25`, and silently falls back to dense only if mem0 renames them. Fix: B-3. The impact is real: with equal semantic scores, a dense-only Dream point scores 0.40 against 0.85 for a normal memory, so Dream artifacts rank low in the searches they exist to improve.
-4. Bug 2, bearer token variable ignored. Not a common-code bug. `aws_bearer_token_env` and `_configure_bedrock_auth` exist only in the local repository. No change is needed for it. The general lesson (Dream built its own Bedrock client and skipped shared setup) is B-6.
+1. Bug 1, Bedrock message format. Confirmed. botocore rejects the request that 
+	`_bedrock_request` builds (`messages[0].content` must be a list). Fix: B-1.
+2. Bug 3, swapped unpacking in `_proposal_cluster_keys`. Confirmed, and wider than reported. 
+	Almost every proposal type (verification, correction, synthesis, procedure, category, 
+	orientation) is added without a `cluster_key`. Any run that finds at least one cluster 
+	therefore raises `TypeError`, after the LLM stages already ran. The only existing test calls 
+	`_cache_statuses(snapshot, [])` with an empty proposal list, which never reaches the loop. 
+	Fix: B-2.
+3. Bug 4, missing BM25 vector. Confirmed, but the root cause is a spec deviation. DRM-3.5 says 
+	Dream points MUST be written with Mem0's `vector_store.insert`. The code writes a REST 
+	`client.upsert` with a dense vector only. The merge agent's local fix (a `point_vector` 
+	helper) is not accepted as written: it keeps the deviation, reads the private members 
+	`_has_bm25_slot` and `_encode_bm25`, and silently falls back to dense only if mem0 renames 
+	them. Fix: B-3. The impact is real: with equal semantic scores, a dense-only Dream point 
+	scores 0.40 against 0.85 for a normal memory, so Dream artifacts rank low in the searches they exist to improve.
+4. Bug 2, bearer token variable ignored. Not a common-code bug. `aws_bearer_token_env` and 
+	`_configure_bedrock_auth` exist only in the local repository. No change is needed for it. 
+	The general lesson (Dream built its own Bedrock client and skipped shared setup) is B-6.
 ### 2.2 The smaller fixes
 
-1. `Searcher.warm()` returning the embedding size: local only. The common `warm()` is declared `-> None`. No change.
-2. `test_s712_dedupe_merge_survivor_keeps_both_ranges`: confirmed failing on the common code. It is the only smoke failure. The stub config lacks `reinforce` and `shared_dir`, which `dedupe.run_post_pass` now reads. Fix: B-7.
-3. Live tests could not start: they configure the `ollama` provider, whose package is not in the stack venv. A failed fixture setup also left scratch collections behind, because the collection is created before the failure and the fixture has no cleanup for it. Fix: B-7.
+1. `Searcher.warm()` returning the embedding size: local only. The common `warm()` is 
+	declared `-> None`. No change.
+2. `test_s712_dedupe_merge_survivor_keeps_both_ranges`: confirmed failing on the common code. 
+	It is the only smoke failure. The stub config lacks `reinforce` and `shared_dir`, which 
+	`dedupe.run_post_pass` now reads. Fix: B-7.
+3. Live tests could not start: they configure the `ollama` provider, whose package is not in 
+	the stack venv. A failed fixture setup also left scratch collections behind, because the 
+	collection is created before the failure and the fixture has no cleanup for it. Fix: B-7.
 
 ### 2.3 The six observations that were not fixed
 
 1. Temperature is not sent to Bedrock: confirmed, low severity. Included in B-1.
 2. Fallback decided by keywords in the exception text: confirmed. B-4.
-3. SDK errors treated as bad model output: confirmed, and worse than reported. The repair retry appends the whole error text to the prompt, and botocore puts the offending request values (the prompt) into that text. This was reproduced. B-4.
+3. SDK errors treated as bad model output: confirmed, and worse than reported. The repair 
+	retry appends the whole error text to the prompt, and botocore puts the offending request 
+	values (the prompt) into that text. This was reproduced. B-4.
 4. Memory text reaches the log and the run summary: confirmed. B-4.
-5. Authentication errors do not fail fast: confirmed, and it is a spec deviation (design Section 10.3 item 9 and Section 14 item 4). B-4.
+5. Authentication errors do not fail fast: confirmed, and it is a spec deviation (design 
+	Section 10.3 item 9 and Section 14 item 4). B-4.
 6. The apply result omits errors: confirmed, low severity. B-5.
 
 ### 2.4 Findings the merge agent did not report
 
 1. The DRM-3.5 deviation behind Bug 4 (above).
-2. `runtime._insert` stores raw text in `text_lemmatized`. Design Section 5.4 item 3 requires Mem0's own lemmatizer when it is available. Fix: B-3.
-3. The common live test wraps the embedder so that the test adds the sparse vector. This hid Bug 4. Fix: B-3 and B-7.
+2. `runtime._insert` stores raw text in `text_lemmatized`. Design Section 5.4 item 3 requires 
+	Mem0's own lemmatizer when it is available. Fix: B-3.
+3. The common live test wraps the embedder so that the test adds the sparse vector. This hid 
+	Bug 4. Fix: B-3 and B-7.
 4. Bedrock exceptions are never mapped to `LLMProviderError` reasons. Fix: B-4.
 ## 3. Fix Order
 
@@ -66,11 +103,15 @@ The merge agent reported four bugs, three smaller fixes and six open observation
 ### 4.1 B-1: Bedrock Converse request (P0)
 
 - Location: `adapter/mem0_adapter/dream/llm.py`, `_bedrock_request`.
-- Problem: OpenAI-style messages (string `content`) are passed to `client.converse()` unchanged. Converse needs a list of content blocks. Every Dream call on `aws_bedrock` fails with a parameter validation error, so every LLM stage yields nothing. `inferenceConfig` also drops the configured `temperature`.
+- Problem: OpenAI-style messages (string `content`) are passed to `client.converse()` 
+	unchanged. Converse needs a list of content blocks. Every Dream call on `aws_bedrock` fails 
+	with a parameter validation error, so every LLM stage yields nothing. `inferenceConfig` also 
+	drops the configured `temperature`.
 
 Required change:
 
-1. Add this helper and use it for `messages`. It passes through content that is already a list of blocks, so a future caller is not corrupted:
+1. Add this helper and use it for `messages`. It passes through content that is already a list 
+	of blocks, so a future caller is not corrupted:
 
 ```python
 def _converse_messages(messages: list[dict]) -> list[dict]:
@@ -84,8 +125,8 @@ def _converse_messages(messages: list[dict]) -> list[dict]:
         out.append({"role": message["role"], "content": blocks})
     return out
 ```
-2. Add `temperature` to `inferenceConfig` when `request.get("temperature")` is not None. The
-   caller already omits it for reasoning endpoints.
+2. Add `temperature` to `inferenceConfig` when `request.get("temperature") is not None`. The
+	caller already omits it for reasoning endpoints.
 
 Tests (`tests/unit/test_llm_smart.py`):
 
@@ -146,7 +187,7 @@ Tests (`tests/unit/test_dream_runtime_audit.py`):
 2. `_cache_statuses` with `applied_ids` (the post-commit caller) marks only clusters of applied
    proposals `PROCESSED`, and the other evaluated clusters `CLEAN`.
 3. Pipeline guard, the real regression test. `runctl.run` accepts `collector=` and `pipeline=`
-   seams. Call `runctl.run(cfg, force=True, mode="plan", qdrant=FakeQdrantRest()`,
+   seams. Call `runctl.run(cfg, force=True, mode="plan", qdrant=FakeQdrantRest(),
    collector=..., pipeline=...)` where the collector returns a `Snapshot` with
    `cluster_keys={("a", "b"): "k1"}`, `clusters=[["a", "b"]]` and
    `evaluated_clusters=[["a", "b"]]`, and the pipeline returns one `ORIENTATION` proposal with
