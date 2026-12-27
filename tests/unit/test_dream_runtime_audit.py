@@ -1620,6 +1620,27 @@ def test_apply_early_return_includes_diagnostics(make_cfg, monkeypatch):
     assert result["token_usage"] == {"input": 3}
 
 
+@pytest.mark.parametrize("resource_error,busy,status", [
+    ("low-memory", None, "DEFERRED_RESOURCE"),
+    (None, "busy", "DEFERRED_BUSY"),
+])
+def test_initial_deferral_includes_empty_apply_diagnostics(
+    make_cfg, monkeypatch, resource_error, busy, status,
+):
+    from mem0_adapter.dream import runctl, resources, quiescence
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: resource_error)
+    monkeypatch.setattr(quiescence, "check", lambda *args: busy)
+
+    result = runctl.run(cfg, force=True, mode="apply", qdrant=FakeQdrantRest())
+    assert result["status"] == status
+    assert result["errors"] == []
+    assert result["llm_calls"] == 0
+    assert result["token_usage"] == {}
+
+
 def test_runner_disables_unreachable_tier_immediately(make_cfg):
     from mem0_adapter import llm_provider
     from mem0_adapter.dream import models
@@ -1648,6 +1669,21 @@ def test_write_log_redacts_string_fields(make_cfg):
     marker = "sk-private-log-marker-123456"
     cfg = make_cfg()
     runctl._write_log(cfg, "test_event", error=f"{marker} api_key=super-secret-value")
+    persisted = (Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl").read_text(encoding="utf-8")
+    assert marker not in persisted
+    assert "super-secret-value" not in persisted
+
+
+def test_write_log_redacts_nested_fields(make_cfg):
+    from mem0_adapter.dream import runctl
+
+    marker = "sk-private-nested-marker-123456"
+    cfg = make_cfg()
+    runctl._write_log(
+        cfg, "test_event",
+        details={"error": f"{marker} api_key=super-secret-value"},
+        items=[f"{marker} api_key=super-secret-value"],
+    )
     persisted = (Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl").read_text(encoding="utf-8")
     assert marker not in persisted
     assert "super-secret-value" not in persisted
