@@ -1,6 +1,7 @@
 """PATCH-DREAM-004 recovery artifact regressions."""
 from __future__ import annotations
 
+import json
 import sys
 import urllib.error
 from pathlib import Path
@@ -259,6 +260,36 @@ def test_p4_8_dry_run_reports_restore_and_conflicts(make_cfg):
             "target_memory_id": "m1", "field": "epistemic_status",
             "current": "user_asserted", "expected_after": "transcript_verified",
         }]
+    finally:
+        led.close()
+
+
+def test_p4_8_dry_run_lists_new_insert_and_ledger_only_rows(make_cfg):
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("new-artifact", {
+        "user_id": cfg.user_id, "data": "artifact", "hash": "h", "rev": 1,
+    })
+    led = _run(cfg)
+    try:
+        led.con.execute(
+            "INSERT INTO dream_journal(user_id,run_id,seq,op_type,target_memory_id,fields_json,insert_payload_json,expected_token_json,status) "
+            "VALUES(?,?,1,'QDRANT_INSERT','new-artifact','{}',?,'{}','APPLIED')",
+            (cfg.user_id, "run-recovery", json.dumps({"hash": "h"})),
+        )
+        led.con.execute(
+            "INSERT INTO dream_journal(user_id,run_id,seq,op_type,target_memory_id,fields_json,status) "
+            "VALUES(?,?,2,'LEDGER_ONLY','m1','{}','APPLIED')",
+            (cfg.user_id, "run-recovery"),
+        )
+        led.con.commit()
+        plan = committer.rollback_run(cfg, led, "run-recovery", qdrant=qdrant, dry_run=True)
+        assert {item["journal_id"] for item in plan["would_restore"]} == {
+            row[0] for row in led.con.execute("SELECT id FROM dream_journal")
+        }
+        assert plan["would_conflict"] == []
     finally:
         led.close()
 

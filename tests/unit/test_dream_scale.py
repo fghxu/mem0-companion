@@ -408,6 +408,22 @@ def test_p4_3_score_only_mutations_use_separate_cap(make_cfg):
     ) is None
 
 
+def test_p4_3_mixed_decay_and_archive_fields_stay_destructive(make_cfg):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_mutations_per_run": 1, "max_decay_mutations_per_run": 500,
+    }})
+    proposal = {
+        "action_type": "ARCHIVE",
+        "fields": {"decay_factor": 0.5, "archived": True},
+        "operations": [{"op_type": "QDRANT_PATCH", "fields": {"decay_factor": 0.5}}],
+    }
+    assert validator.check_blast_radius(
+        cfg, [proposal], active_managed_count=100, total_mutations=2,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
 def test_p4_3_destructive_batch_still_trips(make_cfg):
     from mem0_adapter.dream import validator
 
