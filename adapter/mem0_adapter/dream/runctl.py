@@ -153,6 +153,18 @@ def _summary_snapshot(snapshot) -> dict:
     }
 
 
+def _summary_errors(errors) -> list[dict]:
+    result = []
+    for error in errors or []:
+        if isinstance(error, dict):
+            result.append({
+                key: _redact_log_value(value) for key, value in error.items()
+            })
+        else:
+            result.append({"error": _redact_log_value(error)})
+    return result
+
+
 def _summary_proposals(proposals: list[dict]) -> list[dict]:
     keys = (
         "proposal_id", "run_id", "stage", "action_type", "target_memory_id",
@@ -404,7 +416,7 @@ def run(
                         "snapshot": _summary_snapshot(snapshot),
                         "proposals": _summary_proposals(proposals),
                         "prompt_version": prompts.PROMPT_VERSION,
-                        "errors": result.get("errors") or [],
+                        "errors": _summary_errors(result.get("errors")),
                         "llm_calls": result.get("llm_calls", 0),
                         "token_usage": result.get("token_usage") or {},
                         "antiborges": result.get("antiborges") or {},
@@ -490,11 +502,17 @@ def run(
                     }
             except Exception as exc:
                 message = _diagnostic(exc)
-                _finish_run(led, run_id, "FAILED", {}, message)
+                failure_summary = locals().get("summary") or {}
+                errors = failure_summary.get("errors") or [{"error": message}]
+                _finish_run(led, run_id, "FAILED", {
+                    **failure_summary, "errors": errors, "error": message,
+                }, message)
                 _write_log(cfg, "run_failed", run_id=run_id, error=message)
                 return {
                     "status": "FAILED", "run_id": run_id, "error": message,
-                    "errors": [{"error": message}], "llm_calls": 0, "token_usage": {},
+                    "errors": errors,
+                    "llm_calls": failure_summary.get("llm_calls", 0),
+                    "token_usage": failure_summary.get("token_usage") or {},
                 }
             finally:
                 if own_ledger:

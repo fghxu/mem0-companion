@@ -1491,6 +1491,7 @@ def test_run_summary_excludes_raw_snapshot_and_proposal_text(make_cfg, monkeypat
     from mem0_adapter.dream import collector, runctl, resources, quiescence, committer
 
     marker = "private-memory-text-marker"
+    error_marker = "sk-private-error-marker-123456"
     cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "plan"}})
     monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
     monkeypatch.setattr(resources, "check", lambda _: None)
@@ -1518,7 +1519,7 @@ def test_run_summary_excludes_raw_snapshot_and_proposal_text(make_cfg, monkeypat
         def execute(*args, **kwargs):
             return {
                 "proposals": [proposal], "operations": [],
-                "errors": [{"stage": "7B", "unit": "u", "error": f"{marker} api_key=super-secret-value"}],
+                "errors": [{"stage": "7B", "unit": "u", "error": f"{error_marker} api_key=super-secret-value"}],
                 "llm_calls": 0, "token_usage": {}, "antiborges": {},
             }
 
@@ -1531,6 +1532,7 @@ def test_run_summary_excludes_raw_snapshot_and_proposal_text(make_cfg, monkeypat
     try:
         summary = json.loads(led.con.execute("SELECT summary_json FROM dream_runs").fetchone()[0])
         assert marker not in json.dumps(summary)
+        assert error_marker not in json.dumps(summary)
         assert summary["snapshot"]["active_managed_count"] == 1
         assert summary["snapshot"]["scanned_count"] == 1
         assert summary["proposals"][0]["proposal_id"] == "p1"
