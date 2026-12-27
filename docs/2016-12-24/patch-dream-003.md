@@ -170,6 +170,8 @@ def _note_client(self, tier: str) -> None:
     if getattr(client, "temperature_dropped", False) and tier not in self.temperature_logged:
         self.temperature_logged.add(tier)
         self.log("llm_temperature_dropped", tier=tier)
+```
+
 5. Add one sentence to design Section 10.3 rule 2: a 400, a 422 or a Bedrock
   `ValidationException` that names `temperature` stops sending it to that tier for the rest of
   the run, and the call is retried at once without using a rung or a repair.
