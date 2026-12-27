@@ -1486,6 +1486,52 @@ def test_run_partial_summary_contains_sanitized_errors(make_cfg, monkeypatch):
         led.close()
 
 
+def test_runner_sanitizes_arbitrary_exception_text(make_cfg):
+    from mem0_adapter.dream import models
+
+    marker = "sk-private-arbitrary-marker-123456"
+    events = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            raise RuntimeError(f"{marker} api_key=super-secret-value")
+
+    runner = _runner_for_error_tests(make_cfg, Client(), events)
+    assert runner.call(
+        "smart", models.OrientationProposal, [{"text": "record"}],
+        "7B", "unit", prompt_key="7B.orientation",
+    ) is None
+    persisted = json.dumps(runner.errors) + json.dumps(events)
+    assert marker not in persisted
+    assert "super-secret-value" not in persisted
+    assert all(len(item["error"]) <= 300 for item in runner.errors)
+
+
+def test_run_failure_log_is_sanitized(make_cfg, monkeypatch):
+    from mem0_adapter.dream import runctl, resources, quiescence, committer
+
+    marker = "sk-private-run-failure-marker-123456"
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            raise RuntimeError(f"{marker} api_key=super-secret-value")
+
+    result = runctl.run(
+        cfg, force=True, mode="apply", qdrant=FakeQdrantRest(), collector=Collector,
+    )
+    assert result["status"] == "FAILED"
+    log_path = Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl"
+    persisted = log_path.read_text(encoding="utf-8") + json.dumps(result)
+    assert marker not in persisted
+    assert "super-secret-value" not in persisted
+
+
 def test_runner_disables_after_three_consecutive_unavailable_failures(make_cfg):
     from mem0_adapter import llm_provider
     from mem0_adapter.dream import models

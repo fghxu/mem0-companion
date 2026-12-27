@@ -155,6 +155,32 @@ def test_write_failure_is_partial_and_preserves_write_failed_reason(make_cfg):
         led.close()
 
 
+def test_write_failure_diagnostics_are_sanitized(make_cfg):
+    from mem0_adapter import payload_ops
+    from mem0_adapter.dream import committer
+
+    marker = "sk-private-write-marker-123456"
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    q = FakeQdrantRest()
+    q.add_point("m1", {"user_id": cfg.user_id, "data": "old", "hash": "old", "updated_at": "old", "rev": 1})
+    led = _run(cfg)
+    _proposal(led, cfg, "p1", "m1")
+    try:
+        q.fail_set_payload = RuntimeError(f"{marker} api_key=super-secret-value")
+        result = committer.commit_operations(cfg, led, [{
+            "run_id": "run-recovery", "proposal_id": "p1", "op_type": "QDRANT_PATCH",
+            "target_memory_id": "m1", "fields": {"epistemic_status": "verified"},
+            "expected_token": payload_ops.token(q.points["m1"]), "parents": [],
+        }], qdrant=q)
+        assert result["status"] == "PARTIAL"
+        persisted = json.dumps(result)
+        assert marker not in persisted
+        assert "super-secret-value" not in persisted
+        assert all(len(item) <= 300 for item in result["write_failures"])
+    finally:
+        led.close()
+
+
 def test_deleted_refresh_target_aborts_instead_of_creating_artifact(make_cfg):
     from mem0_adapter.dream import committer
 
