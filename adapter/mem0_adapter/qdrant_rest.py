@@ -174,15 +174,16 @@ class QdrantRest:
             {"points": list(ids)},
         )
 
-    def snapshot(self) -> bool:
+    def snapshot(self) -> str | None:
         try:
-            _request(
+            out = _request(
                 "POST", f"{self.base}/collections/{self.collection}/snapshots", {},
                 timeout=120.0,
             )
-            return True
+            name = (out.get("result") or {}).get("name")
+            return str(name) if name else None
         except (urllib.error.URLError, OSError):
-            return False
+            return None
 
 
 def scroll_filtered_records(

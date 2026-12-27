@@ -1086,7 +1086,8 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
         return {"status": "PARTIAL", "applied": 0, "aborted": 0, "write_failures": [], "mismatches": []}
     client = qdrant or payload_ops._client(cfg)
     index_only = all(operation["op_type"] == "INDEX_WRITE" for operation in operations)
-    if not index_only and not client.snapshot():
+    snapshot_name = None if index_only else client.snapshot()
+    if not index_only and not snapshot_name:
         raise RuntimeError("Qdrant snapshot failed")
     backup_dir = Path(cfg.shared_dir) / "dream" / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -1096,6 +1097,10 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
         led.con.backup(destination)
     finally:
         destination.close()
+    led.con.execute(
+        "UPDATE dream_runs SET qdrant_snapshot_name=?,ledger_backup_path=? WHERE run_id=?",
+        (snapshot_name if isinstance(snapshot_name, str) else None, str(backup_path), run_id),
+    )
     prepared = _prepare(cfg, led, operations, client)
     led.con.execute("UPDATE dream_runs SET status='COMMITTING',heartbeat_at=? WHERE run_id=?", (now_iso(), run_id))
     for seq, operation in enumerate(prepared, 1):
@@ -1325,15 +1330,22 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
         return {"status": "PARTIAL", "applied": 0, "aborted": 0, "write_failures": [], "mismatches": []}
 
     client = qdrant or payload_ops._client(cfg)
-    if not all(item.get("op_type") == "INDEX_WRITE" for item in accepted) and not client.snapshot():
+    index_only = all(item.get("op_type") == "INDEX_WRITE" for item in accepted)
+    snapshot_name = None if index_only else client.snapshot()
+    if not index_only and not snapshot_name:
         raise RuntimeError("Qdrant snapshot failed")
     backup_dir = Path(cfg.shared_dir) / "dream" / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    destination = sqlite3.connect(str(backup_dir / f"memory-ledger-{run_id}.db"))
+    backup_path = backup_dir / f"memory-ledger-{run_id}.db"
+    destination = sqlite3.connect(str(backup_path))
     try:
         led.con.backup(destination)
     finally:
         destination.close()
+    led.con.execute(
+        "UPDATE dream_runs SET qdrant_snapshot_name=?,ledger_backup_path=? WHERE run_id=? AND user_id=?",
+        (snapshot_name if isinstance(snapshot_name, str) else None, str(backup_path), run_id, led.user_id),
+    )
 
     prepared = _prepare(cfg, led, accepted, client)
     led.con.execute("UPDATE dream_runs SET status='COMMITTING',heartbeat_at=? WHERE run_id=? AND user_id=?", (now_iso(), run_id, led.user_id))
