@@ -402,7 +402,8 @@ def run(
                     _finish_run(led, run_id, status, {**summary, **commit_result})
                     return {
                         "status": status, "run_id": run_id, "proposals": proposals,
-                        **commit_result,
+                        "errors": summary["errors"], "llm_calls": summary["llm_calls"],
+                        "token_usage": summary["token_usage"], **commit_result,
                     }
             except Exception as exc:
                 _finish_run(led, run_id, "FAILED", {}, str(exc))
