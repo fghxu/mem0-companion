@@ -1102,6 +1102,9 @@ def _filter_orientation_proposal(cfg, proposal: dict, current_points: dict) -> N
 def _orientation(run: _Runner, *, orient_only: bool = False) -> None:
     if not run.enabled("7B"):
         return
+    dream = getattr(run.cfg, "dream", {}) or {}
+    if not orient_only and run.stages is None and not dream.get("orientation_enabled", True):
+        return
     bullets: list[dict] = []
     constraints: list[dict] = []
     summaries: list[dict] = []
