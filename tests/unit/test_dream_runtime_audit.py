@@ -1538,7 +1538,8 @@ def test_apply_early_return_includes_diagnostics(make_cfg, monkeypatch):
     cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
     monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
     monkeypatch.setattr(resources, "check", lambda _: None)
-    monkeypatch.setattr(quiescence, "check", lambda *args: "busy")
+    checks = iter([None, "busy"])
+    monkeypatch.setattr(quiescence, "check", lambda *args: next(checks))
     monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
     snapshot = collector.Snapshot()
 
@@ -1591,7 +1592,7 @@ def test_runner_disables_unreachable_tier_immediately(make_cfg):
 def test_write_log_redacts_string_fields(make_cfg):
     from mem0_adapter.dream import runctl
 
-    marker = "private-log-marker"
+    marker = "sk-private-log-marker-123456"
     cfg = make_cfg()
     runctl._write_log(cfg, "test_event", error=f"{marker} api_key=super-secret-value")
     persisted = (Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl").read_text(encoding="utf-8")

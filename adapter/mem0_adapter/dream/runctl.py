@@ -127,8 +127,12 @@ def _diagnostic(value) -> str:
 
 
 def _write_log(cfg, event: str, **fields) -> None:
+    from mem0_adapter import llm_provider
+
     fields = {
-        key: _diagnostic(value) if isinstance(value, BaseException) else value
+        key: llm_provider._redact_secrets(value)[:300]
+        if isinstance(value, str) else _diagnostic(value)
+        if isinstance(value, BaseException) else value
         for key, value in fields.items()
     }
     directory = Path(cfg.shared_dir) / "dream" / "logs"
@@ -367,7 +371,11 @@ def run(
                         busy = quiescence.check(cfg, trigger, force)
                         if busy:
                             _finish_run(led, run_id, "DEFERRED_BUSY", summary, busy)
-                            return {"status": "DEFERRED_BUSY", "run_id": run_id}
+                            return {
+                                "status": "DEFERRED_BUSY", "run_id": run_id,
+                                "errors": summary["errors"], "llm_calls": summary["llm_calls"],
+                                "token_usage": summary["token_usage"],
+                            }
                         commit_result = (committer or committer_mod).commit_operations(
                             cfg, led, result["operations"], qdrant=qdrant,
                             run_started_at=started_at, deferred_min_at=snapshot.deferred_min_at,

@@ -341,7 +341,7 @@ class _Runner:
             message = llm._diagnostic(exc)
             self.errors.append({"stage": stage, "unit": unit, "error": message})
             self.log("llm_error", stage=stage, tier=tier, unit=unit, error=message)
-            if reason == "llm-auth":
+            if reason in ("llm-auth", "llm-unreachable"):
                 self._disable_tier(tier, stage)
             elif reason in ("llm-unavailable", "llm-timeout"):
                 self.consecutive_failures[tier] = self.consecutive_failures.get(tier, 0) + 1

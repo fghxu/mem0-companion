@@ -79,9 +79,11 @@ def scope(tmp_path, monkeypatch):
         monkeypatch.setattr(local_swap, "_MEMORY_SINGLETON", memory)
         yield uid, cfg, client, memory
     finally:
-        if memory is not None:
-            memory.close()
-        client.drop()
+        try:
+            if memory is not None:
+                memory.close()
+        finally:
+            client.drop()
 
 
 def _seed(scope, text, *, session_id, session_start, created_at):
