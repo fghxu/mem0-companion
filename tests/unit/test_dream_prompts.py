@@ -81,6 +81,47 @@ def test_fix_f1_every_runtime_call_uses_its_stage_template():
     assert set(seen) == {*EXPECTED_PROMPT_KEYS, "ClusterTriage", "SynthesisProposal"}
 
 
+def test_c3_domain_category_matches_user_writable_categories():
+    import typing
+    from mem0_adapter import categories
+    from mem0_adapter.dream import models
+
+    assert set(typing.get_args(models.DomainCategory)) == set(categories.USER_WRITABLE)
+
+
+def test_c3_consolidation_categories_are_constrained():
+    from pydantic import ValidationError
+    from mem0_adapter.dream import models
+
+    for category in models.DomainCategory.__args__:
+        proposal = models.ConsolidationProposal(
+            outcome="WINNER", source_ids=["a", "b"], categories=[category],
+        )
+        assert proposal.categories == [category]
+    with pytest.raises(ValidationError):
+        models.ConsolidationProposal(
+            outcome="WINNER", source_ids=["a", "b"], categories=["debugging"],
+        )
+    with pytest.raises(ValidationError):
+        models.ConsolidationProposal(
+            outcome="WINNER", source_ids=["a", "b"],
+            categories=["workflows", "results", "project_knowledge"],
+        )
+    schema = models.ConsolidationProposal.model_json_schema()
+    assert "enum" in schema["properties"]["categories"]["items"]
+
+
+def test_c3_category_prompts_name_allowed_values():
+    from mem0_adapter import categories
+    from mem0_adapter.dream import prompts
+
+    for key in ("3.consolidate", "5.synthesis", "5.refresh", "7A.categories"):
+        for category in categories.USER_WRITABLE:
+            assert category in prompts.TEMPLATES[key], (key, category)
+    assert "workflows" in prompts.TEMPLATES["6.procedure"]
+    assert "problems_and_fixes" in prompts.TEMPLATES["6.procedure"]
+
+
 def test_fix_f1_run_summary_contains_prompt_version(make_cfg, monkeypatch):
     from mem0_adapter import ledger
     from mem0_adapter.dream import prompts, runctl, resources, quiescence, committer

@@ -626,3 +626,29 @@ def test_c2_validation_repair_contains_location_and_rule_not_input(make_cfg):
     assert "Your previous reply was invalid:" in repair
     assert "categories.0: Input should be" in repair
     assert marker not in repair
+
+
+def test_c3_invalid_consolidation_category_gets_repair(make_cfg):
+    from mem0_adapter.dream import llm as dream_llm, models
+
+    calls = []
+
+    def sender(endpoint, rung, request, schema):
+        calls.append(request)
+        if len(calls) == 1:
+            return {
+                "outcome": "WINNER", "source_ids": ["a", "b"],
+                "winner_id": "a", "categories": ["debugging"],
+            }
+        return {
+            "outcome": "WINNER", "source_ids": ["a", "b"],
+            "winner_id": "a", "categories": ["workflows"],
+        }
+
+    cfg = _cfg(make_cfg, smart={"provider": "openai", "base_url": "http://127.0.0.1:3030/v1"})
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
+    result, _ = structured.call(models.ConsolidationProposal, system="system", user="user")
+    assert result.categories == ["workflows"]
+    assert len(calls) == 2
+    assert "categories.0: Input should be" in calls[1]["messages"][-1]["content"]
+    assert "debugging" not in calls[1]["messages"][-1]["content"]
