@@ -265,6 +265,18 @@ def _anthropic_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
     raise StructuredOutputError("LLM response contains no structured output")
 
 
+def _converse_messages(messages: list[dict]) -> list[dict]:
+    """Convert OpenAI-style messages to Bedrock Converse content blocks."""
+    out = []
+    for message in messages:
+        if message.get("role") == "system":
+            continue
+        content = message.get("content")
+        blocks = content if isinstance(content, list) else [{"text": str(content or "")}]
+        out.append({"role": message["role"], "content": blocks})
+    return out
+
+
 def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
     try:
         import boto3
@@ -291,7 +303,7 @@ def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
         }})
     body = {
         "modelId": endpoint.model,
-        "messages": [message for message in request["messages"] if message.get("role") != "system"],
+        "messages": _converse_messages(request["messages"]),
         "system": [{"text": "\n".join(
             str(message.get("content") or "") for message in request["messages"]
             if message.get("role") == "system"
@@ -300,6 +312,8 @@ def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
             "maxTokens": request.get("max_tokens") or request.get("max_completion_tokens") or endpoint.max_tokens,
         },
     }
+    if request.get("temperature") is not None:
+        body["inferenceConfig"]["temperature"] = request["temperature"]
     if tools:
         choice = request.get("tool_choice") or {}
         tool_name = choice.get("name") or (choice.get("function") or {}).get("name") or tools[0]["toolSpec"]["name"]
