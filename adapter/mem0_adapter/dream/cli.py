@@ -117,9 +117,12 @@ def main(argv: list[str] | None = None) -> int:
 
             led = ledger.open_ledger(cfg)
             try:
-                committer.restore_point(cfg, ns.memory_id, led=led)
+                result = committer.restore_point(cfg, ns.memory_id, led=led)
             finally:
                 led.close()
+            if result is not None:
+                _print(result, ns.json)
+                return 1
             return 0
         if ns.command == "gc":
             from mem0_adapter.dream import gc

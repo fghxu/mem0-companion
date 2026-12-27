@@ -70,11 +70,12 @@ def guard_proposal(cfg, target: str, expected_token: dict, *, qdrant=None, paren
     return "OK"
 
 
-def restore_point(cfg, memory_id: str, *, qdrant=None, led=None) -> None:
+def restore_point(cfg, memory_id: str, *, qdrant=None, led=None) -> dict | None:
+    from mem0_adapter import ledger as ledger_mod
+
     client = qdrant or payload_ops._client(cfg)
     own_ledger = led is None
     if own_ledger:
-        from mem0_adapter import ledger as ledger_mod
         led = ledger_mod.open_ledger(cfg)
     try:
         with locks.qdrant_write_lock(cfg, 5.0):
@@ -87,11 +88,27 @@ def restore_point(cfg, memory_id: str, *, qdrant=None, led=None) -> None:
                  "rev": int(payload.get("rev") or 0) + 1},
                 [memory_id], wait=True,
             )
-            current = led.get_state(memory_id) or {}
-            led.upsert_state(memory_id, **{
-                **current, "kind": current.get("kind") or ("dream" if payload.get("origin") == "dream" else "atomic"),
-                "archived": 0, "dream_state": "active", "superseded_by": None,
-            })
+            try:
+                current = {
+                    key: value
+                    for key, value in (led.get_state(memory_id) or {}).items()
+                    if key in ledger_mod.STATE_COLUMNS
+                }
+                led.upsert_state(memory_id, **{
+                    **current, "kind": current.get("kind") or ("dream" if payload.get("origin") == "dream" else "atomic"),
+                    "archived": 0, "dream_state": "active", "superseded_by": None,
+                })
+            except Exception as exc:
+                from mem0_adapter import platforms
+
+                platforms.log_stderr(
+                    f"dream restore {memory_id}: ledger update failed; "
+                    f"Qdrant change was kept: {exc}"
+                )
+                return {
+                    "status": "error", "memory_id": memory_id,
+                    "qdrant_change_kept": True, "error": str(exc),
+                }
     finally:
         if own_ledger:
             led.close()
