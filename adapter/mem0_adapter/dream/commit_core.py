@@ -829,12 +829,12 @@ def _apply_qdrant(client, operation: dict, points: dict[str, dict], memory_facto
         payload["rev"] = int(payload.get("rev") or int(current.get("rev") or 0) + 1)
         operation["_applied_payload"] = payload
         operation["_applied_token"] = payload_ops.token({**current, **payload})
+        mem = memory_factory() if callable(memory_factory) else memory_factory
+        mem = mem or __import__("mem0_adapter.llm_provider", fromlist=["memory"]).memory(operation["cfg"])
         vector = operation.get("vector")
         if vector is None:
-            mem = memory_factory() if callable(memory_factory) else memory_factory
-            mem = mem or __import__("mem0_adapter.llm_provider", fromlist=["memory"]).memory(operation["cfg"])
             vector = mem.embedding_model.embed(payload.get("data") or payload.get("text") or "", "add")
-        client.upsert([{"id": target, "vector": vector, "payload": payload}])
+        mem.vector_store.insert(vectors=[vector], payloads=[payload], ids=[target])
         return payload
     return {}
 

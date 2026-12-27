@@ -162,6 +162,14 @@ def _patch(target: str, fields: dict, snapshot, proposal: dict, **extra) -> dict
     return operation
 
 
+def _lemmatized(text: str) -> str:
+    try:
+        from mem0.utils.lemmatization import lemmatize_for_bm25
+        return lemmatize_for_bm25(text) or text
+    except Exception:  # noqa: BLE001 - lemmatizer is optional
+        return text
+
+
 def _insert(proposal: dict, snapshot, cfg, run_id: str, *, kind: str, text: str,
             categories: list[str], tags: list[str], confidence: float) -> dict:
     target = str(proposal.get("update_artifact_id") or proposal.get("target_memory_id") or _artifact_id(proposal["proposal_id"]))
@@ -184,7 +192,7 @@ def _insert(proposal: dict, snapshot, cfg, run_id: str, *, kind: str, text: str,
                  "synthesis": "inferred", "verified_procedure": "verified_procedure"}[kind]
     categories = ["synthesized_knowledge", *[value for value in categories if value != "synthesized_knowledge"]]
     payload = {
-        "data": text, "hash": _md5(text), "text_lemmatized": text,
+        "data": text, "hash": _md5(text), "text_lemmatized": _lemmatized(text),
         "user_id": cfg.user_id, "created_at": existing.get("created_at") or now,
         "updated_at": now, "origin": "dream", "host": "dream", "source_agent": "mem0-dream",
         "machine": getattr(cfg, "machine_id", "dream"),

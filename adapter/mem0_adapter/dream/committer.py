@@ -219,7 +219,7 @@ def _recover_record(cfg, led, record: dict, client, *, crash: bool, memory_facto
                 mem = mem or __import__("mem0_adapter.llm_provider", fromlist=["memory"]).memory(cfg)
                 vector = mem.embedding_model.embed(str(restored["data"]), "add")
                 restored_payload = {**current, **restored, "rev": int(current.get("rev") or 0) + 1}
-                client.upsert([{"id": target, "vector": vector, "payload": restored_payload}])
+                mem.vector_store.insert(vectors=[vector], payloads=[restored_payload], ids=[target])
             elif restored:
                 client.set_payload({**restored, "rev": int(current.get("rev") or 0) + 1}, [target], wait=True)
             conflicts.extend(result["conflicts"])
