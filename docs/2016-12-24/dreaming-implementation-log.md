@@ -28,6 +28,17 @@ Current phase/step
 - Final validation: focused patch tests 156 passed; full unit suite 1592 passed, 1 deselected, 1 failed (the known unrelated test_no_cloud_runtime.py::test_net_03_patched_memory_core_makes_no_cloud_request_with_key_set invalid-user-identity failure); performance 7 passed. Python compilation and git diff --check passed. adapter/core is unchanged. OPERATOR items remain open: F-1 real-model smoke plan, F-4 scheduler install/status/uninstall, and F-6 live integration run.
 - Focused Dream/status/scheduler/transcript/commit/analyzer tests passed. Earlier full-suite runs had the known intermittent test_mcp_audit.py::test_two_writers_no_interleaving failure; the latest full run passed and adapter/core remained unchanged.
 
+PATCH-DREAM-002 (deployment bug fixes)
+- B-1 RED: e889513. B-1 GREEN: d053c7e. Bedrock Converse messages now use content blocks, preserve existing blocks, and forward temperature except for reasoning endpoints. Offline botocore service-model validation passes.
+- B-2 RED: 1399669. B-2 GREEN: 5c25086. Corrected cluster-key/member unpacking and added direct, cache, pipeline-guard, and real-pipeline plan regressions.
+- B-3 RED: bc46100. B-3 GREEN: 0759c62. Dream inserts and rollback text restoration now use Mem0's public vector_store.insert; Dream payloads use Mem0's lemmatizer when available. The three affected commit fixtures now supply FakeMemory.
+- B-4 RED: 0b352b2. B-4 GREEN: b3cac86. Restricted repair retries to pydantic ValidationError, mapped Bedrock/HTTP provider reasons, disabled failing tiers, and bounded/redacted diagnostics. Follow-up RED: 0b51ad3; follow-up GREEN: 98a6c9c sanitizes run-failure logs/results and commit write-failure diagnostics. Prompt-safety RED: 771751b; prompt-safety GREEN: 3082a16 prevents SDK validation text from entering the ladder and persists exception types/provider reasons instead of raw exception text.
+- B-5 RED: 5fe47fe. B-5 GREEN: 1c70b80. Apply results now include sanitized errors, llm_calls, and token_usage from the run summary.
+- B-7 RED: 2280a26. B-7 GREEN: 5ff67fe. Repaired the dedupe smoke stub, live fixture dependency skips, offline OpenAI configuration, fail-safe scratch cleanup, and removed the hybrid embedding wrapper. Offline fixture regressions pass; OPERATOR live tests were not executed.
+- B-6 was not adopted (optional). Existing build_llm stack-path injection remains unchanged; no credential logic was added.
+- Latest validation: full unit suite 1613 passed, 1 deselected, 1 failed (the known unrelated test_no_cloud_runtime.py::test_net_03_patched_memory_core_makes_no_cloud_request_with_key_set invalid-user-identity failure). Smoke: 177 passed with RUN_SMOKE_TOUCH_LIVE=1 because the session live-tree guard detected unrelated host changes. Performance: 2 passed. Focused Dream/LLM/commit/privacy tests passed. adapter/core and requirements files are unchanged.
+- OPERATOR items remain open: run tests/integration/test_reinforce_live.py and test_dream_live.py with mem0ai/fastembed; run scratch dream plan/apply with orientation enabled; retrieve an inserted Dream point with vectors and confirm a non-empty bm25 entry. The branch has local commits and has not been pushed in this task.
+
 Done
 - Phase 1A RED tests and shared doubles are complete.
 - TC-DRM-01..26 have initial coverage in the Phase 1A test files.
