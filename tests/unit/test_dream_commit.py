@@ -165,3 +165,82 @@ def test_tc_drm_55_restore_reactivates_and_gc_is_disabled_by_default(make_cfg):
     assert q.points["m1"]["dream_state"] == "active"
     with pytest.raises(gc.GcDisabled):
         gc.run_gc(cfg, qdrant=q)
+
+
+def test_tc_drm_55_restore_updates_existing_ledger_row(make_cfg):
+    """P4-4 (DRM-8.9): restore updates an existing archived/deduped ledger row."""
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer
+
+    cfg = _cfg(make_cfg)
+    q = FakeQdrantRest()
+    q.add_point("m1", {
+        "data": "x", "hash": md5("x"), "archived": True,
+        "dream_state": "deduped", "superseded_by": "m0", "rev": 2,
+    })
+    led = ledger.open_ledger(cfg)
+    try:
+        led.upsert_state(
+            "m1", kind="atomic", owner_machine_id="machine-1", encounter_count=4,
+            archived=1, dream_state="deduped", superseded_by="m0",
+        )
+        result = committer.restore_point(cfg, "m1", qdrant=q, led=led)
+        assert result is None
+        assert q.points["m1"]["archived"] is False
+        assert q.points["m1"]["dream_state"] == "active"
+        assert q.points["m1"]["superseded_by"] is None
+        assert q.points["m1"]["rev"] == 3
+        state = led.get_state("m1")
+        assert state["memory_id"] == "m1"
+        assert state["user_id"] == cfg.user_id
+        assert state["archived"] == 0
+        assert state["dream_state"] == "active"
+        assert state["superseded_by"] is None
+        assert state["owner_machine_id"] == "machine-1"
+        assert state["encounter_count"] == 4
+    finally:
+        led.close()
+
+
+def test_tc_drm_55_restore_ledger_failure_reports_qdrant_kept(make_cfg, monkeypatch, capsys):
+    """P4-4: a ledger failure is logged and the CLI reports the kept Qdrant change."""
+    from mem0_adapter import ledger, payload_ops
+    from mem0_adapter.dream import cli
+
+    cfg = _cfg(make_cfg)
+    q = FakeQdrantRest()
+    q.add_point("m1", {
+        "data": "x", "hash": md5("x"), "archived": True,
+        "dream_state": "deduped", "superseded_by": "m0",
+    })
+    led = ledger.open_ledger(cfg)
+    led.upsert_state(
+        "m1", kind="atomic", archived=1, dream_state="deduped", superseded_by="m0",
+    )
+    led.close()
+
+    monkeypatch.setattr(payload_ops, "_client", lambda _cfg: q)
+    monkeypatch.setattr(cli, "_config", lambda _data_dir: cfg)
+    original_upsert = ledger.Ledger.upsert_state
+
+    def fail_upsert(self, memory_id, **fields):
+        if memory_id == "m1":
+            raise RuntimeError("ledger unavailable")
+        return original_upsert(self, memory_id, **fields)
+
+    monkeypatch.setattr(ledger.Ledger, "upsert_state", fail_upsert)
+    assert cli.main(["restore", "m1"]) == 1
+    captured = capsys.readouterr()
+    assert "Qdrant change was kept" in captured.err + captured.out
+    assert q.points["m1"]["archived"] is False
+    assert q.points["m1"]["dream_state"] == "active"
+    assert q.points["m1"]["superseded_by"] is None
+
+    check = ledger.open_ledger(cfg)
+    try:
+        state = check.get_state("m1")
+        assert state["archived"] == 1
+        assert state["dream_state"] == "deduped"
+        assert state["superseded_by"] == "m0"
+    finally:
+        check.close()
