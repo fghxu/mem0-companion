@@ -99,18 +99,45 @@ def test_p4_2_cluster_equivalence_at_planted_boundaries(make_cfg, monkeypatch):
     assert collector._cluster(snapshot, cfg) == with_numpy
 
 
-def test_p4_2_cached_matrix_uses_eligible_order(make_cfg):
+def test_p4_2_collect_stores_float32_vectors_without_eager_numpy(make_cfg, monkeypatch):
     from mem0_adapter.dream import collector
 
     pytest.importorskip("numpy")
     import numpy as np
 
-    snapshot = _snapshot({
-        "a": [1.0, 0.0], "b": [1.0, 0.0], "c": [0.0, 1.0],
-    })
-    snapshot.points["c"]["classification"] = "unmanaged"
-    snapshot.vector_matrix = np.asarray([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
-    assert collector._cluster(snapshot, make_cfg()) == [["a", "b"]]
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", {
+        "user_id": "test-user", "data": "fact", "hash": "h", "updated_at": "u",
+    }, vector=[0.1, 0.2])
+    real_import = builtins.__import__
+
+    def recording_import(name, *args, **kwargs):
+        if name == "numpy" or name.startswith("numpy."):
+            raise AssertionError("collect imported numpy eagerly")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", recording_import)
+    snapshot = collector.collect(make_cfg(), qdrant=qdrant)
+    assert isinstance(snapshot.vectors["m1"], np.ndarray)
+    assert snapshot.vectors["m1"].dtype == np.float32
+
+
+def test_p4_2_exact_threshold_pairs_match_float64(make_cfg):
+    from mem0_adapter.dream import collector
+
+    pytest.importorskip("numpy")
+    vectors = {
+        "a": [1.0, 0.0],
+        "tight": [0.88, (1 - 0.88**2) ** 0.5],
+        "theme": [0.80, (1 - 0.80**2) ** 0.5],
+    }
+    for threshold in (0.88, 0.80):
+        expected = [
+            (i, j) for i, left in enumerate(vectors)
+            for j, right in enumerate(list(vectors)[i + 1:], i + 1)
+            if collector._cosine(vectors[left], vectors[right]) >= threshold
+        ]
+        assert list(collector._edges(vectors, list(vectors), threshold)) == expected
 
 
 def test_p4_2_numpy_fallback_logs_once(make_cfg, monkeypatch):
