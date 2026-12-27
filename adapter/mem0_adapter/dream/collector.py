@@ -337,6 +337,16 @@ def _exact_vector(vectors, exact_vectors, memory_id):
     return (exact_vectors or {}).get(memory_id, vectors[memory_id])
 
 
+def _float32_vectors(vectors) -> None:
+    import numpy as np
+
+    for memory_id, value in list(vectors.items()):
+        try:
+            vectors[memory_id] = np.asarray(value, dtype=np.float32)
+        except (TypeError, ValueError):
+            continue
+
+
 def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None, exact_vectors=None):
     order = list(order)
     try:
@@ -460,6 +470,10 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
         and memory_id not in snapshot.in_flight_ids
         and memory_id in snapshot.vectors and len(snapshot.vectors[memory_id]) > 0
     ]
+    try:
+        _float32_vectors(snapshot.vectors)
+    except ImportError:
+        pass
     if not eligible:
         return []
     parent = {memory_id: memory_id for memory_id in eligible}
@@ -632,12 +646,7 @@ def collect(
             vector = _vector(record)
             if vector is not None:
                 snapshot.exact_vectors[memory_id] = vector
-                try:
-                    import numpy as np
-                except ImportError:
-                    snapshot.vectors[memory_id] = vector
-                else:
-                    snapshot.vectors[memory_id] = np.asarray(vector, dtype=np.float32)
+                snapshot.vectors[memory_id] = vector
             if provenance is not None:
                 snapshot.provenance[memory_id] = provenance
             if state is not None:

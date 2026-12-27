@@ -360,6 +360,7 @@ def _dry_run_rollback(client, rows: list[dict]) -> dict:
             expected_token = json.loads(record.get("expected_token_json") or "{}")
             is_new_insert = op_type == "QDRANT_INSERT" and not expected_token and not inserted.get("update_artifact_id")
             changes = {}
+            record_conflicts = []
             if is_new_insert and not fields:
                 if current and inserted.get("hash") and current.get("hash") == inserted.get("hash"):
                     changes["archived"] = {
@@ -369,7 +370,7 @@ def _dry_run_rollback(client, rows: list[dict]) -> dict:
                         "current": current.get("dream_state"), "restore_to": "rolled_back", "will_restore": True,
                     }
                 elif current:
-                    would_conflict.append({
+                    record_conflicts.append({
                         "journal_id": record["id"], "op_type": op_type,
                         "target_memory_id": target, "field": "hash",
                         "current": current.get("hash"), "expected_after": inserted.get("hash"),
@@ -384,12 +385,13 @@ def _dry_run_rollback(client, rows: list[dict]) -> dict:
                         "current": value, "restore_to": before, "will_restore": True,
                     }
                 elif value != before:
-                    would_conflict.append({
+                    record_conflicts.append({
                         "journal_id": record["id"], "op_type": op_type,
                         "target_memory_id": target, "field": field,
                         "current": value, "expected_after": after,
                     })
-            if changes:
+            would_conflict.extend(record_conflicts)
+            if changes or not record_conflicts:
                 would_restore.append({
                     "journal_id": record["id"], "op_type": op_type,
                     "target_memory_id": target, "fields": changes,
@@ -416,6 +418,11 @@ def _dry_run_rollback(client, rows: list[dict]) -> dict:
                         "journal_id": record["id"], "op_type": op_type,
                         "target_memory_id": target, "field": "content",
                         "current": current, "expected_after": after,
+                    })
+                else:
+                    would_restore.append({
+                        "journal_id": record["id"], "op_type": op_type,
+                        "target_memory_id": target, "fields": {},
                     })
     return {"would_restore": would_restore, "would_conflict": would_conflict}
 

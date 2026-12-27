@@ -131,11 +131,16 @@ def test_p4_2_collect_defers_numpy_until_clustering(make_cfg, monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", recording_import)
-    snapshot = collector.collect(make_cfg(), qdrant=qdrant)
+    original_cluster = collector._cluster
+    monkeypatch.setattr(collector, "_cluster", lambda *args, **kwargs: [])
+    cfg = make_cfg()
+    snapshot = collector.collect(cfg, qdrant=qdrant)
     assert imports == []
     assert snapshot.vectors["m1"] == [0.1, 0.2]
-    collector._cluster(snapshot, make_cfg())
+    monkeypatch.setattr(collector, "_cluster", original_cluster)
+    collector._cluster(snapshot, cfg)
     assert imports
+    assert snapshot.vectors["m1"].dtype == __import__("numpy").float32
 
 
 def test_p4_2_runtime_cosine_uses_exact_vectors(make_cfg):
