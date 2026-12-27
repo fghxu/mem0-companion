@@ -1486,6 +1486,59 @@ def test_run_partial_summary_contains_sanitized_errors(make_cfg, monkeypatch):
         led.close()
 
 
+def test_run_summary_excludes_raw_snapshot_and_proposal_text(make_cfg, monkeypatch):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector, runctl, resources, quiescence, committer
+
+    marker = "private-memory-text-marker"
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "plan"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = collector.Snapshot(
+        points={"m1": {"id": "m1", "payload": {
+            "user_id": cfg.user_id, "data": marker, "hash": "h", "updated_at": "u",
+        }}},
+        scanned_count=1,
+    )
+    proposal = {
+        "proposal_id": "p1", "run_id": "run-summary", "stage": "7B",
+        "action_type": "ORIENTATION", "target_memory_id": "m1", "text": marker,
+        "fields": {"note": marker}, "operations": [{"insert_payload": {"data": marker}}],
+    }
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Pipeline:
+        @staticmethod
+        def execute(*args, **kwargs):
+            return {
+                "proposals": [proposal], "operations": [], "errors": [],
+                "llm_calls": 0, "token_usage": {}, "antiborges": {},
+            }
+
+    result = runctl.run(
+        cfg, force=True, mode="plan", qdrant=FakeQdrantRest(),
+        collector=Collector, pipeline=Pipeline,
+    )
+    assert result["status"] == "PLANNED"
+    led = ledger.open_ledger(cfg)
+    try:
+        summary = json.loads(led.con.execute("SELECT summary_json FROM dream_runs").fetchone()[0])
+        assert marker not in json.dumps(summary)
+        assert summary["snapshot"]["active_managed_count"] == 1
+        assert summary["snapshot"]["scanned_count"] == 1
+        assert summary["proposals"][0]["proposal_id"] == "p1"
+        assert summary["prompt_version"]
+        assert summary["cluster_cache"] == {}
+    finally:
+        led.close()
+
+
 def test_runner_sanitizes_arbitrary_exception_text(make_cfg):
     from mem0_adapter.dream import models
 

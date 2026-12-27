@@ -177,6 +177,11 @@ def test_write_failure_diagnostics_are_sanitized(make_cfg):
         assert marker not in persisted
         assert "super-secret-value" not in persisted
         assert all(len(item) <= 300 for item in result["write_failures"])
+        row = led.con.execute(
+            "SELECT reject_reason FROM dream_proposals WHERE proposal_id='p1'"
+        ).fetchone()
+        assert marker not in row[0]
+        assert "super-secret-value" not in row[0]
     finally:
         led.close()
 
