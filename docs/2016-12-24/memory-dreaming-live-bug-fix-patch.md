@@ -57,7 +57,8 @@ this document; the specs below are what to implement.
 	helper) is not accepted as written: it keeps the deviation, reads the private members 
 	`_has_bm25_slot` and `_encode_bm25`, and silently falls back to dense only if mem0 renames 
 	them. Fix: B-3. The impact is real: with equal semantic scores, a dense-only Dream point 
-	scores 0.40 against 0.85 for a normal memory, so Dream artifacts rank low in the searches they exist to improve.
+	scores 0.40 against 0.85 for a normal memory, so Dream artifacts rank low in the searches 
+	they exist to improve.
 4. Bug 2, bearer token variable ignored. Not a common-code bug. `aws_bearer_token_env` and 
 	`_configure_bedrock_auth` exist only in the local repository. No change is needed for it. 
 	The general lesson (Dream built its own Bedrock client and skipped shared setup) is B-6.
