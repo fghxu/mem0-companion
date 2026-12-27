@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from urllib.parse import urlunsplit
 from typing import Callable
 
+from pydantic import ValidationError
+
 from mem0_adapter import llm_provider
 
 
@@ -32,6 +34,12 @@ class Endpoint:
 
 class StructuredOutputError(RuntimeError):
     pass
+
+
+def _diagnostic(value) -> str:
+    from mem0_adapter import llm_provider
+
+    return llm_provider._redact_secrets(str(value))[:300]
 
 
 class TokenBudget:
@@ -186,12 +194,14 @@ def _http_json(url: str, body: dict, *, headers: dict, timeout: float) -> dict:
             detail = json.dumps(json.loads(detail))
         except (TypeError, ValueError):
             pass
+        reason = "llm-config" if exc.code in (400, 422) else llm_provider.map_error(exc)
         raise llm_provider.LLMProviderError(
-            f"LLM HTTP {exc.code}: {detail[:1000]}", reason=llm_provider.map_error(exc)
+            f"LLM HTTP {exc.code}: {_diagnostic(detail)}", reason=reason
         ) from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise llm_provider.LLMProviderError(
-            f"LLM transport failed: {type(exc).__name__}: {exc}", reason=llm_provider.map_error(exc)
+            f"LLM transport failed: {type(exc).__name__}: {_diagnostic(exc)}",
+            reason=llm_provider.map_error(exc),
         ) from exc
 
 
@@ -277,6 +287,33 @@ def _converse_messages(messages: list[dict]) -> list[dict]:
     return out
 
 
+def _bedrock_reason(code: str) -> str:
+    if code in {
+        "AccessDeniedException", "UnrecognizedClientException",
+        "ExpiredTokenException", "UnauthorizedException",
+    }:
+        return "llm-auth"
+    if code in {"ThrottlingException", "TooManyRequestsException", "ServiceQuotaExceededException"}:
+        return "llm-throttled"
+    if code == "ModelTimeoutException":
+        return "llm-timeout"
+    if code == "ValidationException":
+        return "llm-config"
+    return "llm-unavailable"
+
+
+def _botocore_reason(exc) -> str:
+    import botocore.exceptions as bexc
+
+    if isinstance(exc, (bexc.NoCredentialsError, bexc.PartialCredentialsError)):
+        return "llm-auth"
+    if isinstance(exc, bexc.ParamValidationError):
+        return "llm-config"
+    if isinstance(exc, (bexc.ConnectTimeoutError, bexc.ReadTimeoutError)):
+        return "llm-timeout"
+    return "llm-unavailable"
+
+
 def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
     try:
         import boto3
@@ -321,7 +358,21 @@ def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
             "tools": tools,
             "toolChoice": {"tool": {"name": tool_name}} if request.get("tool_choice") else {"auto": {}},
         }
-    response = client.converse(**body)
+    import botocore.exceptions as bexc
+
+    try:
+        response = client.converse(**body)
+    except bexc.ClientError as exc:
+        error = exc.response.get("Error", {})
+        code = str(error.get("Code") or "ClientError")
+        message = str(error.get("Message") or "")[:300]
+        raise llm_provider.LLMProviderError(
+            f"Bedrock {code}: {_diagnostic(message)}", reason=_bedrock_reason(code)
+        ) from None
+    except bexc.BotoCoreError as exc:
+        raise llm_provider.LLMProviderError(
+            f"Bedrock {type(exc).__name__}", reason=_botocore_reason(exc)
+        ) from None
     for item in response.get("output", {}).get("message", {}).get("content") or []:
         if item.get("toolUse"):
             return item["toolUse"].get("input") or {}, response.get("usage") or {}
@@ -390,6 +441,14 @@ class StructuredLLM:
                 self._charge_usage(raw)
                 return parsed, raw
             except Exception as exc:
+                if isinstance(exc, llm_provider.LLMProviderError) and exc.reason in {
+                    "llm-auth", "llm-throttled", "llm-timeout", "llm-provider-missing",
+                }:
+                    raise
+                if isinstance(exc, ValidationError) and validation_attempts < 1:
+                    validation_attempts += 1
+                    messages[-1]["content"] += "\nValidation error: " + _diagnostic(exc)
+                    continue
                 text = str(exc).lower()
                 if any(word in text for word in ("tool", "tool_choice", "function", "response_format", "json_schema")):
                     rungs = ["tool_forced", "tool_auto", "json_schema", "json_object"]
@@ -400,13 +459,9 @@ class StructuredLLM:
                     if rung in rungs and rungs.index(rung) + 1 < len(rungs):
                         self.current_rung = rungs[rungs.index(rung) + 1]
                         continue
-                if "validation" in type(exc).__name__.lower() and validation_attempts < 1:
-                    validation_attempts += 1
-                    messages[-1]["content"] += "\nValidation error: " + str(exc)
-                    continue
-                if isinstance(exc, llm_provider.LLMProviderError) and exc.reason in ("llm-auth", "llm-unreachable", "llm-unavailable"):
+                if isinstance(exc, llm_provider.LLMProviderError):
                     raise
-                raise StructuredOutputError(str(exc)) from exc
+                raise StructuredOutputError(_diagnostic(exc)) from exc
 
     def _send(self, request: dict) -> dict:
         view = llm_provider.section_view(self.cfg, "llm" if self.tier == "fast" else "llm_smart")

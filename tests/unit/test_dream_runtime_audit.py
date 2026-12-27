@@ -1445,6 +1445,44 @@ def test_runner_disables_auth_tier_and_sanitizes_errors(make_cfg):
     assert all(len(item["error"]) <= 300 for item in runner.errors)
 
 
+def test_run_partial_summary_contains_sanitized_errors(make_cfg, monkeypatch):
+    from mem0_adapter import ledger, llm_provider
+    from mem0_adapter.dream import collector, models, runctl, resources, quiescence, committer
+
+    marker = "sk-private-summary-marker-123456"
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = collector.Snapshot()
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Client:
+        def call(self, model, **kwargs):
+            raise llm_provider.LLMProviderError(
+                f"{marker} api_key=super-secret-value", reason="llm-auth",
+            )
+
+    result = runctl.run(
+        cfg, force=True, mode="apply", qdrant=FakeQdrantRest(), collector=Collector,
+        llm_factory=lambda _tier: Client(),
+    )
+    assert result["status"] == "PARTIAL"
+    led = ledger.open_ledger(cfg)
+    try:
+        summary = json.loads(led.con.execute("SELECT summary_json FROM dream_runs").fetchone()[0])
+        assert summary["errors"]
+        assert marker not in json.dumps(summary)
+        assert "super-secret-value" not in json.dumps(summary)
+    finally:
+        led.close()
+
+
 def test_runner_disables_after_three_consecutive_unavailable_failures(make_cfg):
     from mem0_adapter import llm_provider
     from mem0_adapter.dream import models

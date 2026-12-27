@@ -272,6 +272,8 @@ class _Runner:
         self.llm_factory, self.memory_factory, self.log = llm_factory, memory_factory, log or (lambda *a, **k: None)
         self.budget = llm.TokenBudget(cfg)
         self.clients: dict[str, Any] = {}
+        self.disabled_tiers: set[str] = set()
+        self.consecutive_failures: dict[str, int] = {}
         self.proposals: list[dict] = []
         self.slices: dict[str, dict] = {}
         self.memos: list[dict] = []
@@ -313,7 +315,7 @@ class _Runner:
         return proposal
 
     def call(self, tier: str, model, records: list[dict], stage: str, unit: str, *, prompt_key: str):
-        if self.no_llm or not self.enabled(stage) or not records:
+        if self.no_llm or not self.enabled(stage) or not records or tier in self.disabled_tiers:
             return None
         if time.monotonic() - self.started >= float((getattr(self.cfg, "dream", {}) or {}).get("max_wall_seconds", 600)):
             self.partial = True
@@ -330,13 +332,28 @@ class _Runner:
                 user=prompts.build_user_message(records, str((getattr(self.cfg, "dream", {}) or {}).get("instructions") or "")),
             )
             self.llm_calls += 1
+            self.consecutive_failures[tier] = 0
             self.log("llm_call", stage=stage, tier=tier, unit=unit)
             return parsed, raw
         except Exception as exc:
             self.partial = True
-            self.errors.append({"stage": stage, "unit": unit, "error": str(exc)})
-            self.log("llm_error", stage=stage, tier=tier, unit=unit, error=str(exc))
+            reason = getattr(exc, "reason", None)
+            message = llm._diagnostic(exc)
+            self.errors.append({"stage": stage, "unit": unit, "error": message})
+            self.log("llm_error", stage=stage, tier=tier, unit=unit, error=message)
+            if reason == "llm-auth":
+                self._disable_tier(tier, stage)
+            elif reason in ("llm-unavailable", "llm-timeout"):
+                self.consecutive_failures[tier] = self.consecutive_failures.get(tier, 0) + 1
+                if self.consecutive_failures[tier] >= 3:
+                    self._disable_tier(tier, stage)
             return None
+
+    def _disable_tier(self, tier: str, stage: str) -> None:
+        if tier in self.disabled_tiers:
+            return
+        self.disabled_tiers.add(tier)
+        self.log("llm_tier_disabled", stage=stage, tier=tier)
 
     def memory(self):
         if self.memory_factory:
@@ -928,7 +945,10 @@ def _synthesis(run: _Runner) -> None:
                                                            text=parsed.text, categories=[parsed.domain_category], tags=parsed.tags, confidence=parsed.confidence)]
                         break
             except Exception as exc:
-                run.errors.append({"stage": "5", "unit": proposal["proposal_id"], "error": f"novelty: {exc}"})
+                run.errors.append({
+                    "stage": "5", "unit": proposal["proposal_id"],
+                    "error": llm._diagnostic(f"novelty: {exc}"),
+                })
 
 
 def _procedures(run: _Runner) -> None:

@@ -257,7 +257,7 @@ def test_structured_llm_does_not_retry_sdk_validation_error(make_cfg):
     with pytest.raises(dream_llm.StructuredOutputError) as exc:
         structured.call(Output, system="system", user=marker)
     assert len(calls) == 1
-    assert marker not in json.dumps(calls)
+    assert marker in json.dumps(calls[0])
 
 
 def test_structured_llm_pydantic_validation_gets_one_repair(make_cfg):
