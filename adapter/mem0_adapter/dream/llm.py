@@ -453,6 +453,7 @@ class StructuredLLM:
                     raise StructuredOutputError(_sdk_diagnostic(exc)) from None
                 if isinstance(exc, llm_provider.LLMProviderError) and exc.reason in {
                     "llm-auth", "llm-throttled", "llm-timeout", "llm-provider-missing",
+                    "llm-unreachable", "llm-unavailable",
                 }:
                     raise
                 if isinstance(exc, ValidationError) and validation_attempts < 1:

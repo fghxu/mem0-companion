@@ -126,6 +126,50 @@ def _diagnostic(value) -> str:
     return llm._diagnostic(value)
 
 
+def _summary_snapshot(snapshot) -> dict:
+    data = snapshot.as_dict()
+    recall_queue = []
+    for item in data.get("recall_queue") or []:
+        if isinstance(item, dict):
+            recall_queue.append({
+                key: item[key] for key in ("memory_id", "session_id", "injected_at")
+                if item.get(key) is not None
+            })
+    return {
+        "active_managed_count": data["active_managed_count"],
+        "scanned_count": getattr(snapshot, "scanned_count", 0),
+        "unmanaged_count": getattr(snapshot, "unmanaged_count", 0),
+        "clusters": data.get("clusters") or [],
+        "verification_queue": data.get("verification_queue") or [],
+        "refresh_queue": data.get("refresh_queue") or [],
+        "recall_queue": recall_queue,
+        "deferred_min_at": data.get("deferred_min_at"),
+        "watermark_at": data.get("watermark_at"),
+        "cluster_cache": data.get("cluster_cache") or {},
+        "clean_clusters": data.get("clean_clusters") or [],
+        "deferred_clusters": data.get("deferred_clusters") or [],
+        "evaluated_clusters": data.get("evaluated_clusters") or [],
+        "provenance_conflicts": data.get("provenance_conflicts") or [],
+    }
+
+
+def _summary_proposals(proposals: list[dict]) -> list[dict]:
+    keys = (
+        "proposal_id", "run_id", "stage", "action_type", "target_memory_id",
+        "parents", "source_memory_ids", "supporting_ids", "cluster_key", "confidence",
+    )
+    result = []
+    for proposal in proposals:
+        item = {key: proposal[key] for key in keys if key in proposal}
+        validation = proposal.get("validation")
+        if isinstance(validation, dict):
+            item["validation"] = {
+                key: validation[key] for key in ("status", "reject_rule") if key in validation
+            }
+        result.append(item)
+    return result
+
+
 def _write_log(cfg, event: str, **fields) -> None:
     from mem0_adapter import llm_provider
 
@@ -342,7 +386,8 @@ def run(
                     from mem0_adapter.dream import prompts
 
                     summary = {
-                        "snapshot": snapshot.as_dict(), "proposals": proposals,
+                        "snapshot": _summary_snapshot(snapshot),
+                        "proposals": _summary_proposals(proposals),
                         "prompt_version": prompts.PROMPT_VERSION,
                         "errors": result.get("errors") or [],
                         "llm_calls": result.get("llm_calls", 0),
@@ -352,14 +397,19 @@ def run(
                     }
                     if (result.get("validation") or {}).get("circuit_breaker"):
                         _finish_run(led, run_id, "CIRCUIT_BREAKER_TRIPPED", summary)
-                        return {"status": "CIRCUIT_BREAKER_TRIPPED", "run_id": run_id, "proposals": proposals}
+                        return {
+                            "status": "CIRCUIT_BREAKER_TRIPPED", "run_id": run_id,
+                            "proposals": proposals, "errors": summary["errors"],
+                            "llm_calls": summary["llm_calls"], "token_usage": summary["token_usage"],
+                        }
                     if mode == "plan" and not orient_only:
                         _finish_run(led, run_id, "PLANNED", summary)
                         return {
                             "status": "PLANNED", "run_id": run_id, "proposals": proposals,
                             "operations": result.get("operations") or [],
-                            "errors": result.get("errors") or [],
-                            "token_usage": result.get("token_usage") or {},
+                            "errors": summary["errors"],
+                            "llm_calls": summary["llm_calls"],
+                            "token_usage": summary["token_usage"],
                             "antiborges": result.get("antiborges") or {},
                         }
 
@@ -427,7 +477,10 @@ def run(
                 message = _diagnostic(exc)
                 _finish_run(led, run_id, "FAILED", {}, message)
                 _write_log(cfg, "run_failed", run_id=run_id, error=message)
-                return {"status": "FAILED", "run_id": run_id, "error": message}
+                return {
+                    "status": "FAILED", "run_id": run_id, "error": message,
+                    "errors": [{"error": message}], "llm_calls": 0, "token_usage": {},
+                }
             finally:
                 if own_ledger:
                     led.close()
