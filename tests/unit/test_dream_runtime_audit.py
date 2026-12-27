@@ -1866,7 +1866,7 @@ def test_c2_runner_provider_diagnostic_excludes_prompt_marker(make_cfg):
     assert marker not in persisted
 
 
-def test_dream_insert_uses_mem0_lemmatized_text(make_cfg, monkeypatch):
+def _check_lemmatizer_wiring(make_cfg, monkeypatch):
     from mem0_adapter.dream import collector, runtime
     from mem0.utils import lemmatization
 
@@ -1879,6 +1879,24 @@ def test_dream_insert_uses_mem0_lemmatized_text(make_cfg, monkeypatch):
         text="Running tests", categories=[], tags=[], confidence=0.8,
     )
     assert operation["insert_payload"]["text_lemmatized"] == "running test"
+
+
+def test_dream_insert_uses_mem0_lemmatized_text(make_cfg, monkeypatch):
+    _check_lemmatizer_wiring(make_cfg, monkeypatch)
+
+
+def test_c5_lemmatizer_wiring_does_not_require_mem0(make_cfg, monkeypatch):
+    class BlockMem0:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "mem0" or fullname.startswith("mem0."):
+                raise ModuleNotFoundError("mem0 blocked for C-5")
+            return None
+
+    for name in list(sys.modules):
+        if name == "mem0" or name.startswith("mem0."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [BlockMem0(), *sys.meta_path])
+    _check_lemmatizer_wiring(make_cfg, monkeypatch)
 
 
 def test_proposal_cluster_keys_match_members_explicit_keys_and_parents():
