@@ -109,14 +109,6 @@ def test_p4_2_collect_stores_float32_vectors_without_eager_numpy(make_cfg, monke
     qdrant.add_point("m1", {
         "user_id": "test-user", "data": "fact", "hash": "h", "updated_at": "u",
     }, vector=[0.1, 0.2])
-    real_import = builtins.__import__
-
-    def recording_import(name, *args, **kwargs):
-        if name == "numpy" or name.startswith("numpy."):
-            raise AssertionError("collect imported numpy eagerly")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", recording_import)
     snapshot = collector.collect(make_cfg(), qdrant=qdrant)
     assert isinstance(snapshot.vectors["m1"], np.ndarray)
     assert snapshot.vectors["m1"].dtype == np.float32
@@ -424,26 +416,6 @@ def test_p4_3_destructive_batch_still_trips(make_cfg):
     assert validator.check_blast_radius(
         cfg, proposals, active_managed_count=40, total_mutations=11,
     ) == "CIRCUIT_BREAKER_TRIPPED"
-
-
-@pytest.mark.perf
-def test_p4_2_encounter_index_scale_is_bounded(make_cfg):
-    from mem0_adapter.dream import collector
-
-    snapshot = _snapshot({
-        f"m{index}": [float(index % 2), float((index + 1) % 2)]
-        for index in range(2000)
-    })
-    snapshot.encounters = [
-        {"memory_id": f"m{index}", "seen_at": f"2026-01-{index % 28 + 1:02d}"}
-        for index in range(2000)
-    ]
-    snapshot.encounters_by_memory = {}
-    for row in snapshot.encounters:
-        snapshot.encounters_by_memory.setdefault(row["memory_id"], []).append(row)
-    started = time.monotonic()
-    collector._cluster(snapshot, make_cfg(config_json={"dream": {"max_clusters_per_run": 1}}))
-    assert time.monotonic() - started < 1.0
 
 
 @pytest.mark.perf

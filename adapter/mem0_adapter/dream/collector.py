@@ -23,6 +23,7 @@ from mem0_adapter import federation, payload_ops
 class Snapshot:
     points: dict[str, dict] = field(default_factory=dict)
     vectors: dict[str, Any] = field(default_factory=dict)
+    exact_vectors: dict[str, list[float]] = field(default_factory=dict, repr=False)
     encounters_by_memory: dict[str, list[dict]] = field(default_factory=dict)
     provenance: dict[str, dict] = field(default_factory=dict)
     states: dict[str, dict] = field(default_factory=dict)
@@ -332,7 +333,11 @@ class Stage1TimeoutError(RuntimeError):
     pass
 
 
-def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None):
+def _exact_vector(vectors, exact_vectors, memory_id):
+    return (exact_vectors or {}).get(memory_id, vectors[memory_id])
+
+
+def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None, exact_vectors=None):
     order = list(order)
     try:
         import numpy as np
@@ -347,7 +352,10 @@ def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None)
                 pairs_since_check += 1
                 if on_timeout is not None and pairs_since_check % 256 == 0:
                     on_timeout()
-                if _cosine(vectors[left], vectors[order[j]]) >= threshold:
+                if _cosine(
+                    _exact_vector(vectors, exact_vectors, left),
+                    _exact_vector(vectors, exact_vectors, order[j]),
+                ) >= threshold:
                     yield i, j
         return
 
@@ -385,7 +393,8 @@ def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None)
                 continue
             similarity = float(sims[row, column])
             if abs(similarity - threshold) <= 1e-4 and _cosine(
-                vectors[order[i]], vectors[order[j]]
+                _exact_vector(vectors, exact_vectors, order[i]),
+                _exact_vector(vectors, exact_vectors, order[j]),
             ) < threshold:
                 continue
             yield i, j
@@ -449,7 +458,7 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
         if snapshot.classification(point) in ("atomic", "dream")
         and not (point.get("payload") or point).get("archived")
         and memory_id not in snapshot.in_flight_ids
-        and snapshot.vectors.get(memory_id)
+        and memory_id in snapshot.vectors and len(snapshot.vectors[memory_id]) > 0
     ]
     if not eligible:
         return []
@@ -469,6 +478,7 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
     for i, j in _edges(
         snapshot.vectors, eligible, tight,
         on_numpy_missing=numpy_missing, on_timeout=check_timeout,
+        exact_vectors=snapshot.exact_vectors,
     ):
         union(eligible[i], eligible[j])
     groups: dict[str, list[str]] = {}
@@ -478,6 +488,7 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
     for i, j in _edges(
         snapshot.vectors, eligible, min(theme - 0.05, tight),
         on_numpy_missing=numpy_missing, on_timeout=check_timeout,
+        exact_vectors=snapshot.exact_vectors,
     ):
         left, right = eligible[i], eligible[j]
         if find(left) == find(right):
@@ -488,7 +499,10 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
             left_payload.get("project_id") and left_payload.get("project_id") == right_payload.get("project_id")
             and left_payload.get("categories") == right_payload.get("categories")
         )
-        if _cosine(snapshot.vectors[left], snapshot.vectors[right]) >= theme - (0.05 if same_project else 0):
+        if _cosine(
+            _exact_vector(snapshot.vectors, snapshot.exact_vectors, left),
+            _exact_vector(snapshot.vectors, snapshot.exact_vectors, right),
+        ) >= theme - (0.05 if same_project else 0):
             left_session = str((snapshot.provenance.get(left) or {}).get("session_id") or "")
             right_session = str((snapshot.provenance.get(right) or {}).get("session_id") or "")
             if left_session != right_session:
@@ -617,7 +631,13 @@ def collect(
             snapshot.tokens[memory_id] = payload_ops.token(payload)
             vector = _vector(record)
             if vector is not None:
-                snapshot.vectors[memory_id] = vector
+                snapshot.exact_vectors[memory_id] = vector
+                try:
+                    import numpy as np
+                except ImportError:
+                    snapshot.vectors[memory_id] = vector
+                else:
+                    snapshot.vectors[memory_id] = np.asarray(vector, dtype=np.float32)
             if provenance is not None:
                 snapshot.provenance[memory_id] = provenance
             if state is not None:
