@@ -813,6 +813,65 @@ def test_orient_only_writes_index_without_qdrant_snapshot(make_cfg, monkeypatch)
         led.close()
 
 
+def _run_p4_9(make_cfg, monkeypatch, **run_options):
+    from mem0_adapter.dream import collector, runctl, resources, quiescence, committer
+
+    cfg = make_cfg(config_json={"dream": {
+        "enabled": True, "mode": "apply", "orientation_enabled": False,
+        "wiki_enabled": False,
+    }})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = collector.Snapshot()
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    result = runctl.run(
+        cfg, force=True, qdrant=FakeQdrantRest(), collector=Collector,
+        no_llm=True, **run_options,
+    )
+    return cfg, result
+
+
+def test_p4_9_default_apply_with_orientation_disabled_skips_stage_7b(make_cfg, monkeypatch):
+    from mem0_adapter import ledger, orientation
+
+    cfg, result = _run_p4_9(make_cfg, monkeypatch)
+    assert result["status"] == "COMPLETED"
+    assert not any(proposal.get("stage") == "7B" for proposal in result["proposals"])
+    assert not orientation.index_path(cfg).exists()
+    led = ledger.open_ledger(cfg)
+    try:
+        assert led.con.execute("SELECT op_type FROM dream_journal").fetchall() == []
+    finally:
+        led.close()
+
+
+@pytest.mark.parametrize("run_options", [{"orient_only": True}, {"stages": "7B"}])
+def test_p4_9_explicit_orientation_requests_write_index_with_flag_disabled(
+    make_cfg, monkeypatch, run_options
+):
+    from mem0_adapter import ledger, orientation
+
+    cfg, result = _run_p4_9(make_cfg, monkeypatch, **run_options)
+    assert result["status"] == "COMPLETED"
+    assert any(
+        proposal.get("stage") == "7B" and proposal.get("action_type") == "ORIENTATION"
+        for proposal in result["proposals"]
+    )
+    assert orientation.index_path(cfg).is_file()
+    led = ledger.open_ledger(cfg)
+    try:
+        assert led.con.execute("SELECT op_type FROM dream_journal").fetchall() == [("INDEX_WRITE",)]
+    finally:
+        led.close()
+
+
 def _qdrant_for_snapshot(snapshot):
     qdrant = FakeQdrantRest()
     for memory_id, point in snapshot.points.items():
