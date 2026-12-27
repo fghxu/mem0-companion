@@ -1868,9 +1868,14 @@ def test_c2_runner_provider_diagnostic_excludes_prompt_marker(make_cfg):
 
 def _check_lemmatizer_wiring(make_cfg, monkeypatch):
     from mem0_adapter.dream import collector, runtime
-    from mem0.utils import lemmatization
 
-    monkeypatch.setattr(lemmatization, "lemmatize_for_bm25", lambda text: "running test")
+    mem0 = types.ModuleType("mem0")
+    utils = types.ModuleType("mem0.utils")
+    lemmatization = types.ModuleType("mem0.utils.lemmatization")
+    lemmatization.lemmatize_for_bm25 = lambda text: "running test"
+    monkeypatch.setitem(sys.modules, "mem0", mem0)
+    monkeypatch.setitem(sys.modules, "mem0.utils", utils)
+    monkeypatch.setitem(sys.modules, "mem0.utils.lemmatization", lemmatization)
     cfg = make_cfg()
     snapshot = collector.Snapshot()
     proposal = {"proposal_id": "p1", "parents": []}
