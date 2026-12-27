@@ -652,3 +652,54 @@ def test_c3_invalid_consolidation_category_gets_repair(make_cfg):
     assert len(calls) == 2
     assert "categories.0: Input should be" in calls[1]["messages"][-1]["content"]
     assert "debugging" not in calls[1]["messages"][-1]["content"]
+
+
+def test_c4_openai_json_object_contains_schema_instruction(make_cfg):
+    from pydantic import BaseModel
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        value: str
+
+    seen = {}
+
+    def sender(endpoint, rung, request, schema):
+        seen.update(request)
+        return Output(value="ok").model_dump()
+
+    cfg = _cfg(make_cfg, smart={
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+        "structured_mode": "json_object",
+    })
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
+    structured.call(Output, system="system", user="user")
+    content = seen["messages"][-1]["content"]
+    assert "Reply with one JSON object" in content
+    assert "value" in content
+
+
+def test_c4_json_object_instruction_is_not_duplicated_on_repair(make_cfg):
+    from pydantic import BaseModel
+    from mem0_adapter.dream import llm as dream_llm
+
+    class Output(BaseModel):
+        value: str
+
+    calls = []
+
+    def sender(endpoint, rung, request, schema):
+        calls.append(request)
+        if len(calls) == 1:
+            return {}
+        return Output(value="ok").model_dump()
+
+    cfg = _cfg(make_cfg, smart={
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+        "structured_mode": "json_object",
+    })
+    structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
+    result, _ = structured.call(Output, system="system", user="user")
+    assert result.value == "ok"
+    assert len(calls) == 2
+    for request in calls:
+        assert request["messages"][-1]["content"].count("Reply with one JSON object") == 1
