@@ -27,6 +27,37 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def prune_recovery_artifacts(cfg, led, client) -> list[str]:
+    dream = getattr(cfg, "dream", {}) or {}
+    retention = int(dream.get("snapshot_retention_count", 5))
+    runs = rows(led.con.execute(
+        "SELECT run_id,qdrant_snapshot_name,ledger_backup_path FROM dream_runs "
+        "WHERE user_id=? AND qdrant_snapshot_name IS NOT NULL "
+        "ORDER BY started_at DESC,run_id DESC",
+        (led.user_id,),
+    ))
+    pruned = []
+    for run in reversed(runs[retention:]):
+        name = str(run["qdrant_snapshot_name"])
+        try:
+            client.delete_snapshot(name)
+        except Exception as exc:
+            from mem0_adapter.dream import runctl
+
+            runctl._write_log(cfg, "dream_snapshot_delete_failed", run_id=run["run_id"], error=_diagnostic(exc))
+            continue
+        backup_path = run.get("ledger_backup_path")
+        if backup_path:
+            try:
+                Path(backup_path).unlink(missing_ok=True)
+            except OSError as exc:
+                from mem0_adapter.dream import runctl
+
+                runctl._write_log(cfg, "dream_backup_delete_failed", run_id=run["run_id"], error=_diagnostic(exc))
+        pruned.append(name)
+    return pruned
+
+
 # Stage 2 is split into deterministic, fast-tier and smart-tier passes.  Keep
 # the legacy umbrella stage after its more specific passes, and before Stage 3.
 STAGE_ORDER = {
@@ -1271,17 +1302,20 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
     )
     led.con.execute("UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?", (now_iso(), led.user_id))
     status = "PARTIAL" if mismatches or aborted_count or write_failures or conflicts else "COMPLETED"
+    pruned = prune_recovery_artifacts(cfg, led, client) if status in ("COMPLETED", "PARTIAL") else []
     led.con.execute("UPDATE dream_runs SET status=?,completed_at=?,summary_json=? WHERE run_id=?",
                     (status, now_iso(), json.dumps({
                         "mismatches": mismatches, "aborted": aborted_count,
                         "write_failures": write_failures,
                         "conflicts": [item.get("proposal_id") for item in conflicts],
+                        "pruned_snapshots": pruned,
                     }), run_id))
     led.con.commit()
     return {
         "status": status, "applied": applied_count, "aborted": aborted_count,
         "write_failures": write_failures, "mismatches": mismatches,
         "conflicts": [item.get("proposal_id") for item in conflicts],
+        "pruned_snapshots": pruned,
     }
 
 
@@ -1493,9 +1527,10 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
             (led.user_id, "3.0.0", run_id, watermark, now_iso()),
         )
         led.con.execute("UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?", (now_iso(), led.user_id))
+    pruned = prune_recovery_artifacts(cfg, led, client) if status in ("COMPLETED", "PARTIAL") else []
     led.con.execute(
         "UPDATE dream_runs SET status=?,completed_at=?,summary_json=? WHERE run_id=? AND user_id=?",
-        (status, now_iso(), json.dumps({"mismatches": mismatches, "aborted": aborted_count, "write_failures": write_failures, "conflicts": [item.get("proposal_id") for item in conflicts]}), run_id, led.user_id),
+        (status, now_iso(), json.dumps({"mismatches": mismatches, "aborted": aborted_count, "write_failures": write_failures, "conflicts": [item.get("proposal_id") for item in conflicts], "pruned_snapshots": pruned}), run_id, led.user_id),
     )
     led.con.commit()
     applied_proposal_ids = [
@@ -1504,7 +1539,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
             (run_id, led.user_id),
         ).fetchall()
     ]
-    return {"status": status, "applied": applied_count, "aborted": aborted_count, "write_failures": write_failures, "mismatches": mismatches, "conflicts": [item.get("proposal_id") for item in conflicts], "applied_proposal_ids": applied_proposal_ids}
+    return {"status": status, "applied": applied_count, "aborted": aborted_count, "write_failures": write_failures, "mismatches": mismatches, "conflicts": [item.get("proposal_id") for item in conflicts], "applied_proposal_ids": applied_proposal_ids, "pruned_snapshots": pruned}
 
 
 __all__ = ["commit", "ledger_images", "rows", "now_iso"]

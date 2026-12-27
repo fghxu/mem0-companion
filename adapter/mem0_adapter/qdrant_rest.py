@@ -174,6 +174,15 @@ class QdrantRest:
             {"points": list(ids)},
         )
 
+    def list_snapshots(self) -> list[dict]:
+        out = _request("GET", f"{self.base}/collections/{self.collection}/snapshots")
+        return list(out.get("result") or [])
+
+    def delete_snapshot(self, name: str) -> None:
+        _request(
+            "DELETE", f"{self.base}/collections/{self.collection}/snapshots/{name}",
+        )
+
     def snapshot(self) -> str | None:
         try:
             out = _request(
