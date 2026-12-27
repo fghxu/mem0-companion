@@ -1689,6 +1689,10 @@ Run-level rules:
    - Stage 9 rules 1, 2, 3 and 9 apply.
    - Stage 10 executes only the `INDEX_WRITE`, journaled under a run with `mode="orient"`. It takes no Qdrant snapshot, because Qdrant is untouched.
 
+### 9.12.1 Windows scheduler logon behavior
+
+The Windows task is registered for the current user with `LogonType Interactive`; it runs only while that user is logged on. `StartWhenAvailable` belongs in `<Settings>`, not `<CalendarTrigger>`.
+
 ### 9.13 LLM schemas (`dream/models.py`, Pydantic v2)
 
 ```python
