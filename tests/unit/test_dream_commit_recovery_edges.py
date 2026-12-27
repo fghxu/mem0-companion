@@ -33,6 +33,7 @@ def test_new_insert_rolls_back_and_restores_ledger_images(make_cfg):
 
     cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
     q = FakeQdrantRest()
+    memory = FakeMemory(q)
     led = _run(cfg)
     target = committer.artifact_id("new-proposal")
     try:
@@ -50,7 +51,7 @@ def test_new_insert_rolls_back_and_restores_ledger_images(make_cfg):
                 "how_verified_json": "{}", "traps_json": "[]", "stale": 0, "text_hash": "h",
                 "char_count": 8, "dream_model": "dream", "created_at": "2026-01-01", "updated_at": "2026-01-01",
             }},
-        }], qdrant=q, memory_factory=lambda: type("Mem", (), {"embedding_model": type("E", (), {"embed": lambda self, text, action: [0.1]})()})())
+        }], qdrant=q, memory_factory=lambda: memory)
         assert result["status"] == "COMPLETED"
         row = led.con.execute("SELECT fields_json,ledger_before_json FROM dream_journal").fetchone()
         assert json.loads(row[0]) == {}
@@ -309,13 +310,14 @@ def test_rollback_refresh_restores_previous_dense_vector(make_cfg):
             "insert_payload": {**old, "data": "new text", "hash": "new-hash",
                                "updated_at": "2026-01-02T00:00:00Z", "rev": 2},
             "expected_token": payload_ops.token(old), "parents": [],
-        }], qdrant=q)
+        }], qdrant=q, memory_factory=lambda: memory)
         assert result["status"] == "COMPLETED"
         assert q.vectors["artifact"] == [0.2]
         committer.rollback_run(cfg, led, "run-recovery", qdrant=q, memory_factory=lambda: memory)
         assert q.points["artifact"]["data"] == "old text"
         assert q.points["artifact"]["hash"] == "old-hash"
         assert q.vectors["artifact"] == old_vector
+        assert len(memory.vector_store.insert_calls) == 2
     finally:
         led.close()
 

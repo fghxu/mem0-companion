@@ -196,6 +196,7 @@ def test_commit_insert_is_journaled_and_read_back(make_cfg):
 
     cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
     q = FakeQdrantRest()
+    memory = FakeMemory(q)
     led = ledger.open_ledger(cfg)
     led.con.execute(
         "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,data_dir,started_at,heartbeat_at) "
@@ -208,9 +209,10 @@ def test_commit_insert_is_journaled_and_read_back(make_cfg):
             "run_id": "run-1", "proposal_id": "p1", "op_type": "QDRANT_INSERT",
             "target_memory_id": committer.artifact_id("p1"), "insert_payload": {"data": "artifact", "hash": "h"},
             "vector": [0.1], "expected_token": {},
-        }], qdrant=q, run_started_at="2026-01-01T00:00:00Z")
+        }], qdrant=q, memory_factory=lambda: memory, run_started_at="2026-01-01T00:00:00Z")
         assert result["status"] == "COMPLETED"
         assert committer.artifact_id("p1") in q.points
+        assert memory.vector_store.insert_calls
         assert led.con.execute("SELECT status FROM dream_journal").fetchone()[0] == "APPLIED"
     finally:
         led.close()
@@ -1397,6 +1399,21 @@ def test_wiki_source_cas_rejects_changed_parent(make_cfg):
     })
     assert result["status"] == "ABORTED_CAS"
     assert result["reject_reason"] == "cas-changed"
+
+
+def test_dream_insert_uses_mem0_lemmatized_text(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector, runtime
+    from mem0.utils import lemmatization
+
+    monkeypatch.setattr(lemmatization, "lemmatize_for_bm25", lambda text: "running test")
+    cfg = make_cfg()
+    snapshot = collector.Snapshot()
+    proposal = {"proposal_id": "p1", "parents": []}
+    operation = runtime._insert(
+        proposal, snapshot, cfg, "run-1", kind="synthesis",
+        text="Running tests", categories=[], tags=[], confidence=0.8,
+    )
+    assert operation["insert_payload"]["text_lemmatized"] == "running test"
 
 
 def test_proposal_cluster_keys_match_members_explicit_keys_and_parents():
