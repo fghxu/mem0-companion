@@ -13,7 +13,7 @@ for _p in (ROOT / "adapter", ROOT / "adapter" / "core"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from conftest import FakeQdrantRest, seed_session_row
+from conftest import FakeMemory, FakeQdrantRest, seed_session_row
 
 
 def test_collector_excludes_other_users_and_defers_inflight_seeds(make_cfg):
@@ -1397,3 +1397,116 @@ def test_wiki_source_cas_rejects_changed_parent(make_cfg):
     })
     assert result["status"] == "ABORTED_CAS"
     assert result["reject_reason"] == "cas-changed"
+
+
+def test_proposal_cluster_keys_match_members_explicit_keys_and_parents():
+    from mem0_adapter.dream import collector, runctl
+
+    snapshot = collector.Snapshot(cluster_keys={("a", "b"): "k1"})
+    proposals = [
+        {"target_memory_id": "a"},
+        {"target_memory_id": "missing", "cluster_key": "explicit"},
+        {"parents": ["b"]},
+        {"target_memory_id": "missing"},
+    ]
+    assert runctl._proposal_cluster_keys(snapshot, proposals) == {"k1", "explicit"}
+    assert runctl._proposal_cluster_keys(snapshot, [proposals[-1]]) == set()
+
+
+def test_cache_statuses_mark_only_applied_proposal_clusters_processed():
+    from mem0_adapter.dream import collector, runctl
+
+    snapshot = collector.Snapshot(
+        cluster_keys={("a", "b"): "k1", ("c", "d"): "k2"},
+        evaluated_clusters=[["a", "b"], ["c", "d"]],
+    )
+    proposals = [
+        {"proposal_id": "p1", "target_memory_id": "a"},
+        {"proposal_id": "p2", "target_memory_id": "c"},
+    ]
+    assert runctl._cache_statuses(snapshot, proposals, applied_ids=["p1"]) == {
+        "k1": "PROCESSED", "k2": "CLEAN",
+    }
+
+
+def test_plan_run_with_orientation_proposal_does_not_fail_cluster_cache(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector, runctl, resources, quiescence, committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "plan"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = collector.Snapshot(
+        cluster_keys={("a", "b"): "k1"}, clusters=[["a", "b"]],
+        evaluated_clusters=[["a", "b"]],
+    )
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Pipeline:
+        @staticmethod
+        def execute(*args, **kwargs):
+            return {
+                "proposals": [{
+                    "proposal_id": "orientation", "stage": "7B",
+                    "action_type": "ORIENTATION", "cluster_key": "",
+                }],
+                "operations": [], "errors": [], "token_usage": {},
+            }
+
+    result = runctl.run(
+        cfg, force=True, mode="plan", qdrant=FakeQdrantRest(),
+        collector=Collector, pipeline=Pipeline,
+    )
+    assert result["status"] == "PLANNED"
+
+
+def test_real_pipeline_with_cluster_and_orientation_returns_planned(make_cfg, monkeypatch):
+    from mem0_adapter.dream import models, runctl, resources, quiescence, committer
+
+    cfg = make_cfg(config_json={"dream": {
+        "enabled": True, "mode": "plan", "orientation_enabled": True,
+        "wiki_enabled": False,
+    }})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = _triage_snapshot(cfg)
+    snapshot.evaluated_clusters = [["old", "new"]]
+    qdrant = _qdrant_for_snapshot(snapshot)
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Client:
+        def call(self, model, **kwargs):
+            if model is models.ClusterTriage:
+                parsed = models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="SEMANTIC_DUP", member_ids=["old", "new"], winner_id="old",
+                    confidence=0.9, rationale="The records describe the same choice.",
+                )])
+            elif model is models.ConsolidationProposal:
+                parsed = models.ConsolidationProposal(
+                    outcome="WINNER", source_ids=["old", "new"], winner_id="old",
+                    archive_ids=["new"],
+                )
+            elif model is models.CategoryBatch:
+                parsed = models.CategoryBatch(assignments=[])
+            elif model is models.OrientationProposal:
+                parsed = models.OrientationProposal()
+            else:
+                raise AssertionError(f"unexpected Dream model: {model}")
+            return parsed, parsed.model_dump()
+
+    result = runctl.run(
+        cfg, force=True, mode="plan", qdrant=qdrant, collector=Collector,
+        llm_factory=lambda _tier: Client(),
+    )
+    assert result["status"] == "PLANNED", result
