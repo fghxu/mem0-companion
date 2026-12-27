@@ -947,7 +947,7 @@ def _synthesis(run: _Runner) -> None:
             except Exception as exc:
                 run.errors.append({
                     "stage": "5", "unit": proposal["proposal_id"],
-                    "error": llm._diagnostic(f"novelty: {exc}"),
+                    "error": llm._diagnostic(exc),
                 })
 
 

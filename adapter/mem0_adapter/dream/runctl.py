@@ -127,10 +127,8 @@ def _diagnostic(value) -> str:
 
 
 def _write_log(cfg, event: str, **fields) -> None:
-    from mem0_adapter import llm_provider
-
     fields = {
-        key: _diagnostic(value) if isinstance(value, str) else value
+        key: _diagnostic(value) if isinstance(value, BaseException) else value
         for key, value in fields.items()
     }
     directory = Path(cfg.shared_dir) / "dream" / "logs"

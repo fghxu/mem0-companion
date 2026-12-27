@@ -37,9 +37,17 @@ class StructuredOutputError(RuntimeError):
 
 
 def _diagnostic(value) -> str:
+    if isinstance(value, BaseException):
+        reason = getattr(value, "reason", None)
+        suffix = f" ({reason})" if reason else ""
+        return f"{type(value).__name__}{suffix}"[:300]
     from mem0_adapter import llm_provider
 
     return llm_provider._redact_secrets(str(value))[:300]
+
+
+def _sdk_diagnostic(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: SDK request validation failed"
 
 
 class TokenBudget:
@@ -441,6 +449,8 @@ class StructuredLLM:
                 self._charge_usage(raw)
                 return parsed, raw
             except Exception as exc:
+                if type(exc).__name__ in {"ParamValidationError", "ValidationException"}:
+                    raise StructuredOutputError(_sdk_diagnostic(exc)) from None
                 if isinstance(exc, llm_provider.LLMProviderError) and exc.reason in {
                     "llm-auth", "llm-throttled", "llm-timeout", "llm-provider-missing",
                 }:
