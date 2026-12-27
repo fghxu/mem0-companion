@@ -23,7 +23,6 @@ from mem0_adapter import federation, payload_ops
 class Snapshot:
     points: dict[str, dict] = field(default_factory=dict)
     vectors: dict[str, Any] = field(default_factory=dict)
-    vector_matrix: Any = field(default=None, repr=False)
     encounters_by_memory: dict[str, list[dict]] = field(default_factory=dict)
     provenance: dict[str, dict] = field(default_factory=dict)
     states: dict[str, dict] = field(default_factory=dict)
@@ -333,7 +332,7 @@ class Stage1TimeoutError(RuntimeError):
     pass
 
 
-def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None, matrix=None):
+def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None):
     order = list(order)
     try:
         import numpy as np
@@ -354,24 +353,21 @@ def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None,
 
     if not order:
         return
-    if matrix is None:
-        dimension = len(vectors[order[0]])
-        matrix = np.zeros((len(order), dimension), dtype=np.float32)
-        valid = np.zeros(len(order), dtype=bool)
-        for index, memory_id in enumerate(order):
-            value = vectors[memory_id]
-            try:
-                row = np.asarray(value, dtype=np.float32)
-            except (TypeError, ValueError):
-                continue
-            if row.ndim != 1 or len(row) != dimension or not np.isfinite(row).all():
-                continue
-            norm = np.linalg.norm(row)
-            if norm > 0:
-                matrix[index] = row / norm
-                valid[index] = True
-    else:
-        valid = np.linalg.norm(matrix, axis=1) > 0
+    dimension = len(vectors[order[0]])
+    matrix = np.zeros((len(order), dimension), dtype=np.float32)
+    valid = np.zeros(len(order), dtype=bool)
+    for index, memory_id in enumerate(order):
+        value = vectors[memory_id]
+        try:
+            row = np.asarray(value, dtype=np.float32)
+        except (TypeError, ValueError):
+            continue
+        if row.ndim != 1 or len(row) != dimension or not np.isfinite(row).all():
+            continue
+        norm = np.linalg.norm(row)
+        if norm > 0:
+            matrix[index] = row / norm
+            valid[index] = True
     for start in range(0, len(order), 1024):
         if on_timeout is not None:
             on_timeout()
@@ -470,10 +466,9 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
         if left_root != right_root:
             parent[right_root] = left_root
 
-    matrix = getattr(snapshot, "vector_matrix", None)
     for i, j in _edges(
         snapshot.vectors, eligible, tight,
-        on_numpy_missing=numpy_missing, on_timeout=check_timeout, matrix=matrix,
+        on_numpy_missing=numpy_missing, on_timeout=check_timeout,
     ):
         union(eligible[i], eligible[j])
     groups: dict[str, list[str]] = {}
@@ -482,7 +477,7 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
     clusters = [sorted(group) for group in groups.values() if len(group) >= 2]
     for i, j in _edges(
         snapshot.vectors, eligible, min(theme - 0.05, tight),
-        on_numpy_missing=numpy_missing, on_timeout=check_timeout, matrix=matrix,
+        on_numpy_missing=numpy_missing, on_timeout=check_timeout,
     ):
         left, right = eligible[i], eligible[j]
         if find(left) == find(right):
@@ -645,24 +640,6 @@ def collect(
                     snapshot.in_flight_ids.add(memory_id)
         snapshot.lineage = lineage
         snapshot.encounters = encounters
-        try:
-            import numpy as np
-        except ImportError:
-            np = None
-        if np is not None and snapshot.vectors:
-            dimension = len(next(iter(snapshot.vectors.values())))
-            matrix = np.zeros((len(snapshot.vectors), dimension), dtype=np.float32)
-            for index, (memory_id, value) in enumerate(snapshot.vectors.items()):
-                try:
-                    row = np.asarray(value, dtype=np.float32)
-                except (TypeError, ValueError):
-                    continue
-                if row.ndim != 1 or len(row) != dimension or not np.isfinite(row).all():
-                    continue
-                norm = np.linalg.norm(row)
-                if norm > 0:
-                    matrix[index] = row / norm
-            snapshot.vector_matrix = matrix
         snapshot.encounters_by_memory = {}
         for row in encounters:
             snapshot.encounters_by_memory.setdefault(str(row.get("memory_id") or ""), []).append(row)
