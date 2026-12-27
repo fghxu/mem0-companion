@@ -182,6 +182,86 @@ def test_p4_5_retention_delete_failure_does_not_fail_commit(make_cfg, monkeypatc
         led.close()
 
 
+def test_p4_7_reconcile_fails_stale_running_rows(make_cfg):
+    from datetime import datetime, timezone
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "plan"}})
+    led = _run(cfg, "stale-running")
+    other_user = _run(cfg, "other-user")
+    try:
+        led.con.execute(
+            "UPDATE dream_runs SET status='RUNNING',heartbeat_at=? WHERE run_id=?",
+            ("2026-01-01T00:00:00Z", "stale-running"),
+        )
+        led.con.execute(
+            "UPDATE dream_runs SET user_id='someone-else' WHERE run_id=?", ("other-user",),
+        )
+        led.con.commit()
+        result = committer.reconcile_runs(
+            cfg, led, qdrant=FakeQdrantRest(),
+            now=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        )
+        assert result["status"] == "OK"
+        row = led.con.execute(
+            "SELECT status,error_detail,completed_at FROM dream_runs WHERE run_id='stale-running'"
+        ).fetchone()
+        assert row[0] == "FAILED"
+        assert row[1] == "killed-or-crashed"
+        assert row[2]
+        assert led.con.execute(
+            "SELECT status FROM dream_runs WHERE run_id='other-user'"
+        ).fetchone()[0] == "COMMITTING"
+    finally:
+        led.close()
+        other_user.close()
+
+
+def test_p4_8_dry_run_reports_restore_and_conflicts(make_cfg):
+    from mem0_adapter import payload_ops
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", {
+        "user_id": cfg.user_id, "data": "old", "hash": "old",
+        "updated_at": "old", "rev": 1, "epistemic_status": "unverifiable",
+    })
+    led = _run(cfg)
+    try:
+        operation = _patch_operation(cfg, qdrant)
+        operation["fields"] = {"epistemic_status": "transcript_verified"}
+        result = committer.commit_operations(cfg, led, [operation], qdrant=qdrant)
+        assert result["status"] == "COMPLETED", result
+        before = dict(qdrant.points["m1"])
+        journal_before = led.con.execute(
+            "SELECT status,fields_json FROM dream_journal"
+        ).fetchone()
+        plan = committer.rollback_run(cfg, led, "run-recovery", qdrant=qdrant, dry_run=True)
+        assert plan["status"] == "DRY_RUN"
+        assert len(plan["would_restore"]) == 1
+        item = plan["would_restore"][0]
+        assert item["op_type"] == "QDRANT_PATCH"
+        assert item["target_memory_id"] == "m1"
+        assert item["fields"]["epistemic_status"] == {
+            "current": "transcript_verified", "restore_to": "unverifiable", "will_restore": True,
+        }
+        assert plan["would_conflict"] == []
+        assert qdrant.points["m1"] == before
+        assert led.con.execute("SELECT status,fields_json FROM dream_journal").fetchone() == journal_before
+
+        qdrant.points["m1"]["epistemic_status"] = "user_asserted"
+        conflicted = committer.rollback_run(cfg, led, "run-recovery", qdrant=qdrant, dry_run=True)
+        assert conflicted["would_restore"] == []
+        assert conflicted["would_conflict"] == [{
+            "journal_id": item["journal_id"], "op_type": "QDRANT_PATCH",
+            "target_memory_id": "m1", "field": "epistemic_status",
+            "current": "user_asserted", "expected_after": "transcript_verified",
+        }]
+    finally:
+        led.close()
+
+
 def test_p4_6_index_only_commit_records_null_snapshot(make_cfg, tmp_path):
     from mem0_adapter.dream import committer
 
