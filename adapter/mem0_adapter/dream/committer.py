@@ -337,7 +337,65 @@ def reconcile_runs(cfg, led, *, qdrant=None, now: datetime | None = None, memory
                 (_now_iso(), run_id, led.user_id),
             )
             led.con.commit()
+    led.con.execute(
+        "UPDATE dream_runs SET status='FAILED',error_detail='killed-or-crashed',completed_at=? "
+        "WHERE user_id=? AND status='RUNNING'",
+        (_now_iso(), led.user_id),
+    )
+    led.con.commit()
     return {"status": "ROLLED_BACK_AFTER_CRASH" if stale else "OK", "runs": stale, "conflicts": conflicts}
+
+
+def _dry_run_rollback(client, rows: list[dict]) -> dict:
+    would_restore = []
+    would_conflict = []
+    for record in rows:
+        op_type = record["op_type"]
+        target = str(record["target_memory_id"])
+        fields = json.loads(record.get("fields_json") or "{}")
+        if op_type in ("QDRANT_PATCH", "QDRANT_INSERT"):
+            current_records = client.retrieve([target], with_vector=False)
+            current = (current_records[0].get("payload") or {}) if current_records else {}
+            changes = {}
+            for field, pair in fields.items():
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    continue
+                before, after = pair
+                value = current.get(field)
+                if value == after and before != after:
+                    changes[field] = {
+                        "current": value, "restore_to": before, "will_restore": True,
+                    }
+                elif value != before:
+                    would_conflict.append({
+                        "journal_id": record["id"], "op_type": op_type,
+                        "target_memory_id": target, "field": field,
+                        "current": value, "expected_after": after,
+                    })
+            if changes:
+                would_restore.append({
+                    "journal_id": record["id"], "op_type": op_type,
+                    "target_memory_id": target, "fields": changes,
+                })
+        elif op_type == "INDEX_WRITE":
+            content = fields.get("content") or []
+            if isinstance(content, list) and len(content) == 2:
+                before, after = content
+                path = Path(json.loads(record.get("insert_payload_json") or "{}").get("path") or "")
+                current = path.read_text(encoding="utf-8") if path.is_file() else None
+                if current == after and before != after:
+                    would_restore.append({
+                        "journal_id": record["id"], "op_type": op_type,
+                        "target_memory_id": target,
+                        "fields": {"content": {"current": current, "restore_to": before, "will_restore": True}},
+                    })
+                elif current != before:
+                    would_conflict.append({
+                        "journal_id": record["id"], "op_type": op_type,
+                        "target_memory_id": target, "field": "content",
+                        "current": current, "expected_after": after,
+                    })
+    return {"would_restore": would_restore, "would_conflict": would_conflict}
 
 
 def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, dry_run: bool = False, memory_factory=None) -> dict:
@@ -352,11 +410,15 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
     )) if targets else []
     if later and not cascade:
         return {"status": "REFUSED", "reason": "later-completed-run", "later_runs": [row["run_id"] for row in later]}
+    rows = _rows(led.con.execute("SELECT * FROM dream_journal WHERE run_id=? AND user_id=? AND status='APPLIED' ORDER BY seq DESC", (run_id, led.user_id)))
     if dry_run:
-        return {"status": "DRY_RUN", "run_id": run_id, "later_runs": [row["run_id"] for row in later]}
+        plan = _dry_run_rollback(client, rows)
+        return {
+            "status": "DRY_RUN", "run_id": run_id,
+            "later_runs": [row["run_id"] for row in later], **plan,
+        }
     for later_run in sorted((row["run_id"] for row in later), reverse=True):
         rollback_run(cfg, led, later_run, qdrant=client, cascade=True, memory_factory=memory_factory)
-    rows = _rows(led.con.execute("SELECT * FROM dream_journal WHERE run_id=? AND user_id=? AND status='APPLIED' ORDER BY seq DESC", (run_id, led.user_id)))
     conflicts = []
     with locks.qdrant_write_lock(cfg, 5.0):
         for record in rows:

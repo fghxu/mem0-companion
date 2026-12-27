@@ -37,10 +37,11 @@ def _run(cfg, run_id="run-recovery"):
 def _patch_operation(cfg, qdrant, run_id="run-recovery"):
     from mem0_adapter import payload_ops
 
-    qdrant.add_point("m1", {
+    payload = dict(qdrant.points.get("m1") or {
         "user_id": cfg.user_id, "data": "old", "hash": "old",
         "updated_at": "old", "rev": 1,
     })
+    qdrant.add_point("m1", payload)
     return {
         "run_id": run_id, "proposal_id": "p1", "op_type": "QDRANT_PATCH",
         "target_memory_id": "m1", "fields": {"epistemic_status": "transcript_verified"},
