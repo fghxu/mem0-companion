@@ -222,7 +222,7 @@ def _proposal_cluster_keys(snapshot, proposals: list[dict]) -> set[str]:
                 *(proposal.get("source_memory_ids") or []),
             ] if value
         }
-        for members, key in members_by_key.items():
+        for key, members in members_by_key.items():
             if ids & members:
                 result.add(key)
     return result
