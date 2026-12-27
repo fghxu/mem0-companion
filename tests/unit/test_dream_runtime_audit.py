@@ -1532,6 +1532,73 @@ def test_run_failure_log_is_sanitized(make_cfg, monkeypatch):
     assert "super-secret-value" not in persisted
 
 
+def test_apply_early_return_includes_diagnostics(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector, runctl, resources, quiescence, committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: "busy")
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = collector.Snapshot()
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Pipeline:
+        @staticmethod
+        def execute(*args, **kwargs):
+            return {
+                "proposals": [], "operations": [{"op_type": "INDEX_WRITE"}],
+                "errors": [{"stage": "7B", "unit": "u", "error": "failure"}],
+                "llm_calls": 2, "token_usage": {"input": 3},
+            }
+
+    result = runctl.run(
+        cfg, force=True, mode="apply", qdrant=FakeQdrantRest(),
+        collector=Collector, pipeline=Pipeline,
+    )
+    assert result["status"] == "DEFERRED_BUSY"
+    assert result["errors"]
+    assert result["llm_calls"] == 2
+    assert result["token_usage"] == {"input": 3}
+
+
+def test_runner_disables_unreachable_tier_immediately(make_cfg):
+    from mem0_adapter import llm_provider
+    from mem0_adapter.dream import models
+
+    calls = []
+    events = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append(model)
+            raise llm_provider.LLMProviderError("unreachable", reason="llm-unreachable")
+
+    runner = _runner_for_error_tests(make_cfg, Client(), events)
+    for index in range(3):
+        runner.call(
+            "smart", models.OrientationProposal, [{"text": "record"}],
+            "7B", f"unit-{index}", prompt_key="7B.orientation",
+        )
+    assert len(calls) == 1
+    assert len([event for event, _ in events if event == "llm_tier_disabled"]) == 1
+
+
+def test_write_log_redacts_string_fields(make_cfg):
+    from mem0_adapter.dream import runctl
+
+    marker = "private-log-marker"
+    cfg = make_cfg()
+    runctl._write_log(cfg, "test_event", error=f"{marker} api_key=super-secret-value")
+    persisted = (Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl").read_text(encoding="utf-8")
+    assert marker not in persisted
+    assert "super-secret-value" not in persisted
+
+
 def test_runner_disables_after_three_consecutive_unavailable_failures(make_cfg):
     from mem0_adapter import llm_provider
     from mem0_adapter.dream import models

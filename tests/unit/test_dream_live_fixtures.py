@@ -60,6 +60,23 @@ class _Client:
 
 
 @pytest.mark.parametrize("path", LIVE_MODULES, ids=lambda path: path.stem)
+def test_live_scope_drops_collection_when_close_fails(path, tmp_path, monkeypatch):
+    module = _load_live_module(path, monkeypatch)
+    configs = _install_fake_mem0(monkeypatch, fail=False)
+    client = _Client()
+    monkeypatch.setattr(
+        module.QdrantRest, "for_cfg", classmethod(lambda cls, cfg: client),
+    )
+    memory = module.scope.__wrapped__
+    generator = memory(tmp_path, monkeypatch)
+    uid, cfg, client, mem = next(generator)
+    monkeypatch.setattr(mem, "close", lambda: (_ for _ in ()).throw(RuntimeError("close failed")))
+    with pytest.raises(RuntimeError, match="close failed"):
+        next(generator)
+    assert client.dropped
+
+
+@pytest.mark.parametrize("path", LIVE_MODULES, ids=lambda path: path.stem)
 def test_live_scope_cleans_up_when_memory_setup_fails(path, tmp_path, monkeypatch):
     module = _load_live_module(path, monkeypatch)
     _install_fake_mem0(monkeypatch, fail=True)
