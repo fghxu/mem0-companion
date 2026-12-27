@@ -1473,6 +1473,9 @@ def test_run_partial_summary_contains_sanitized_errors(make_cfg, monkeypatch):
         llm_factory=lambda _tier: Client(),
     )
     assert result["status"] == "PARTIAL"
+    assert result["errors"]
+    assert "llm_calls" in result
+    assert "token_usage" in result
     led = ledger.open_ledger(cfg)
     try:
         summary = json.loads(led.con.execute("SELECT summary_json FROM dream_runs").fetchone()[0])
