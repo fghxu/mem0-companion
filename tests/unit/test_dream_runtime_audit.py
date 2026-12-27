@@ -1517,7 +1517,8 @@ def test_run_summary_excludes_raw_snapshot_and_proposal_text(make_cfg, monkeypat
         @staticmethod
         def execute(*args, **kwargs):
             return {
-                "proposals": [proposal], "operations": [], "errors": [],
+                "proposals": [proposal], "operations": [],
+                "errors": [{"stage": "7B", "unit": "u", "error": f"{marker} api_key=super-secret-value"}],
                 "llm_calls": 0, "token_usage": {}, "antiborges": {},
             }
 
@@ -1535,8 +1536,53 @@ def test_run_summary_excludes_raw_snapshot_and_proposal_text(make_cfg, monkeypat
         assert summary["proposals"][0]["proposal_id"] == "p1"
         assert summary["prompt_version"]
         assert summary["cluster_cache"] == {}
+        assert "super-secret-value" not in json.dumps(summary)
     finally:
         led.close()
+
+
+def test_failed_apply_after_pipeline_preserves_sanitized_diagnostics(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector, runctl, resources, quiescence, committer
+
+    marker = "sk-private-pipeline-marker-123456"
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = collector.Snapshot()
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Pipeline:
+        @staticmethod
+        def execute(*args, **kwargs):
+            return {
+                "proposals": [], "operations": [{"op_type": "INDEX_WRITE"}],
+                "errors": [{"stage": "7B", "unit": "u", "error": f"{marker} api_key=super-secret-value"}],
+                "llm_calls": 2, "token_usage": {"input": 3},
+            }
+
+    class Committer:
+        @staticmethod
+        def commit_operations(*args, **kwargs):
+            raise RuntimeError("commit failed")
+
+    result = runctl.run(
+        cfg, force=True, mode="apply", qdrant=FakeQdrantRest(),
+        collector=Collector, pipeline=Pipeline, committer=Committer,
+    )
+    assert result["status"] == "FAILED"
+    assert result["llm_calls"] == 2
+    assert result["token_usage"] == {"input": 3}
+    assert result["errors"]
+    log_path = Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl"
+    persisted = json.dumps(result) + log_path.read_text(encoding="utf-8")
+    assert marker not in persisted
+    assert "super-secret-value" not in persisted
 
 
 def test_runner_sanitizes_arbitrary_exception_text(make_cfg):

@@ -368,7 +368,7 @@ def test_bedrock_request_preserves_content_blocks_and_omits_reasoning_temperatur
     assert "temperature" not in sent["inferenceConfig"]
 
 
-def test_structured_llm_unreachable_does_not_use_capability_ladder(make_cfg):
+def test_structured_llm_unreachable_capability_error_keeps_fallback(make_cfg):
     from pydantic import BaseModel
     from mem0_adapter import llm_provider
     from mem0_adapter.dream import llm as dream_llm
@@ -380,17 +380,17 @@ def test_structured_llm_unreachable_does_not_use_capability_ladder(make_cfg):
 
     def sender(endpoint, rung, request, schema):
         calls.append(request)
-        raise llm_provider.LLMProviderError(
-            "private tool_choice marker", reason="llm-unreachable",
-        )
+        if len(calls) == 1:
+            raise llm_provider.LLMProviderError(
+                "LLM HTTP 400: tool_choice is not supported", reason="llm-unreachable",
+            )
+        return Output(value="ok").model_dump()
 
     cfg = _cfg(make_cfg, smart={"provider": "openai", "base_url": "http://127.0.0.1:3030/v1"})
     structured = dream_llm.StructuredLLM(cfg, "smart", dream_llm.TokenBudget(cfg), sender=sender)
-    with pytest.raises(llm_provider.LLMProviderError) as exc:
-        structured.call(Output, system="system", user="user")
-    assert exc.value.reason == "llm-unreachable"
-    assert len(calls) == 1
-    assert structured.current_rung == "tool_forced"
+    result, _ = structured.call(Output, system="system", user="user")
+    assert result.value == "ok"
+    assert [call["rung"] for call in calls] == ["tool_forced", "tool_auto"]
 
 
 def test_structured_llm_unavailable_capability_error_keeps_fallback(make_cfg):
