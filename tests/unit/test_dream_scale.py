@@ -114,6 +114,36 @@ def test_p4_2_collect_stores_float32_vectors_without_eager_numpy(make_cfg, monke
     assert snapshot.vectors["m1"].dtype == np.float32
 
 
+def test_p4_2_runtime_cosine_uses_exact_vectors(make_cfg):
+    from datetime import datetime, timezone
+    from mem0_adapter.dream import collector, runtime
+
+    theta = __import__("math").acos(0.95)
+    exact = [__import__("math").cos(theta), __import__("math").sin(theta)]
+    snapshot = collector.Snapshot(
+        points={
+            "a": {"id": "a", "classification": "atomic", "payload": {
+                "user_id": "test-user", "data": "a sufficiently long technical memory fact",
+                "hash": "a", "created_at": "2025-01-01",
+            }},
+            "b": {"id": "b", "classification": "atomic", "payload": {
+                "user_id": "test-user", "data": "a sufficiently long technical memory fact",
+                "hash": "b", "created_at": "2025-01-02",
+            }},
+        },
+        vectors={"a": [1.0, 0.0], "b": __import__("numpy").asarray(exact, dtype="float32")},
+        exact_vectors={"a": [1.0, 0.0], "b": exact},
+        clusters=[["a", "b"]],
+        provenance={"a": {"created_at": "2025-01-01"}, "b": {"created_at": "2025-01-02"}},
+    )
+    runner = runtime._Runner(
+        make_cfg(), snapshot, "run-exact", no_llm=True, stages={"2A"},
+        started=time.monotonic(), llm_factory=None, memory_factory=None, log=None,
+    )
+    runtime._duplicates(runner)
+    assert [item["action_type"] for item in runner.proposals] == ["DEDUPE"]
+
+
 def test_p4_2_exact_threshold_pairs_match_float64(make_cfg):
     from mem0_adapter.dream import collector
 
