@@ -531,6 +531,7 @@ def _label_only(proposal: dict) -> bool:
     fields = set(proposal.get("fields") or {})
     return bool(operations) and bool(fields) and fields <= _LABEL_FIELDS and all(
         operation.get("op_type") in ("QDRANT_PATCH", "LEDGER_ONLY")
+        and bool(operation.get("fields") or {})
         and set(operation.get("fields") or {}) <= _LABEL_FIELDS
         for operation in operations
     )

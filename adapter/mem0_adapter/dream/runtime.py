@@ -489,7 +489,16 @@ def _recall_verification(run: _Runner) -> None:
                 injected_at=retrieval.get("injected_at"), reason="no-technical-entities",
             )
             continue
-        if not run.enabled("2B") or recall_calls >= recall_limit:
+        if not run.enabled("2B"):
+            continue
+        if run.no_llm:
+            run.add(
+                "RECALL_IGNORED", stage="2A", target=memory_id,
+                fields={}, operations=[], session_id=session_id,
+                injected_at=retrieval.get("injected_at"), reason="llm-disabled",
+            )
+            continue
+        if recall_calls >= recall_limit:
             continue
         recall_calls += 1
         result = run.call("fast", models.RecallVerdict, [{
