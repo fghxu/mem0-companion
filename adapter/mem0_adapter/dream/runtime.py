@@ -335,16 +335,23 @@ class _Runner:
         if time.monotonic() - self.started >= float((getattr(self.cfg, "dream", {}) or {}).get("max_wall_seconds", 600)):
             self.partial = True
             return None
-        if self.budget.exhausted or not self.budget.allow(sum(len(_json(record)) for record in records)):
+        if self.budget.exhausted or not self.budget.allow(
+            sum(len(_json(record)) for record in records), stage=stage, prompt_key=prompt_key,
+        ):
             self.partial = True
             self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
             return None
+        reservation = self.budget.reserve(
+            tier, input_chars=sum(len(_json(record)) for record in records),
+            stage=stage, prompt_key=prompt_key,
+        )
         try:
             if tier not in self.clients:
                 self.clients[tier] = self.llm_factory(tier) if self.llm_factory else llm.StructuredLLM(self.cfg, tier, self.budget)
             parsed, raw = self.clients[tier].call(
                 model, system=prompts.system_prompt(prompt_key),
                 user=prompts.build_user_message(records, str((getattr(self.cfg, "dream", {}) or {}).get("instructions") or "")),
+                stage=stage, prompt_key=prompt_key, reservation=reservation,
             )
             self.llm_calls += 1
             self.consecutive_failures[tier] = 0
@@ -352,6 +359,8 @@ class _Runner:
             self.log("llm_call", stage=stage, tier=tier, unit=unit)
             return parsed, raw
         except Exception as exc:
+            if reservation in self.budget.reserved:
+                self.budget.release(reservation, success=False)
             self._note_client(tier)
             self.partial = True
             reason = getattr(exc, "reason", None)
@@ -392,6 +401,7 @@ def _slice(run: _Runner, memory_id: str) -> dict:
     result = transcripts.slice_for_memory(
         run.cfg, row, run_tmp=Path(run.cfg.shared_dir) / "dream" / "tmp" / run.run_id,
         tail_chars=int((getattr(run.cfg, "dream", {}) or {}).get("slice_tail_chars", 3000)),
+        cited_turn_ids=_meta(_point(run.snapshot, memory_id)).get("cited_turn_ids") or [],
     )
     if isinstance(result, transcripts.Unverifiable):
         return {"text": "", "truncated_tool_lines": set(), "reason": result.reason}

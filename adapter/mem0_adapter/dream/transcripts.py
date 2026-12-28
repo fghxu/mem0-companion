@@ -62,7 +62,73 @@ def _render(messages: list[dict], start: int = 0) -> tuple[str, set[int]]:
     return "\n".join(lines), truncated
 
 
-def slice_for_memory(cfg, row: dict, *, run_tmp: Path, tail_chars: int):
+_MARKER_TEMPLATE = "[... {count} messages omitted ...]"
+
+
+def _cited_indexes(cited_turn_ids) -> set[int]:
+    out: set[int] = set()
+    for value in cited_turn_ids or ():
+        try:
+            out.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _render_capped(
+    messages: list[dict], start: int, max_chars: int, cited_turn_ids=None,
+) -> tuple[str, set[int]]:
+    """Render a claim window no longer than max_chars, marker included.
+
+    Priority: the memory's cited turns, then the messages nearest the end of
+    the range, then the beginning. Kept messages stay in their original order
+    and are never cut unless one alone exceeds the cap.
+    """
+    lines: list[str] = []
+    cuts: list[set[int]] = []
+    for offset, message in enumerate(messages):
+        line, cut = _render([message], start + offset)
+        lines.append(line)
+        cuts.append(cut)
+    total = sum(len(line) for line in lines) + max(0, len(lines) - 1)
+    if total <= max_chars:
+        return "\n".join(lines), set().union(*cuts) if cuts else set()
+    cited = _cited_indexes(cited_turn_ids)
+    priority = sorted(
+        range(len(messages)),
+        key=lambda offset: (0 if (start + offset) in cited else 1, -offset),
+    )
+    marker = _MARKER_TEMPLATE.format(count=len(messages))
+    kept: list[int] = []
+    used = 0
+    for offset in priority:
+        line = lines[offset]
+        if not kept and len(line) + len(marker) + 1 > max_chars:
+            line = line[:max(1, max_chars - len(marker) - 2)]
+            lines[offset] = line
+        cost = len(line) + 1
+        if kept and used + cost + len(marker) > max_chars:
+            continue
+        kept.append(offset)
+        used += cost
+    kept_set = set(kept)
+    omitted = len(messages) - len(kept_set)
+    out: list[str] = []
+    marker_written = False
+    truncated: set[int] = set()
+    for offset in range(len(messages)):
+        if offset in kept_set:
+            out.append(lines[offset])
+            truncated |= cuts[offset]
+        elif not marker_written:
+            out.append(_MARKER_TEMPLATE.format(count=omitted))
+            marker_written = True
+    return "\n".join(out), truncated
+
+
+def slice_for_memory(
+    cfg, row: dict, *, run_tmp: Path, tail_chars: int, cited_turn_ids=None,
+):
     start = row.get("capture_cursor_start")
     end = row.get("capture_cursor_end")
     expected_hash = row.get("capture_span_sha256")
@@ -100,7 +166,11 @@ def slice_for_memory(cfg, row: dict, *, run_tmp: Path, tail_chars: int):
     if not claim_messages:
         return Unverifiable("window")
     following = flush_messages[last + 1:] + tail_messages
-    claim, claim_truncated = _render(claim_messages, first)
+    claim, claim_truncated = _render_capped(
+        claim_messages, first,
+        int((getattr(cfg, "dream", {}) or {}).get("slice_claim_max_chars", 6000)),
+        row.get("cited_turn_ids") if cited_turn_ids is None else cited_turn_ids,
+    )
     tail_text, tail_truncated = _render(following, last + 1)
     tail_text = tail_text[:int(tail_chars)]
     truncated = claim_truncated | tail_truncated
@@ -178,4 +248,4 @@ def after_injection(cfg, row: dict, injected_at: str, *, max_chars: int = 12000)
     return selected
 
 
-__all__ = ["Slice", "Unverifiable", "slice_for_memory", "after_injection"]
+__all__ = ["Slice", "Unverifiable", "slice_for_memory", "after_injection", "_render_capped"]

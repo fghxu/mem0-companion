@@ -350,6 +350,76 @@ def test_p5_3_config_validates_claim_cap_and_stage_shares(make_cfg):
             make_cfg(config_json={"dream": bad})
 
 
+def test_p5_3_reservation_replaces_estimate_with_real_usage(make_cfg):
+    from mem0_adapter.dream import llm
+
+    budget = llm.TokenBudget(make_cfg())
+    token = budget.reserve("fast", input_chars=1600, stage="2B", prompt_key="2B.transcript")
+    assert budget.used["input"] == 1000
+    assert budget.stage_used["2B"] == 1000
+    budget.release(token, input_tokens=1800, output_tokens=300)
+    assert budget.used == {"input": 1800, "output": 300, "smart_input": 0}
+    assert budget.stage_used["2B"] == 1800
+    assert budget.reserved == {}
+
+
+def test_p5_3_failed_call_releases_reservation(make_cfg):
+    from mem0_adapter.dream import llm, models, runtime
+
+    cfg = make_cfg()
+    snapshot = _snapshot(cfg)
+    snapshot.verification_queue = ["m0"]
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {
+        "text": "evidence", "truncated_tool_lines": set(), "claim_window": "", "tail": "",
+    })
+
+    class Client:
+        def call(self, model, **kwargs):
+            raise RuntimeError("provider failed")
+
+    runner = runtime._Runner(
+        cfg, snapshot, "run-failed", no_llm=False, stages=None, started=time.monotonic(),
+        llm_factory=lambda tier: Client(), memory_factory=None, log=None,
+    )
+    try:
+        runtime._verification(runner)
+        assert runner.budget.used["input"] == 0
+        assert runner.budget.stage_used.get("2B", 0) == 0
+        assert runner.budget.reserved == {}
+    finally:
+        monkeypatch.undo()
+
+
+def test_p5_3_structured_llm_retry_charges_each_attempt(make_cfg):
+    from pydantic import BaseModel
+    from mem0_adapter.dream import llm
+
+    class Output(BaseModel):
+        value: str
+
+    calls = []
+
+    def sender(endpoint, rung, request, schema):
+        calls.append(request)
+        if len(calls) == 1:
+            return {"value": 1}
+        structured._last_usage = {"prompt_tokens": 7, "completion_tokens": 3}
+        return {"value": "ok"}
+
+    cfg = make_cfg(config_json={"llm_smart": {
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+    }})
+    structured = llm.StructuredLLM(cfg, "smart", llm.TokenBudget(cfg), sender=sender)
+    result, _ = structured.call(Output, system="system", user="user", stage="3", prompt_key="3.consolidate")
+    assert result.value == "ok"
+    assert len(calls) == 2
+    assert structured.budget.used["input"] == 7
+    assert structured.budget.used["output"] == 3
+    assert structured.budget.stage_used["3"] == 7
+    assert structured.budget.reserved == {}
+
+
 # ------------------------------------------------------------------ P5-1
 
 

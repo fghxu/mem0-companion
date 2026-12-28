@@ -99,7 +99,9 @@ DEFAULTS: dict[str, Any] = {
         "idle_trigger_enabled": True, "volume_trigger_count": 40,
         "min_interval_hours": 6, "idle_quiet_seconds": 300,
         "scheduled_quiet_seconds": 60, "session_cooldown_seconds": 900,
-        "slice_tail_chars": 3000, "max_verifications_per_run": 40,
+        "slice_tail_chars": 3000, "slice_claim_max_chars": 6000,
+        "stage_budget_share": {"2B": 0.5},
+        "max_verifications_per_run": 40,
         "tight_cosine_threshold": 0.88, "theme_cosine_threshold": 0.80,
         "synthesis_min_sources": 3, "synthesis_min_sessions": 2,
         "max_cluster_size": 20, "max_clusters_per_run": 25,
@@ -523,7 +525,7 @@ def _validate_dream(block: Any) -> None:
         "orientation_max_chars", "orientation_compact_chars", "orientation_max_age_days",
         "active_project_window_days", "volume_trigger_count", "min_interval_hours",
         "idle_quiet_seconds", "scheduled_quiet_seconds", "session_cooldown_seconds",
-        "slice_tail_chars", "max_verifications_per_run", "synthesis_min_sources",
+        "slice_tail_chars", "slice_claim_max_chars", "max_verifications_per_run", "synthesis_min_sources",
         "synthesis_min_sessions", "max_cluster_size", "max_clusters_per_run",
         "max_mutations_per_run", "max_decay_mutations_per_run", "max_wall_seconds", "max_input_tokens_per_run",
         "max_output_tokens_per_run", "max_smart_input_tokens_per_run", "min_free_ram_mb",
@@ -539,6 +541,14 @@ def _validate_dream(block: Any) -> None:
         _unit_number(block.get(key), f"dream.{key}")
     if not isinstance(block.get("schedule_local_time"), str):
         raise ConfigError("config: dream.schedule_local_time must be a string")
+    shares = block.get("stage_budget_share")
+    if not isinstance(shares, dict):
+        raise ConfigError("config: dream.stage_budget_share must be a JSON object of stage to share")
+    for key, value in shares.items():
+        if not isinstance(key, str) or not key:
+            raise ConfigError("config: dream.stage_budget_share keys must be stage names")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 1:
+            raise ConfigError(f"config: dream.stage_budget_share.{key} must be a number in (0, 1]")
 
 
 def _validate_llm_smart(raw: Mapping[str, Any]) -> None:

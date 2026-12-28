@@ -50,6 +50,8 @@ EXPECTED_DREAM_DEFAULTS = {
     "scheduled_quiet_seconds": 60,
     "session_cooldown_seconds": 900,
     "slice_tail_chars": 3000,
+    "slice_claim_max_chars": 6000,
+    "stage_budget_share": {"2B": 0.5},
     "max_verifications_per_run": 40,
     "tight_cosine_threshold": 0.88,
     "theme_cosine_threshold": 0.80,

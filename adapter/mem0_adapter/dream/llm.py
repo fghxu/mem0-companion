@@ -109,20 +109,108 @@ class TokenBudget:
             "smart_input": int(dream.get("max_smart_input_tokens_per_run", 40000)),
         }
         self.used = {"input": 0, "output": 0, "smart_input": 0}
+        self.stage_used: dict[str, int] = {}
+        self.reserved: dict[int, tuple[str, str, int]] = {}
+        self._next_reservation = 0
+        self.stage_shares = {
+            str(key): float(value)
+            for key, value in (dream.get("stage_budget_share") or {}).items()
+        }
 
-    def allow(self, input_chars: int) -> bool:
-        estimated = max(0, int(input_chars)) // 4
-        return all(self.used[key] + estimated <= limit * 0.9 for key, limit in self.limits.items())
+    def stage_limit(self, stage: str | None) -> int | None:
+        share = self.stage_shares.get(stage) if stage else None
+        return int(self.limits["input"] * share) if share else None
+
+    def allow(self, input_chars: int, *, stage: str | None = None,
+              prompt_key: str | None = None, reservation: int | None = None) -> bool:
+        estimated = estimate_input_tokens(input_chars, prompt_key)
+        reserved = self.reserved.get(reservation)
+        reserved_tokens = reserved[2] if reserved else 0
+        reserved_stage = reserved[1] if reserved else ""
+        used_input = self.used["input"] - reserved_tokens
+        used_smart = self.used["smart_input"] - (
+            reserved_tokens if reserved and reserved[0] == "smart" else 0
+        )
+        used_stage = self.stage_used.get(stage, 0) - (
+            reserved_tokens if reserved_stage == stage else 0
+        )
+        if used_input + estimated > self.limits["input"] * 0.9:
+            return False
+        if used_smart + estimated > self.limits["smart_input"] * 0.9:
+            return False
+        if self.used["output"] > self.limits["output"] * 0.9:
+            return False
+        limit = self.stage_limit(stage)
+        return limit is None or used_stage + estimated <= limit
 
     @property
     def exhausted(self) -> bool:
         return any(self.used[key] >= limit * 0.9 for key, limit in self.limits.items())
 
-    def charge(self, tier: str, *, input_chars: int = 0, output_chars: int = 0) -> None:
-        self.used["input"] += max(0, int(input_chars)) // 4
-        self.used["output"] += max(0, int(output_chars)) // 4
+    def reserve(self, tier: str, *, input_chars: int = 0, stage: str | None = None,
+                prompt_key: str | None = None) -> int:
+        """Reserve the pre-call estimate so every provider consumes the stage share."""
+        estimated = estimate_input_tokens(input_chars, prompt_key)
+        self._next_reservation += 1
+        token = self._next_reservation
+        self.reserved[token] = (tier, stage or "", estimated)
+        self.used["input"] += estimated
         if tier == "smart":
-            self.used["smart_input"] += max(0, int(input_chars)) // 4
+            self.used["smart_input"] += estimated
+        self._charge_stage(stage, estimated)
+        return token
+
+    def release(self, token: int | None, *, input_tokens: int | None = None,
+                output_tokens: int = 0, success: bool = True) -> None:
+        """Settle a reservation with actual usage, or roll it back on failure."""
+        if token is None:
+            return
+        tier, stage, estimated = self.reserved.pop(token, (None, None, 0))
+        if tier is None:
+            return
+        if success:
+            actual = estimated if input_tokens is None else max(0, int(input_tokens))
+            delta = actual - estimated
+            self.used["input"] += delta
+            if tier == "smart":
+                self.used["smart_input"] += delta
+            self._charge_stage(stage, delta)
+            self.used["output"] += max(0, int(output_tokens))
+        else:
+            self.used["input"] -= estimated
+            if tier == "smart":
+                self.used["smart_input"] -= estimated
+            self._charge_stage(stage, -estimated)
+
+    def charge(self, tier: str, *, input_chars: int = 0, output_chars: int = 0,
+               stage: str | None = None, prompt_key: str | None = None) -> None:
+        token = self.reserve(tier, input_chars=input_chars, stage=stage, prompt_key=prompt_key)
+        self.release(token, output_tokens=max(0, int(output_chars)) // 4)
+
+    def charge_usage(self, tier: str, *, input_tokens: int, output_tokens: int,
+                     stage: str | None = None) -> None:
+        self.used["input"] += max(0, int(input_tokens))
+        self.used["output"] += max(0, int(output_tokens))
+        if tier == "smart":
+            self.used["smart_input"] += max(0, int(input_tokens))
+        self._charge_stage(stage, max(0, int(input_tokens)))
+
+    def _charge_stage(self, stage: str | None, tokens: int) -> None:
+        if stage:
+            self.stage_used[stage] = self.stage_used.get(stage, 0) + tokens
+
+
+# Most prompts run near 4 characters per input token. Transcript verification
+# carries dense JSON and chat text: measured on real runs at 1.5 to 1.9.
+_CHARS_PER_TOKEN = 4.0
+_DENSE_CHARS_PER_TOKEN = 1.6
+_DENSE_PROMPT_KEYS = {"2B.transcript"}
+
+
+def estimate_input_tokens(input_chars: int, prompt_key: str | None = None) -> int:
+    """Conservative input estimate used to gate a call before it is made."""
+    chars_per_token = _DENSE_CHARS_PER_TOKEN if prompt_key in _DENSE_PROMPT_KEYS else _CHARS_PER_TOKEN
+    return int(max(0, int(input_chars)) / chars_per_token)
 
 
 def tier_for_stage(stage: str) -> str | None:
@@ -451,13 +539,24 @@ class StructuredLLM:
         self.send_temperature = True
         self.temperature_dropped = False
 
-    def call(self, model_cls, *, system: str, user: str, max_output_tokens: int | None = None):
+    def call(self, model_cls, *, system: str, user: str, max_output_tokens: int | None = None,
+             stage: str | None = None, prompt_key: str | None = None, reservation: int | None = None):
         schema = _inline_refs(model_cls.model_json_schema())
         name = model_cls.__name__
+        self._last_stage = stage
+        self._last_prompt_key = prompt_key
+        self._reservation = reservation
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
+        if self._reservation is None:
+            self._reservation = self.budget.reserve(
+                self.tier,
+                input_chars=sum(len(str(message.get("content") or "")) for message in messages),
+                stage=stage, prompt_key=prompt_key,
+            )
+        self._reservation_active = self._reservation is not None
         if self.endpoint.reasoning:
             messages[0]["content"] += f" Respond only by calling the tool {name}."
         if self.endpoint.structured_mode != "auto":
@@ -496,15 +595,25 @@ class StructuredLLM:
                 request["max_tokens"] = max_output_tokens or self.endpoint.max_tokens
             else:
                 request["max_completion_tokens"] = max_output_tokens or self.endpoint.max_tokens
-            if not self.budget.allow(sum(len(str(message.get("content") or "")) for message in messages)):
+            if not self.budget.allow(
+                sum(len(str(message.get("content") or "")) for message in messages),
+                stage=stage, prompt_key=prompt_key, reservation=self._reservation,
+            ):
+                if self._reservation_active:
+                    self.budget.release(self._reservation, success=False)
+                    self._reservation_active = False
                 raise StructuredOutputError("Dream token budget exhausted")
             try:
                 self._last_usage = {}
                 raw = self.sender(self.endpoint, rung, request, schema) if self.sender else self._send(request)
                 parsed = model_cls.model_validate(raw)
                 self._charge_usage(raw)
+                self._reservation_active = False
                 return parsed, raw
             except Exception as exc:
+                if self._reservation_active and self._reservation in self.budget.reserved:
+                    self.budget.release(self._reservation, success=False)
+                    self._reservation_active = False
                 if (
                     self.send_temperature and "temperature" in request
                     and isinstance(exc, ProviderError)
@@ -522,6 +631,12 @@ class StructuredLLM:
                 if isinstance(exc, ValidationError) and validation_attempts < 1:
                     validation_attempts += 1
                     messages[-1]["content"] += "\nYour previous reply was invalid: " + _validation_detail(exc)
+                    self._reservation = self.budget.reserve(
+                        self.tier,
+                        input_chars=sum(len(str(message.get("content") or "")) for message in messages),
+                        stage=stage, prompt_key=prompt_key,
+                    )
+                    self._reservation_active = True
                     continue
                 text = str(exc).lower()
                 if any(word in text for word in ("tool", "tool_choice", "function", "response_format", "json_schema")):
@@ -532,6 +647,12 @@ class StructuredLLM:
                         rungs = [rung for rung in rungs if rung != "json_schema"]
                     if rung in rungs and rungs.index(rung) + 1 < len(rungs):
                         self.current_rung = rungs[rungs.index(rung) + 1]
+                        self._reservation = self.budget.reserve(
+                            self.tier,
+                            input_chars=sum(len(str(message.get("content") or "")) for message in messages),
+                            stage=stage, prompt_key=prompt_key,
+                        )
+                        self._reservation_active = True
                         continue
                 if isinstance(exc, llm_provider.LLMProviderError):
                     raise
@@ -556,23 +677,24 @@ class StructuredLLM:
 
     def _charge_usage(self, raw: dict) -> None:
         usage = getattr(self, "_last_usage", {}) or {}
-        if usage:
-            input_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or usage.get("inputTokens") or 0)
-            output_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or usage.get("outputTokens") or 0)
-            self.budget.used["input"] += input_tokens
-            self.budget.used["output"] += output_tokens
-            if self.tier == "smart":
-                self.budget.used["smart_input"] += input_tokens
+        reservation = getattr(self, "_reservation", None)
+        if not getattr(self, "_reservation_active", False):
             return
-        self.budget.charge(
-            self.tier,
-            input_chars=sum(len(str(message.get("content") or "")) for message in self._last_messages),
-            output_chars=len(json.dumps(raw, ensure_ascii=False)),
+        if usage:
+            self.budget.release(
+                reservation,
+                input_tokens=int(usage.get("prompt_tokens") or usage.get("input_tokens") or usage.get("inputTokens") or 0),
+                output_tokens=int(usage.get("completion_tokens") or usage.get("output_tokens") or usage.get("outputTokens") or 0),
+            )
+            return
+        self.budget.release(
+            reservation,
+            output_tokens=len(json.dumps(raw, ensure_ascii=False)) // 4,
         )
 
 
 
 __all__ = [
     "Endpoint", "StructuredLLM", "StructuredOutputError", "TokenBudget",
-    "resolve_endpoint", "tier_for_stage",
+    "resolve_endpoint", "tier_for_stage", "estimate_input_tokens",
 ]
