@@ -148,6 +148,16 @@ def _proposal_id(run_id: str, cluster_key: str, stage: str, index: int) -> str:
     return committer.proposal_id(run_id, cluster_key, stage, index)
 
 
+def _tokens_for(snapshot, ids) -> dict:
+    """CAS tokens for only the memories an operation can touch or cite."""
+    out = {}
+    for value in ids:
+        key = str(value)
+        if key in snapshot.tokens:
+            out[key] = snapshot.tokens[key]
+    return out
+
+
 def _patch(target: str, fields: dict, snapshot, proposal: dict, **extra) -> dict:
     fields = dict(fields)
     if fields.get("archived") and "archived_at" not in fields:
@@ -155,10 +165,13 @@ def _patch(target: str, fields: dict, snapshot, proposal: dict, **extra) -> dict
     operation = {
         "op_type": "QDRANT_PATCH", "target_memory_id": target,
         "fields": dict(fields), "expected_token": snapshot.tokens.get(target) or {},
-        "expected_tokens": {str(key): value for key, value in snapshot.tokens.items()},
+        "expected_tokens": {},
         "parents": list(proposal.get("parents") or []),
     }
     operation.update(extra)
+    operation["expected_tokens"] = _tokens_for(
+        snapshot, [operation.get("target_memory_id"), *(operation.get("parents") or [])],
+    )
     return operation
 
 
@@ -238,7 +251,8 @@ def _insert(proposal: dict, snapshot, cfg, run_id: str, *, kind: str, text: str,
     operation = {
         "op_type": "QDRANT_INSERT", "target_memory_id": target, "insert_payload": payload,
         "expected_token": snapshot.tokens.get(target) or {},
-        "expected_tokens": dict(snapshot.tokens), "parents": list(proposal.get("parents") or []),
+        "expected_tokens": _tokens_for(snapshot, [target, *(proposal.get("parents") or [])]),
+        "parents": list(proposal.get("parents") or []),
         "ledger_after": {
             "dream_artifacts": artifact,
             "dream_lineage": lineage,
@@ -826,7 +840,7 @@ def _triage(run: _Runner, handled: set[str]) -> set[tuple[str, ...]] | None:
                         operations=[{
                             "op_type": "LEDGER_ONLY", "target_memory_id": memory_id,
                             "fields": fields, "expected_token": run.snapshot.tokens.get(memory_id) or {},
-                            "expected_tokens": dict(run.snapshot.tokens), "parents": [],
+                            "expected_tokens": _tokens_for(run.snapshot, [memory_id]), "parents": [],
                             "ledger_after": {"memory_state": {
                                 "conflict_group_id": group,
                             }},
@@ -1375,11 +1389,19 @@ def execute(cfg, snapshot, *, run_id: str, no_llm: bool = False, stages: str | N
     for proposal in validated:
         cited_ids = sorted(validator._cited_ids(proposal))
         for operation in proposal.get("operations") or []:
+            needed = [
+                operation.get("target_memory_id"),
+                *(operation.get("parents") or []),
+                *cited_ids,
+            ]
             operations.append({
                 **operation, "proposal_id": proposal["proposal_id"], "run_id": run_id,
                 "stage": proposal["stage"], "atomic_group": proposal.get("atomic_group") or proposal["proposal_id"],
                 "cited_memory_ids": cited_ids,
-                "expected_tokens": operation.get("expected_tokens") or snapshot.tokens,
+                "expected_tokens": {
+                    **_tokens_for(snapshot, needed),
+                    **(operation.get("expected_tokens") or {}),
+                },
                 "cas_exempt": orient_only,
             })
     return {

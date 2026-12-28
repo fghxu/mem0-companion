@@ -34,6 +34,7 @@ def _snapshot(cfg, count=4, *, vectors=None):
             "user_id": cfg.user_id,
             "data": f"Technical fact {index} recorded with enough operational detail",
             "hash": f"hash-{index}", "updated_at": "2026-01-01T00:00:00Z", "rev": 1,
+            "created_at": "2026-01-01T00:00:00Z", "last_seen_at": "2026-01-01T00:00:00Z",
         }
         points[memory_id] = {"id": memory_id, "classification": "atomic", "payload": payload}
         tokens[memory_id] = payload_ops.token(payload)
@@ -124,7 +125,7 @@ def test_p5_1_insert_and_conflict_group_store_small_token_maps(make_cfg):
         cfg, snapshot, "run-p5", no_llm=False, stages=None, started=time.monotonic(),
         llm_factory=lambda tier: Client(), memory_factory=None, log=None,
     )
-    runtime._triage(runner)
+    runtime._triage(runner, set())
     assert [item["target_memory_id"] for item in runner.proposals] == ["m0", "m1"]
     for proposal in runner.proposals:
         operation = proposal["operations"][0]
@@ -151,7 +152,7 @@ def test_p5_1_execute_expands_commit_tokens_but_never_stores_them(make_cfg, monk
     stored = {op["op_type"]: op for proposal in result["proposals"] for op in proposal["operations"]}
     assert set(stored["QDRANT_PATCH"]["expected_tokens"]) == {"m0"}
     assert set(stored["QDRANT_INSERT"]["expected_tokens"]) == {"m0", "m1", "m2"}
-    assert stored["INDEX_WRITE"]["expected_tokens"] == {}
+    assert stored["INDEX_WRITE"].get("expected_tokens", {}) == {}
     commit = {op["op_type"]: op for op in result["operations"]}
     assert set(commit["QDRANT_PATCH"]["expected_tokens"]) == {"m0"}
     assert set(commit["QDRANT_INSERT"]["expected_tokens"]) == {"m0", "m1", "m2"}
@@ -249,6 +250,40 @@ def test_p5_1_cited_index_keeps_citations_and_filters_changed_citation(make_cfg,
         assert commit["status"] == "COMPLETED", commit
         published = json.loads(path.read_text(encoding="utf-8"))
         assert [item["citations"] for item in published["user_profile"]] == [["m0", "m1", "m3"]]
+    finally:
+        led.close()
+
+
+def test_p5_1_full_plan_keeps_stored_proposals_and_json_output_small(make_cfg, monkeypatch):
+    from datetime import datetime, timezone
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer, quiescence, resources, runctl, runtime
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "plan"}})
+    snapshot = _snapshot(cfg, count=2000)
+    qdrant = _qdrant_for(snapshot)
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    monkeypatch.setattr(runtime, "datetime", type("DateTime", (datetime,), {
+        "now": classmethod(lambda cls, tz=None: datetime(2026, 12, 1, tzinfo=timezone.utc)),
+    }))
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    result = runctl.run(cfg, force=True, mode="plan", no_llm=True, qdrant=qdrant, collector=Collector)
+    assert result["status"] == "PLANNED", result
+    assert len([item for item in result["proposals"] if item["stage"] == "8"]) == 500
+    assert len(json.dumps(result, default=str)) < 5 * 1024 * 1024
+    led = ledger.open_ledger(cfg)
+    try:
+        sizes = [len(row[0]) for row in led.con.execute("SELECT proposal_json FROM dream_proposals")]
+        assert len(sizes) == len(result["proposals"])
+        assert max(sizes) < 2000
     finally:
         led.close()
 
