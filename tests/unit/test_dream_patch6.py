@@ -638,6 +638,27 @@ def test_p6_4_reservation_tracks_client_prompt_growth(make_cfg):
     assert budget.reserved == {}
 
 
+def test_p6_4_persisted_tool_auto_rung_keeps_prompt_instruction(make_cfg):
+    from mem0_adapter.dream import llm
+
+    cfg = make_cfg(config_json={"llm_smart": {
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+    }})
+    calls = []
+
+    def sender(endpoint, rung, request, schema):
+        calls.append((rung, request))
+        if len(calls) == 1:
+            raise RuntimeError("tool_choice is not supported")
+        return {"value": "ok"}
+
+    structured = llm.StructuredLLM(cfg, "smart", llm.TokenBudget(cfg), sender=sender)
+    structured.call(Output, system="system", user="user")
+    structured.call(Output, system="system", user="user")
+    assert [rung for rung, _ in calls] == ["tool_forced", "tool_auto", "tool_auto"]
+    assert "Respond only by calling the tool Output." in calls[-1][1]["messages"][0]["content"]
+
+
 def test_p6_4_runner_uses_full_prompt_estimate_and_classifies_budget_refusal(make_cfg):
     from mem0_adapter.dream import llm, models, prompts, runtime
 
