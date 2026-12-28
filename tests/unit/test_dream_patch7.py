@@ -56,6 +56,14 @@ def test_p7_1_telemetry_guard_overrides_explicit_true(monkeypatch):
     "mem0_adapter.backfill",
     "mem0_adapter.bridge",
     "mem0_adapter.dream.runtime",
+    "mem0_adapter.autoschedule",
+    "mem0_adapter.eval",
+    "mem0_adapter.install",
+    "mem0_adapter.status",
+    "mem0_adapter.llm_provider",
+    "mem0_adapter.local_swap",
+    "mem0_adapter.session_context",
+    "mem0_adapter.mcp_audit",
 ])
 def test_p7_1_entry_point_import_disables_telemetry(module):
     script = (
