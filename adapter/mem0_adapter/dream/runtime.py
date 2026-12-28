@@ -341,10 +341,17 @@ class _Runner:
             user = prompts.build_user_message(
                 records, str((getattr(self.cfg, "dream", {}) or {}).get("instructions") or ""),
             )
+            prompt_chars = len(system) + len(user)
+            if self.budget.exhausted or not self.budget.allow(
+                prompt_chars, stage=stage, prompt_key=prompt_key,
+            ):
+                self.partial = True
+                self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
+                self.log("token-budget", stage=stage, tier=tier, unit=unit)
+                return None
             if tier not in self.clients:
                 self.clients[tier] = self.llm_factory(tier) if self.llm_factory else llm.StructuredLLM(self.cfg, tier, self.budget)
             client = self.clients[tier]
-            prompt_chars = len(system) + len(user)
             if isinstance(client, llm.StructuredLLM):
                 rung = client.current_rung
                 if client.endpoint.structured_mode != "auto":
@@ -352,7 +359,7 @@ class _Runner:
                 prompt_chars = llm._message_chars(llm._initial_messages(
                     model, system, user, client.endpoint, rung,
                 ))
-            if self.budget.exhausted or not self.budget.allow(
+            if not self.budget.allow(
                 prompt_chars, stage=stage, prompt_key=prompt_key,
             ):
                 self.partial = True
