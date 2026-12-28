@@ -155,6 +155,43 @@ def test_p5_2_cascade_rolls_back_newer_then_older_and_terminates(make_cfg):
         led.close()
 
 
+def test_p5_2_cascade_uses_started_at_not_run_id_order(make_cfg, monkeypatch):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg()
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", {"user_id": cfg.user_id, "data": "old", "hash": "old", "rev": 1})
+    led = ledger.open_ledger(cfg)
+    try:
+        for run_id, started_at in (
+            ("old", "2026-01-01T00:00:00Z"),
+            ("z-new", "2026-01-02T00:00:00Z"),
+            ("a-newest", "2026-01-03T00:00:00Z"),
+        ):
+            _run_row(led, cfg, run_id, status="COMPLETED", started_at=started_at)
+            led.con.execute(
+                "INSERT INTO dream_journal(user_id,run_id,seq,op_type,target_memory_id,fields_json,status) "
+                "VALUES(?,?,1,'QDRANT_PATCH','m1','{}','APPLIED')",
+                (cfg.user_id, run_id),
+            )
+        led.con.commit()
+        original = committer.rollback_run
+        order = []
+
+        def recording(cfg, led, run_id, **kwargs):
+            if run_id != "old":
+                order.append(run_id)
+            return original(cfg, led, run_id, **kwargs)
+
+        monkeypatch.setattr(committer, "rollback_run", recording)
+        result = recording(cfg, led, "old", qdrant=qdrant, cascade=True)
+        assert result["status"] == "ROLLED_BACK"
+        assert order == ["a-newest", "z-new"]
+    finally:
+        led.close()
+
+
 def test_p5_2_equal_start_times_are_not_later_for_each_other(make_cfg):
     from mem0_adapter import ledger
     from mem0_adapter.dream import committer
@@ -391,6 +428,38 @@ def test_p5_3_failed_call_releases_reservation(make_cfg):
         monkeypatch.undo()
 
 
+def test_p5_3_fake_provider_success_settles_reservation(make_cfg):
+    from mem0_adapter.dream import llm, models, runtime
+
+    cfg = make_cfg()
+    snapshot = _snapshot(cfg)
+    snapshot.verification_queue = ["m0"]
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {
+        "text": "evidence", "truncated_tool_lines": set(), "claim_window": "", "tail": "",
+    })
+
+    class Client:
+        def call(self, model, **kwargs):
+            parsed = models.TranscriptVerdict(
+                memory_id="m0", verdict="UNVERIFIABLE", confidence=0.9,
+                rationale="The transcript does not contain the claim.",
+            )
+            return parsed, parsed.model_dump()
+
+    runner = runtime._Runner(
+        cfg, snapshot, "run-fake-success", no_llm=False, stages=None, started=time.monotonic(),
+        llm_factory=lambda tier: Client(), memory_factory=None, log=None,
+    )
+    try:
+        runtime._verification(runner)
+        assert runner.budget.used["input"] > 0
+        assert runner.budget.stage_used["2B"] > 0
+        assert runner.budget.reserved == {}
+    finally:
+        monkeypatch.undo()
+
+
 def test_p5_3_structured_llm_retry_charges_each_attempt(make_cfg):
     from pydantic import BaseModel
     from mem0_adapter.dream import llm
@@ -530,6 +599,35 @@ def test_p5_4_direct_commit_updates_run_counters(make_cfg):
             "SELECT proposals_created,proposals_applied,proposals_rejected FROM dream_runs WHERE run_id='run-direct'"
         ).fetchone()
         assert row == (1, 1, 0)
+    finally:
+        led.close()
+
+
+def test_p5_4_rejected_counter_includes_aborted_journal_rows(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import commit_core
+
+    cfg = make_cfg()
+    led = ledger.open_ledger(cfg)
+    try:
+        _run_row(led, cfg, "run-rejected")
+        led.con.execute(
+            "INSERT INTO dream_proposals(proposal_id,user_id,run_id,stage,action_type,status,"
+            "source_memory_ids_json,target_memory_id,proposal_json,created_at) "
+            "VALUES('p1',?,'run-rejected','8','LEDGER_ONLY','VALIDATED','[]','m1','{}','2026-01-01')",
+            (cfg.user_id,),
+        )
+        led.con.execute(
+            "INSERT INTO dream_journal(user_id,run_id,seq,proposal_id,op_type,target_memory_id,status) "
+            "VALUES(?,'run-rejected',1,'p1','QDRANT_PATCH','m1','ABORTED_CAS')",
+            (cfg.user_id,),
+        )
+        led.con.commit()
+        commit_core._update_run_counters(led.con, "run-rejected", cfg.user_id)
+        row = led.con.execute(
+            "SELECT proposals_created,proposals_applied,proposals_rejected FROM dream_runs WHERE run_id='run-rejected'"
+        ).fetchone()
+        assert row == (1, 0, 1)
     finally:
         led.close()
 
