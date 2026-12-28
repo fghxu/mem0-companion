@@ -420,6 +420,120 @@ def test_p5_3_structured_llm_retry_charges_each_attempt(make_cfg):
     assert structured.budget.reserved == {}
 
 
+# ------------------------------------------------------------------ P5-4
+
+
+def test_p5_4_finish_run_populates_counters_from_summary(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import runctl
+
+    cfg = make_cfg()
+    led = ledger.open_ledger(cfg)
+    try:
+        _run_row(led, cfg, "run-counters")
+        runctl._finish_run(led, "run-counters", "COMPLETED", {
+            "snapshot": {"scanned_count": 17, "evaluated_clusters": [["a", "b"], ["c", "d"]]},
+            "proposals": [
+                {"proposal_id": "p1", "validation": {"status": "APPLIED"}},
+                {"proposal_id": "p2", "validation": {"status": "REJECTED"}},
+                {"proposal_id": "p3", "validation": {"status": "VALIDATED"}},
+            ],
+            "applied": 1,
+            "aborted": 1,
+        })
+        row = led.con.execute(
+            "SELECT scanned_count,clusters_evaluated,proposals_created,proposals_applied,proposals_rejected "
+            "FROM dream_runs WHERE run_id='run-counters'"
+        ).fetchone()
+        assert row == (17, 2, 3, 1, 1)
+    finally:
+        led.close()
+
+
+def test_p5_4_apply_run_counters_match_proposal_and_journal_tables(make_cfg, monkeypatch):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer, quiescence, resources, runctl
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    snapshot = _snapshot(cfg, count=2000)
+    snapshot.scanned_count = 2000
+    snapshot.evaluated_clusters = [["m0", "m1"]]
+    qdrant = _qdrant_for(snapshot)
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Pipeline:
+        @staticmethod
+        def execute(*args, **kwargs):
+            proposal = {
+                "proposal_id": "p1", "run_id": kwargs["run_id"], "stage": "8",
+                "action_type": "LEDGER_ONLY", "target_memory_id": "m0",
+                "fields": {"decay_factor": 0.5}, "validation": {"status": "VALIDATED"},
+            }
+            operation = {
+                "run_id": kwargs["run_id"], "proposal_id": "p1", "stage": "8",
+                "op_type": "QDRANT_PATCH", "target_memory_id": "m0",
+                "fields": {"decay_factor": 0.5},
+                "expected_token": snapshot.tokens["m0"],
+                "expected_tokens": {"m0": snapshot.tokens["m0"]}, "parents": [],
+            }
+            return {
+                "proposals": [proposal], "operations": [operation], "errors": [],
+                "token_usage": {}, "validation": {"status": "VALIDATED"},
+            }
+
+    result = runctl.run(
+        cfg, force=True, mode="apply", no_llm=True, qdrant=qdrant,
+        collector=Collector, pipeline=Pipeline,
+    )
+    assert result["status"] == "COMPLETED", result
+    led = ledger.open_ledger(cfg)
+    try:
+        row = led.con.execute(
+            "SELECT scanned_count,clusters_evaluated,proposals_created,proposals_applied,proposals_rejected "
+            "FROM dream_runs"
+        ).fetchone()
+        assert row == (2000, 1, 1, 1, 0)
+        assert led.con.execute("SELECT COUNT(*) FROM dream_proposals WHERE status='APPLIED'").fetchone()[0] == 1
+        assert led.con.execute("SELECT COUNT(*) FROM dream_journal WHERE status='APPLIED'").fetchone()[0] == 1
+    finally:
+        led.close()
+
+
+def test_p5_4_direct_commit_updates_run_counters(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", {
+        "user_id": cfg.user_id, "data": "old", "hash": "old", "updated_at": "old", "rev": 1,
+    })
+    led = ledger.open_ledger(cfg)
+    try:
+        _run_row(led, cfg, "run-direct")
+        from mem0_adapter import payload_ops
+        result = committer.commit_operations(cfg, led, [{
+            "run_id": "run-direct", "proposal_id": "p1", "op_type": "QDRANT_PATCH",
+            "target_memory_id": "m1", "fields": {"epistemic_status": "transcript_verified"},
+            "expected_token": payload_ops.token(qdrant.points["m1"]), "parents": [],
+        }], qdrant=qdrant)
+        assert result["status"] == "COMPLETED", result
+        row = led.con.execute(
+            "SELECT proposals_created,proposals_applied,proposals_rejected FROM dream_runs WHERE run_id='run-direct'"
+        ).fetchone()
+        assert row == (1, 1, 0)
+    finally:
+        led.close()
+
+
 # ------------------------------------------------------------------ P5-1
 
 
