@@ -374,9 +374,11 @@ def test_p5_3_config_validates_claim_cap_and_stage_shares(make_cfg):
 
     cfg = make_cfg()
     assert cfg.dream["slice_claim_max_chars"] == 6000
-    assert cfg.dream["stage_budget_share"] == {"2B": 0.5}
+    assert cfg.dream["stage_budget_share"] == {
+        "2B.transcript": 0.30, "2B.recall": 0.10, "7A": 0.10,
+    }
     merged = make_cfg(config_json={"dream": {"stage_budget_share": {"3": 0.2}}})
-    assert merged.dream["stage_budget_share"] == {"2B": 0.5, "3": 0.2}
+    assert merged.dream["stage_budget_share"] == {"3": 0.2}
     for bad in (
         {"slice_claim_max_chars": 0},
         {"stage_budget_share": {"2B": 1.5}},

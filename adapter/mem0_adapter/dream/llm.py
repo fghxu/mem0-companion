@@ -110,29 +110,38 @@ class TokenBudget:
         }
         self.used = {"input": 0, "output": 0, "smart_input": 0}
         self.stage_used: dict[str, int] = {}
-        self.reserved: dict[int, tuple[str, str, int]] = {}
+        self.prompt_used: dict[str, int] = {}
+        self.reserved: dict[int, tuple[str, str, str, int]] = {}
         self._next_reservation = 0
         self.stage_shares = {
             str(key): float(value)
             for key, value in (dream.get("stage_budget_share") or {}).items()
         }
 
-    def stage_limit(self, stage: str | None) -> int | None:
-        share = self.stage_shares.get(stage) if stage else None
+    def stage_limit(self, stage: str | None, prompt_key: str | None = None) -> int | None:
+        share = self.stage_shares.get(prompt_key) if prompt_key else None
+        if share is None and stage:
+            share = self.stage_shares.get(stage)
         return int(self.limits["input"] * share) if share else None
+
+    def _pool_key(self, stage: str | None, prompt_key: str | None) -> str:
+        if prompt_key and prompt_key in self.stage_shares:
+            return prompt_key
+        return stage or prompt_key or ""
 
     def allow(self, input_chars: int, *, stage: str | None = None,
               prompt_key: str | None = None, reservation: int | None = None) -> bool:
         estimated = estimate_input_tokens(input_chars, prompt_key)
         reserved = self.reserved.get(reservation)
-        reserved_tokens = reserved[2] if reserved else 0
-        reserved_stage = reserved[1] if reserved else ""
+        reserved_tokens = reserved[3] if reserved else 0
+        reserved_pool = reserved[2] if reserved else ""
         used_input = self.used["input"] - reserved_tokens
         used_smart = self.used["smart_input"] - (
             reserved_tokens if reserved and reserved[0] == "smart" else 0
         )
-        used_stage = self.stage_used.get(stage, 0) - (
-            reserved_tokens if reserved_stage == stage else 0
+        pool = self._pool_key(stage, prompt_key)
+        used_pool = self.prompt_used.get(pool, 0) - (
+            reserved_tokens if reserved_pool == pool else 0
         )
         if used_input + estimated > self.limits["input"] * 0.9:
             return False
@@ -140,8 +149,8 @@ class TokenBudget:
             return False
         if self.used["output"] > self.limits["output"] * 0.9:
             return False
-        limit = self.stage_limit(stage)
-        return limit is None or used_stage + estimated <= limit
+        limit = self.stage_limit(stage, prompt_key)
+        return limit is None or used_pool + estimated <= limit
 
     @property
     def exhausted(self) -> bool:
@@ -153,11 +162,13 @@ class TokenBudget:
         estimated = estimate_input_tokens(input_chars, prompt_key)
         self._next_reservation += 1
         token = self._next_reservation
-        self.reserved[token] = (tier, stage or "", estimated)
+        pool = self._pool_key(stage, prompt_key)
+        self.reserved[token] = (tier, stage or "", pool, estimated)
         self.used["input"] += estimated
         if tier == "smart":
             self.used["smart_input"] += estimated
         self._charge_stage(stage, estimated)
+        self._charge_prompt(pool, estimated)
         return token
 
     def release(self, token: int | None, *, input_tokens: int | None = None,
@@ -165,7 +176,7 @@ class TokenBudget:
         """Settle a reservation with actual usage, or roll it back on failure."""
         if token is None:
             return
-        tier, stage, estimated = self.reserved.pop(token, (None, None, 0))
+        tier, stage, pool, estimated = self.reserved.pop(token, (None, None, "", 0))
         if tier is None:
             return
         if success:
@@ -175,12 +186,14 @@ class TokenBudget:
             if tier == "smart":
                 self.used["smart_input"] += delta
             self._charge_stage(stage, delta)
+            self._charge_prompt(pool, delta)
             self.used["output"] += max(0, int(output_tokens))
         else:
             self.used["input"] -= estimated
             if tier == "smart":
                 self.used["smart_input"] -= estimated
             self._charge_stage(stage, -estimated)
+            self._charge_prompt(pool, -estimated)
 
     def charge(self, tier: str, *, input_chars: int = 0, output_chars: int = 0,
                stage: str | None = None, prompt_key: str | None = None) -> None:
@@ -188,16 +201,21 @@ class TokenBudget:
         self.release(token, output_tokens=max(0, int(output_chars)) // 4)
 
     def charge_usage(self, tier: str, *, input_tokens: int, output_tokens: int,
-                     stage: str | None = None) -> None:
+                     stage: str | None = None, prompt_key: str | None = None) -> None:
         self.used["input"] += max(0, int(input_tokens))
         self.used["output"] += max(0, int(output_tokens))
         if tier == "smart":
             self.used["smart_input"] += max(0, int(input_tokens))
         self._charge_stage(stage, max(0, int(input_tokens)))
+        self._charge_prompt(self._pool_key(stage, prompt_key), max(0, int(input_tokens)))
 
     def _charge_stage(self, stage: str | None, tokens: int) -> None:
         if stage:
             self.stage_used[stage] = self.stage_used.get(stage, 0) + tokens
+
+    def _charge_prompt(self, pool: str, tokens: int) -> None:
+        if pool:
+            self.prompt_used[pool] = self.prompt_used.get(pool, 0) + tokens
 
 
 # Most prompts run near 4 characters per input token. Transcript verification

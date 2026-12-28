@@ -417,7 +417,16 @@ def _recall_verification(run: _Runner) -> None:
     verified: dict[str, list[dict]] = {}
     evidence: dict[str, list[dict]] = {}
     verified_pairs: set[tuple[str, str, str]] = set()
-    for retrieval in run.snapshot.recall_queue:
+    recall_limit = int((getattr(run.cfg, "dream", {}) or {}).get(
+        "max_recall_verifications_per_run", 20,
+    ))
+    recall_calls = 0
+    retrievals = sorted(
+        run.snapshot.recall_queue,
+        key=lambda item: str(item.get("injected_at") or ""),
+        reverse=True,
+    )
+    for retrieval in retrievals:
         memory_id = str(retrieval.get("memory_id") or "")
         session_id = str(retrieval.get("session_id") or "")
         point = _point(run.snapshot, memory_id)
@@ -468,8 +477,9 @@ def _recall_verification(run: _Runner) -> None:
                 injected_at=retrieval.get("injected_at"), reason="no-technical-entities",
             )
             continue
-        if not run.enabled("2B"):
+        if not run.enabled("2B") or recall_calls >= recall_limit:
             continue
+        recall_calls += 1
         result = run.call("fast", models.RecallVerdict, [{
             **_record(point, snapshot=run.snapshot), "session_id": session_id,
             "injected_at": retrieval.get("injected_at"),
