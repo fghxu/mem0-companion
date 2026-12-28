@@ -621,6 +621,12 @@ class StructuredLLM:
                 ):
                     self.send_temperature = False
                     self.temperature_dropped = True
+                    self._reservation = self.budget.reserve(
+                        self.tier,
+                        input_chars=sum(len(str(message.get("content") or "")) for message in messages),
+                        stage=stage, prompt_key=prompt_key,
+                    )
+                    self._reservation_active = True
                     continue
                 if type(exc).__name__ in {"ParamValidationError", "ValidationException"}:
                     raise StructuredOutputError(_sdk_diagnostic(exc)) from None
