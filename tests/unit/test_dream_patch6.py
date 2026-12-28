@@ -239,6 +239,22 @@ def test_p6_2_destructive_action_with_label_fields_stays_destructive(make_cfg):
     ) == "CIRCUIT_BREAKER_TRIPPED"
 
 
+@pytest.mark.parametrize("action", ["CORRECTION", "INSERT", "CONSOLIDATION"])
+def test_p6_2_artifact_actions_with_label_fields_stay_destructive(make_cfg, action):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_mutations_per_run": 1, "max_label_mutations_per_run": 200,
+    }})
+    proposals = [
+        _label_proposal(action, {"epistemic_status": "quarantined"})
+        for _ in range(2)
+    ]
+    assert validator.check_blast_radius(
+        cfg, proposals, active_managed_count=100, total_mutations=2,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
 # ------------------------------------------------------------------ P6-3
 
 
