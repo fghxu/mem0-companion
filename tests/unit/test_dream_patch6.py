@@ -199,6 +199,10 @@ def test_p6_2_explicit_label_mutation_count_is_honored(make_cfg):
     assert validator.check_blast_radius(
         cfg, proposals, active_managed_count=100, total_mutations=3,
         decay_mutations=0, label_mutations=2,
+    ) is None
+    assert validator.check_blast_radius(
+        cfg, proposals, active_managed_count=100, total_mutations=3,
+        decay_mutations=0, label_mutations=3,
     ) == "CIRCUIT_BREAKER_TRIPPED"
 
 
@@ -208,10 +212,13 @@ def test_p6_2_label_fields_with_destructive_operation_stay_destructive(make_cfg)
     cfg = make_cfg(config_json={"dream": {
         "max_mutations_per_run": 1, "max_label_mutations_per_run": 200,
     }})
-    proposal = _label_proposal()
-    proposal["operations"][0]["fields"]["archived"] = True
+    proposals = []
+    for _ in range(2):
+        proposal = _label_proposal()
+        proposal["operations"][0]["fields"]["archived"] = True
+        proposals.append(proposal)
     assert validator.check_blast_radius(
-        cfg, [proposal], active_managed_count=100, total_mutations=1,
+        cfg, proposals, active_managed_count=100, total_mutations=2,
     ) == "CIRCUIT_BREAKER_TRIPPED"
 
 
