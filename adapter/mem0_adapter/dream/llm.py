@@ -122,12 +122,18 @@ class TokenBudget:
         share = self.stage_shares.get(prompt_key) if prompt_key else None
         if share is None and stage:
             share = self.stage_shares.get(stage)
-        return int(self.limits["input"] * share) if share else None
+        if share is None and (stage or prompt_key):
+            share = max(0.0, 1.0 - sum(self.stage_shares.values()))
+        return int(self.limits["input"] * share) if share is not None else None
 
     def _pool_key(self, stage: str | None, prompt_key: str | None) -> str:
         if prompt_key and prompt_key in self.stage_shares:
             return prompt_key
-        return stage or prompt_key or ""
+        if stage and stage in self.stage_shares:
+            return stage
+        if stage or prompt_key:
+            return "__remainder__"
+        return ""
 
     def allow(self, input_chars: int, *, stage: str | None = None,
               prompt_key: str | None = None, reservation: int | None = None) -> bool:
