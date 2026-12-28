@@ -435,7 +435,7 @@ def _recall_verification(run: _Runner) -> None:
     recall_calls = 0
     retrievals = sorted(
         run.snapshot.recall_queue,
-        key=lambda item: str(item.get("injected_at") or ""),
+        key=lambda item: _parse_time(item.get("injected_at")) or datetime.min.replace(tzinfo=timezone.utc),
         reverse=True,
     )
     for retrieval in retrievals:

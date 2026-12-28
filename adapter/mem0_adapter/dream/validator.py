@@ -525,6 +525,8 @@ _LABEL_FIELDS = {"categories", "category", "epistemic_status", "derivability"}
 
 def _label_only(proposal: dict) -> bool:
     """A non-destructive metadata patch: it relabels a memory and never hides or rewrites it."""
+    if proposal.get("action_type") in _ARCHIVE_ACTIONS:
+        return False
     operations = proposal.get("operations") or []
     fields = set(proposal.get("fields") or {})
     return bool(operations) and bool(fields) and fields <= _LABEL_FIELDS and all(

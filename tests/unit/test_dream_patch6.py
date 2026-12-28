@@ -228,9 +228,14 @@ def test_p6_2_destructive_action_with_label_fields_stays_destructive(make_cfg):
     cfg = make_cfg(config_json={"dream": {
         "max_mutations_per_run": 1, "max_label_mutations_per_run": 200,
     }})
-    proposal = _label_proposal("ARCHIVE", {"epistemic_status": "quarantined"})
+    proposals = [
+        _label_proposal("ARCHIVE", {
+            "archived": True, "epistemic_status": "quarantined",
+        })
+        for _ in range(2)
+    ]
     assert validator.check_blast_radius(
-        cfg, [proposal], active_managed_count=100, total_mutations=1,
+        cfg, proposals, active_managed_count=100, total_mutations=2,
     ) == "CIRCUIT_BREAKER_TRIPPED"
 
 
