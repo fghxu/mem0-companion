@@ -357,6 +357,8 @@ class _Runner:
             self.consecutive_failures[tier] = 0
             self._note_client(tier)
             self.log("llm_call", stage=stage, tier=tier, unit=unit)
+            if reservation in self.budget.reserved:
+                self.budget.release(reservation)
             return parsed, raw
         except Exception as exc:
             if reservation in self.budget.reserved:

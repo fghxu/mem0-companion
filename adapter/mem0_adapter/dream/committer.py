@@ -433,7 +433,7 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
     target_rows = _rows(led.con.execute("SELECT DISTINCT target_memory_id FROM dream_journal WHERE run_id=? AND user_id=?", (run_id, led.user_id)))
     targets = {row["target_memory_id"] for row in target_rows}
     later = _rows(led.con.execute(
-        "SELECT DISTINCT j.run_id FROM dream_journal j JOIN dream_runs r ON r.run_id=j.run_id "
+        "SELECT DISTINCT j.run_id,r.started_at FROM dream_journal j JOIN dream_runs r ON r.run_id=j.run_id "
         "WHERE r.status='COMPLETED' AND r.user_id=? AND j.user_id=? AND j.run_id<>? "
         "AND r.started_at > (SELECT started_at FROM dream_runs WHERE run_id=? AND user_id=?) "
         "AND j.target_memory_id IN (%s)" % ",".join("?" * len(targets or {""})),
@@ -448,7 +448,9 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
             "status": "DRY_RUN", "run_id": run_id,
             "later_runs": [row["run_id"] for row in later], **plan,
         }
-    for later_run in sorted((row["run_id"] for row in later), reverse=True):
+    for later_run in sorted((row["run_id"] for row in later), key=lambda value: next(
+        row["started_at"] for row in later if row["run_id"] == value
+    ), reverse=True):
         rollback_run(cfg, led, later_run, qdrant=client, cascade=True, memory_factory=memory_factory)
     conflicts = []
     with locks.qdrant_write_lock(cfg, 5.0):
