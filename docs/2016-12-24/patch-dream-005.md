@@ -92,13 +92,13 @@ The map is only ever consulted for the target, the parents and the cited ids
  def _patch(target: str, fields: dict, snapshot, proposal: dict, **extra) -> dict:
 @@ _patch
 -        "expected_tokens": {str(key): value for key, value in snapshot.tokens.items()},
--        "parents": list(proposal.get("parents") or []),
+         "parents": list(proposal.get("parents") or []),
          }
          operation.update(extra)
 +        operation["expected_tokens"] = _tokens_for(snapshot, [target, *(operation.get("parents") or [])])
          return operation
 @@ _insert
-      "expected_tokens": dict(snapshot.tokens), "parents": list(proposal.get("parents") or []),
+-      "expected_tokens": dict(snapshot.tokens), "parents": list(proposal.get("parents") or []),
 +        "expected_tokens": _tokens_for(snapshot, [target, *(proposal.get("parents") or [])]),
 +        "parents": list(proposal.get("parents") or []),
 @@ _triage (conflict group operation)
@@ -110,9 +110,8 @@ The map is only ever consulted for the target, the parents and the cited ids
             operations.append({
                 ...
 -                "expected_tokens": operation.get("expected_tokens") or snapshot.tokens,
-+                "expected_tokens": {**_tokens_for(snapshot, needed),
-** (operation.get("expected_tokens") or {})},
-           ...
++                "expected_tokens": {**_tokens_for(snapshot, needed), ** (operation.get("expected_tokens") or {})},
+```
 
 ### 2.5 Measured effect of the reference implementation
 
@@ -183,8 +182,7 @@ run.
 @@ rollback_run
         later = _rows(led.con.execute(
             "SELECT DISTINCT j.run_id FROM dream_journal j JOIN dream_runs r ON r.run_id=j.run_id "
--            "WHERE r.status='COMPLETED' AND r.user_id=? AND j.user_id=? AND j.target_memory_id IN (%s) AND
-j.run_id<>?" % ...,
+-            "WHERE r.status='COMPLETED' AND r.user_id=? AND j.user_id=? AND j.target_memory_id IN (%s) AND j.run_id<>?" % ...,
 -            (led.user_id, led.user_id, *targets, run_id),
 +            "WHERE r.status='COMPLETED' AND r.user_id=? AND j.user_id=? AND j.run_id<>? "
 +            "AND r.started_at > (SELECT started_at FROM dream_runs WHERE run_id=? AND user_id=?) "
@@ -333,6 +331,7 @@ Dream run --force --no-llm --json --data-dir $RData | Out-File $out -Encoding ut
 (Get-Item $out).Length / 1MB                 # expect under 5
 (Get-Item "$RShared\memory-ledger.db").Length / 1MB  # grows by under 10 MB
 ```
-For P5-3, the operator runs a small probe that wraps `Runner.call` and prints the real
+
+For P5-3, the operator runs a small probe that wraps `_Runner.call` and prints the real
 input tokens of each LLM call without printing any memory text. Expect a mean of at most
 5,000 tokens for `2B.transcript` calls.
