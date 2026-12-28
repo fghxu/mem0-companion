@@ -659,6 +659,34 @@ def test_p6_4_persisted_tool_auto_rung_keeps_prompt_instruction(make_cfg):
     assert "Respond only by calling the tool Output." in calls[-1][1]["messages"][0]["content"]
 
 
+def test_p6_4_exhausted_budget_does_not_construct_client(make_cfg):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg(config_json={"dream": {
+        "stage_budget_share": {}, "max_input_tokens_per_run": 1,
+        "max_smart_input_tokens_per_run": 1,
+    }})
+    constructed = []
+
+    def factory(tier):
+        constructed.append(tier)
+        raise AssertionError("client must not be constructed")
+
+    runner = runtime._Runner(
+        cfg, _snapshot(cfg), "run-exhausted", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=factory,
+        memory_factory=None, log=None,
+    )
+    runner.budget.used["input"] = 1
+    result = runner.call(
+        "smart", models.OrientationProposal, [{"text": "record"}], "7B", "exhausted",
+        prompt_key="7B.orientation",
+    )
+    assert result is None
+    assert constructed == []
+    assert runner.errors == [{"stage": "7B", "unit": "exhausted", "error": "token-budget"}]
+
+
 def test_p6_4_runner_uses_full_prompt_estimate_and_classifies_budget_refusal(make_cfg):
     from mem0_adapter.dream import llm, models, prompts, runtime
 
