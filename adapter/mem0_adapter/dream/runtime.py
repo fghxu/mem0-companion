@@ -335,22 +335,27 @@ class _Runner:
         if time.monotonic() - self.started >= float((getattr(self.cfg, "dream", {}) or {}).get("max_wall_seconds", 600)):
             self.partial = True
             return None
-        if self.budget.exhausted or not self.budget.allow(
-            sum(len(_json(record)) for record in records), stage=stage, prompt_key=prompt_key,
-        ):
-            self.partial = True
-            self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
-            return None
-        reservation = self.budget.reserve(
-            tier, input_chars=sum(len(_json(record)) for record in records),
-            stage=stage, prompt_key=prompt_key,
-        )
+        reservation = None
         try:
+            system = prompts.system_prompt(prompt_key)
+            user = prompts.build_user_message(
+                records, str((getattr(self.cfg, "dream", {}) or {}).get("instructions") or ""),
+            )
+            prompt_chars = len(system) + len(user)
+            if self.budget.exhausted or not self.budget.allow(
+                prompt_chars, stage=stage, prompt_key=prompt_key,
+            ):
+                self.partial = True
+                self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
+                self.log("token-budget", stage=stage, tier=tier, unit=unit)
+                return None
+            reservation = self.budget.reserve(
+                tier, input_chars=prompt_chars, stage=stage, prompt_key=prompt_key,
+            )
             if tier not in self.clients:
                 self.clients[tier] = self.llm_factory(tier) if self.llm_factory else llm.StructuredLLM(self.cfg, tier, self.budget)
             parsed, raw = self.clients[tier].call(
-                model, system=prompts.system_prompt(prompt_key),
-                user=prompts.build_user_message(records, str((getattr(self.cfg, "dream", {}) or {}).get("instructions") or "")),
+                model, system=system, user=user,
                 stage=stage, prompt_key=prompt_key, reservation=reservation,
             )
             self.llm_calls += 1
@@ -361,10 +366,17 @@ class _Runner:
                 self.budget.release(reservation)
             return parsed, raw
         except Exception as exc:
-            if reservation in self.budget.reserved:
+            if reservation is not None and reservation in self.budget.reserved:
                 self.budget.release(reservation, success=False)
             self._note_client(tier)
             self.partial = True
+            if (
+                isinstance(exc, llm.StructuredOutputError)
+                and str(exc) == "Dream token budget exhausted"
+            ):
+                self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
+                self.log("token-budget", stage=stage, tier=tier, unit=unit)
+                return None
             reason = getattr(exc, "reason", None)
             message = llm._diagnostic(exc)
             self.errors.append({"stage": stage, "unit": unit, "error": message})
