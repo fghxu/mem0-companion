@@ -179,6 +179,42 @@ def test_p6_2_validate_batch_preserves_harmless_proposals(make_cfg):
     assert all(item["status"] == "VALIDATED" for item in result["results"])
 
 
+def test_p6_2_label_cap_default_and_validation(make_cfg):
+    from mem0_adapter.config import ConfigError
+
+    cfg = make_cfg()
+    assert cfg.dream["max_label_mutations_per_run"] == 200
+    for bad in (0, -1, True, 1.5, "10"):
+        with pytest.raises(ConfigError):
+            make_cfg(config_json={"dream": {"max_label_mutations_per_run": bad}})
+
+
+def test_p6_2_explicit_label_mutation_count_is_honored(make_cfg):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_mutations_per_run": 1, "max_label_mutations_per_run": 2,
+    }})
+    proposals = [_label_proposal() for _ in range(3)]
+    assert validator.check_blast_radius(
+        cfg, proposals, active_managed_count=100, total_mutations=3,
+        decay_mutations=0, label_mutations=2,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
+def test_p6_2_label_fields_with_destructive_operation_stay_destructive(make_cfg):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_mutations_per_run": 1, "max_label_mutations_per_run": 200,
+    }})
+    proposal = _label_proposal()
+    proposal["operations"][0]["fields"]["archived"] = True
+    assert validator.check_blast_radius(
+        cfg, [proposal], active_managed_count=100, total_mutations=1,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
 # ------------------------------------------------------------------ P6-3
 
 # ------------------------------------------------------------------ P6-4
