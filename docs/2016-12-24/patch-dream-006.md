@@ -8,7 +8,7 @@ Audience: the coding agent. This document is self-contained.
 
 ## 1. Summary
 
-#### 1.1 What patch 005 achieved (verified, no action needed)
+### 1.1 What patch 005 achieved (verified, no action needed)
 
 - A full no-LLM plan prints 0.84 MB (was 740 MB). A full apply grows the ledger by 3.1 MB
   (was 369 MB). The largest stored proposal is 0.9 KB (was 762 KB).
@@ -17,7 +17,7 @@ Audience: the coding agent. This document is self-contained.
 - A transcript verification now costs 4,300 to 6,300 input tokens (was 6,000 to 18,000).
 - Stage 2B is capped at its 50 percent share (29,888 of 60,000 tokens measured).
 
-#### 1.2 What is still wrong
+### 1.2 What is still wrong
 
 Four problems, found because patch 005 finally lets the LLM stages run to the end:
 
@@ -32,7 +32,8 @@ Four problems, found because patch 005 finally lets the LLM stages run to the en
    near the cap, which logs spurious `StructuredOutputError` entries.
 
 P6-1 and P6-2 have verified reference diffs. P6-3 and P6-4 are specified with the evidence.
-#### 1.3 Rules for this patch
+
+### 1.3 Rules for this patch
 
 - Do not edit `adapter/core/`.
 - Write each test first and watch it fail, then fix (TDD), as in patches 002 to 005.
@@ -42,12 +43,12 @@ P6-1 and P6-2 have verified reference diffs. P6-3 and P6-4 are specified with th
 
 ## 2. P6-1: the temperature retry skips the budget charge (medium)
 
-#### 2.1 Where
+### 2.1 Where
 
 `adapter/mem0_adapter/dream/llm.py`, `StructuredLLM.call`, the branch that handles a
 rejected `temperature` (about line 619).
 
-#### 2.2 Problem
+### 2.2 Problem
 
 Newer Claude models on Bedrock reject `temperature`. The first call of each client is sent
 with it, is rejected, and is retried without it. In patch 005 the `except` block first
@@ -66,7 +67,8 @@ call    1 2B.transcript    fast    input_tokens=    0 output_tokens=    0    <- 
 call    2 2B.transcript    fast    input_tokens= 4325 ...
 call   15 7B.orientation    smart    input_tokens=    0 output_tokens=    0    <- first Sonnet call
 ```
-#### 2.3 Reference implementation (verified)
+
+### 2.3 Reference implementation (verified)
 
 ```diff
 --- a/adapter/mem0_adapter/dream/llm.py
@@ -74,22 +76,17 @@ call   15 7B.orientation    smart    input_tokens=    0 output_tokens=    0    <
 @@ StructuredLLM.call, in the temperature branch
         self.send_temperature = False
         self.temperature_dropped = True
-+
-        self._reservation = self.budget.reserve(
++       self._reservation = self.budget.reserve(
 +            self.tier,
-+
-            input_chars=sum(len(str(message.get("content") or "")) for message in messages),
-+
-            stage=stage, prompt_key=prompt_key,
-+
-        )
-+
-        self._reservation_active = True
++            input_chars=sum(len(str(message.get("content") or "")) for message in messages),
++            stage=stage, prompt_key=prompt_key,
++       )
++       self._reservation_active = True
         continue
 
 ```
 
-#### 2.4 Test (fails before the fix with `assert 0 > 1000`, passes after)
+### 2.4 Test (fails before the fix with `assert 0 > 1000`, passes after)
 
 ```python
 def test_p6_temperature_retry_is_still_charged(make_cfg):
@@ -123,18 +120,18 @@ parsed, _ = structured.call(Output, system="system", user="u" * 4000,
 
 ```
 
-#### 2.5 Acceptance
+### 2.5 Acceptance
 
 A probe run shows a non-zero input token count for the first call of each tier.
 
 ## 3. P6-2: label-only patches trip the circuit breaker (high)
 
-#### 3.1 Where
+### 3.1 Where
 
 `adapter/mem0_adapter/dream/validator.py`: `_score_only_decay`, `check_blast_radius` and
 `validate_batch`. `adapter/mem0_adapter/config.py`: the `dream` defaults and validator.
 
-#### 3.2 Problem
+### 3.2 Problem
 
 Patch 004 counted decay-only patches against their own cap so Stage 8 could not trip the
 breaker. Other non-destructive patches are still counted against `max_mutations_per_run`
@@ -160,18 +157,19 @@ non-decay by stage/action: 7A CATEGORY 60, 2B LEDGER_ONLY 8, 2B CORRECTION 3,
 Why it was not seen earlier: before patch 005 the Stage 2B budget pool was never limited,
 so it consumed the whole token budget and Stage 7A never ran.
 
-#### 3.3 Fix
+### 3.3 Fix
 
 Add a third bucket: label-only patches, with their own cap `max_label_mutations_per_run`
 (default 200), exactly parallel to the decay bucket. Corrections, supersessions, archives and
 inserts keep counting against `max_mutations_per_run` and `max_archive_fraction`.
 
-#### 3.4 Reference implementation (verified)
+### 3.4 Reference implementation (verified)
 
 ```diff
 --- a/adapter/mem0_adapter/dream/validator.py
 +++ b/adapter/mem0_adapter/dream/validator.py
 +_LABEL_FIELDS = {"categories", "category", "epistemic_status", "derivability"}
++
 +
 +def _label_only(proposal: dict) -> bool:
 +    """A non-destructive metadata patch: it relabels a memory and never hides or rewrites it."""
@@ -194,16 +192,13 @@ inserts keep counting against `max_mutations_per_run` and `max_archive_fraction`
 +    label_mutations = sum(len(p.get("operations") or []) for p in active if _label_only(p))
     ... check_blast_radius(..., decay_mutations=decay_mutations, label_mutations=label_mutations)
 --- a/adapter/mem0_adapter/config.py
-+
 +        "max_mutations_per_run": 50, "max_decay_mutations_per_run": 500,
-+
 +        "max_label_mutations_per_run": 200,
-+
 +    (add "max_label_mutations_per_run" to the positive integer list in _validate_dream)
 
 ```
 
-#### 3.5 Tests
+### 3.5 Tests
 
 1. 60 `CATEGORY` patches plus 8 `LEDGER_ONLY` `epistemic_status` patches with
    `max_mutations_per_run` 50: `check_blast_radius` returns `None` (fails on current code).
@@ -212,7 +207,7 @@ inserts keep counting against `max_mutations_per_run` and `max_archive_fraction`
 4. A mixed batch where the destructive part is within its cap and the label part is within its
 cap is not tripped.
 
-#### 3.6 Measured effect (end to end, with P6-1, real Bedrock, scratch copy, default caps)
+### 3.6 Measured effect (end to end, with P6-1, real Bedrock, scratch copy, default caps)
 
 ```text
 status PLANNED | llm_calls 25 | tokens input 54,878 smart_input 24,392 | created 230 | rejected 0
@@ -222,13 +217,13 @@ Output 0.18 MB. 513 existing Dream unit tests still pass with both changes.
 
 ## 4. P6-3: recall checks starve cluster triage, so Stage 3 never runs (high)
 
-#### 4.1 Where
+### 4.1 Where
 
 `adapter/mem0_adapter/dream/runtime.py`: `_recall_verification`, `_verification`, `_triage`
 and the `run.call` stage labels. `adapter/mem0_adapter/dream/llm.py`: `TokenBudget.stage_limit`.
 `adapter/mem0_adapter/config.py`: `stage_budget_share`.
 
-#### 4.2 Problem
+### 4.2 Problem
 
 Patch 005 gives Stage 2B a 50 percent share of `max_input_tokens_per_run`. Everything in Stage
 2B shares that one pool, and it is consumed in this order:
@@ -260,7 +255,7 @@ Control experiment (scratch only, `_recall_verification` replaced by a no-op, 2 
 So Sonnet 5.6 works on real text through the tool-call rung, and the only thing preventing
 it from running is the budget pool.
 
-#### 4.3 Fix
+### 4.3 Fix
 
 1. Let `stage_budget_share` be keyed by `prompt_key` as well as by stage. Look up the
    prompt key first, then the stage. Default shares of `max_input_tokens_per_run`:
@@ -273,7 +268,7 @@ it from running is the budget pool.
 4. Run triage before recall verification if that is simpler and keeps the cluster hand-off
    intact. State the choice in the implementation log.
 
-#### 4.4 Tests
+### 4.4 Tests
 
 1. Budget: a fake provider and 100 queued transcript items, 300 recall items and 25 clusters.
    With a 100,000 token cap, transcript checks never exceed 30,000, recall checks never exceed
@@ -283,20 +278,20 @@ it from running is the budget pool.
 3. `max_recall_verifications_per_run` stops recall checks at the configured count.
 4. A share keyed by stage only (the patch 005 form, for example `{"2B": 0.5}`) still works.
 
-#### 4.5 Acceptance
+### 4.5 Acceptance
 
 On the operator corpus, a plan at default caps reports `smart_input` above 0 and at least one
 Stage 3 or Stage 4 call, in three consecutive runs.
 
 ## 5. P6-4: two budget checks disagree near the cap (low)
 
-#### 5.1 Where
+### 5.1 Where
 
 `runtime._Runner.call` calls `budget.allow(...)` with the size of the records only. Then
 `StructuredLLM.call` (llm.py, about line 598) calls `budget.allow(...)` again with the size
 of all messages, which also include the system prompt and the schema.
 
-#### 5.2 Problem
+### 5.2 Problem
 
 When the pool is almost full, the runner's check passes and the client's larger estimate
 fails. The client raises `StructuredOutputError("Dream token budget exhausted")`. The runner
@@ -309,7 +304,7 @@ errors: 2B StructuredOutputError x23 (all within 12 seconds, about 0.5 s apart),
         2B token-budget x57, 4 token-budget x9, 6 token-budget x2, 7A token-budget x5
 ```
 
-#### 5.3 Fix
+### 5.3 Fix
 
 Use one estimate. Make the runner pass the same character count to `budget.allow` as the
 client does (system prompt plus user message), or have the client skip its own check when it
