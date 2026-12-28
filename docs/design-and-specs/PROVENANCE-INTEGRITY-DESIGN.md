@@ -795,7 +795,7 @@ that is the effective file (V-PI-08).
 
 - Update this repo's `.github/copilot-instructions.md` to reference
   `mem0-companion` tools only.
-- Ship `docs/templates/copilot-instructions-memory.md` so an operator can paste
+- Ship `docs/design-and-specs/templates/copilot-instructions-memory.md` so an operator can paste
   the same guidance into any workspace. The installer does **not** overwrite a
   user's workspace instructions.
 - `recall.prompt.md` does not exist in this repo; do not invent it.
@@ -891,7 +891,7 @@ All three reject a `user_id` argument; all three are registered only on
 | `adapter/mem0_adapter/install.py` | MCP resolution, surface policy, coverage/timeouts | A |
 | `scripts/install.ps1` | `-SingleSurface` + effective-MCP report | A |
 | `scripts/uninstall.ps1` | resolve effective MCP files, then `restore_memory_surface` | A |
-| `.github/copilot-instructions.md`, `docs/templates/copilot-instructions-memory.md` | companion-only guidance | A |
+| `.github/copilot-instructions.md`, `docs/design-and-specs/templates/copilot-instructions-memory.md` | companion-only guidance | A |
 | `adapter/mem0_adapter/config.py` | five new keys | A |
 | CRUD tools in `conversation_mcp.py` | Phase B | B |
 

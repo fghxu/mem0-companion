@@ -132,7 +132,7 @@ C:\git\mem0-companion\
 │   └── requirements.txt         # documents: none beyond the mem0-install venv
 ├── scripts\
 │   ├── sync_core.py             # vendor + patch + static no-cloud check
-│   ├── install.ps1              # installer (see §17, docs/Installation.md)
+│   ├── install.ps1              # installer (see §17, docs/design-and-specs/Installation.md)
 │   ├── uninstall.ps1
 │   └── run_conformance.py       # one-command smoke suite (exit code = gate)
 ├── tests\                       # pytest (see TEST-PLAN.md)
@@ -583,7 +583,7 @@ embed(query) → qdrant hybrid search (filters: user_id=frank [+ project metadat
 - Failure: bridge down and spawn fails → cold path fallback (config `bridge_fallback: true` default) → still degrade gracefully on total failure.
 
 ### 12.3 On-demand recall
-- MCP path: the agent calls the existing `mem0-local` `search_memory` tool (already registered). We strengthen discoverability: `docs/Installation.md` installs a user prompt file `recall.prompt.md` (`~\AppData\Roaming\Code\User\prompts\` — the VS Code user prompts folder) containing: *"Search the memory store (mem0-local search_memory) for: $ARGUMENTS; summarize results with their source sessions."* — and instruction text (AGENTS.md snippet) documenting trigger phrases.
+- MCP path: the agent calls the existing `mem0-local` `search_memory` tool (already registered). We strengthen discoverability: `docs/design-and-specs/Installation.md` installs a user prompt file `recall.prompt.md` (`~\AppData\Roaming\Code\User\prompts\` — the VS Code user prompts folder) containing: *"Search the memory store (mem0-local search_memory) for: $ARGUMENTS; summarize results with their source sessions."* — and instruction text (AGENTS.md snippet) documenting trigger phrases.
 - Trigger path (`trigger.py`): word-boundary, case-insensitive regex built from `on_demand_recall.phrases`; evaluated in the dispatcher **after** the first-prompt check and only when not already first prompt; on match → run the §12.1/§12.2 search with the full prompt as query and inject (same output contract).
 
 ---
@@ -663,7 +663,7 @@ Company-PC export (phase 2) produces this via a small export script shipped in t
 
 ## 17. Install / uninstall
 
-`scripts/install.ps1` (pair: `docs/Installation.md` documents every variable — the target agent reads both):
+`scripts/install.ps1` (pair: `docs/design-and-specs/Installation.md` documents every variable — the target agent reads both):
 ```text
 1. Params: -InstallRoot (default $PSScriptRoot\..), -DataDir, -Mem0Install, -HookCoverage,
            -WarmBridge, -RegisterTask (bridge), -WhatIf

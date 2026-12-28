@@ -552,7 +552,7 @@ INSTRUCTION_START = "<!-- mem0-companion:start -->"
 INSTRUCTION_END = "<!-- mem0-companion:end -->"
 
 # Canonical HP-7 block — keep byte-identical to the fenced block in
-# docs/templates/copilot-instructions-memory.md (checked by tests).
+# docs/design-and-specs/templates/copilot-instructions-memory.md (checked by tests).
 INSTRUCTION_BLOCK = """<!-- mem0-companion:start -->
 ## Memory tools (`mem0-companion` — the only memory surface)
 

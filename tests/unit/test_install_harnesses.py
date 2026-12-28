@@ -655,7 +655,7 @@ def test_upsert_and_remove_instruction_block_preserve_existing_content(tmp_path)
 
 def test_instruction_block_template_contains_verbatim_and_tags_guidance():
     """T-INS-CC-10"""
-    for rel in ("docs/templates/copilot-instructions-memory.md",
+    for rel in ("docs/design-and-specs/templates/copilot-instructions-memory.md",
                 ".github/copilot-instructions.md"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert "mem0-companion:start" in text and "mem0-companion:end" in text, rel

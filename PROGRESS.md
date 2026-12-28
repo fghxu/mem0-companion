@@ -1,6 +1,6 @@
 # PROGRESS.md — working state
 
-*(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
+*(The implementing agent's durable memory. **Update at every commit.** A fresh session starts by reading `docs\design-and-specs\KICKOFF.md` + this file, then only the current step's doc sections. Keep each session note ≤ 5 lines, append-only.)*
 
 ## 2026-12-13 — Live MCP test round: 2 host-only bugs fixed, `remove` is the default
 
@@ -97,12 +97,12 @@ VS Code host, TC-HAR-09/10 via `install.ps1 -Harness claude-code` / `-Harness co
 
 ## 2026-12-13 — Provenance-integrity release (next work)
 
-**Authority for the next work:** `docs\PROVENANCE-INTEGRITY-SPEC.md` +
-`docs\PROVENANCE-INTEGRITY-DESIGN.md` (revision 1). They supersede
+**Authority for the next work:** `docs\design-and-specs\PROVENANCE-INTEGRITY-SPEC.md` +
+`docs\design-and-specs\PROVENANCE-INTEGRITY-DESIGN.md` (revision 1). They supersede
 UNIVERSAL-MEMORY-SPEC FR-SAVE-05 (`memory_add` optional), FR-PRV-03/05 (reopen),
 the §4.5 MCP surface split, and the `vscode` MCP-target/coverage assumptions.
 The analysis and the corrections applied to it are in
-`docs\20261213-145958-analysis.md` and `docs\20261213-145958-response.md`.
+`docs\design-and-specs\20261213-145958-analysis.md` and `docs\design-and-specs\20261213-145958-response.md`.
 
 **Why:** post-implementation testing found four gaps — two memory surfaces, no
 session binding for MCP writes, archive/index delayed behind the 300 s idle
@@ -111,7 +111,7 @@ found during verification: the installer wrote `Code\User\mcp.json` while the
 live tools came from `.copilot\mcp-config.json`.
 
 **Review 2 (2026-12-13, `8710130`) — all 10 findings accepted and applied.**
-Dispositions: [docs/PROVENANCE-INTEGRITY-REVIEW-2-RESPONSE.md](docs/PROVENANCE-INTEGRITY-REVIEW-2-RESPONSE.md).
+Dispositions: [docs/design-and-specs/PROVENANCE-INTEGRITY-REVIEW-2-RESPONSE.md](docs/design-and-specs/PROVENANCE-INTEGRITY-REVIEW-2-RESPONSE.md).
 Key corrections: mem0 2.x call shapes (`get_all(filters=, top_k=)`,
 `update(text=)`); Phase A+B ship in one release; the stop-time sync must derive
 `title`/`session_start`/`host`/`workspace` before indexing and capture must
@@ -136,8 +136,8 @@ resolver. Do **not** run any identity migration and do **not** change
 
 ## 2026-12-12 — Direction change: universal memory (foundation, complete)
 
-**Authority for the next work:** `docs\UNIVERSAL-MEMORY-SPEC.md` +
-`docs\UNIVERSAL-MEMORY-DESIGN.md`. They supersede SPEC ADR-009 scoping and
+**Authority for the next work:** `docs\design-and-specs\UNIVERSAL-MEMORY-SPEC.md` +
+`docs\design-and-specs\UNIVERSAL-MEMORY-DESIGN.md`. They supersede SPEC ADR-009 scoping and
 DESIGN §5.4/§6.2/§12.1/§14.
 
 **What changed (revision 3 after the latest review):** Phase 0 is a **scope
@@ -264,7 +264,7 @@ TC-ACT-04 operator results still pending.
 **Updated:** 2026-12-08 (session 6 — ALL 14 BUILD STEPS COMPLETE + install.ps1 FIXED and RUN)
 **Current step:** 14 COMPLETE (mechanism) — stage-3 eval gate + package CLI (TC-BKF-10, TC-EVL-04) — full suite 288 passed, 1 skipped (the stage-3 gate — needs only `tests/eval/questions/full50.jsonl`; LLM is UP). ALL 8 conformance groups green (install/smoke/net/dedupe/fault/perf/mini/eval).
 **Next step:** NONE for the build plan. **`install.ps1` is fixed and has been RUN on this PC
-(exit 0, PS 5.1 + pwsh 7, LLM down)** — see session note (5) and `docs\Installation-Findings.md`
+(exit 0, PS 5.1 + pwsh 7, LLM down)** — see session note (5) and `docs\design-and-specs\Installation-Findings.md`
 §5. Reload the VS Code window to pick up the `mem0-companion` MCP server + hooks. Remaining
 user-driven item: the stage-3 production run — LLM is UP (:3030, verified); author `tests/eval/questions/full50.jsonl`
 (50 questions over the real 177-session corpus), then
@@ -279,9 +279,9 @@ prerequisites exist.
 
 ## Handoff-2026-12-09 conformance (session 7, started 2026-12-09)
 
-**Authority switched to `docs\handoff-2026-12-09\{SPEC,DESIGN,TEST-PLAN}.md`** (186 cases, 16
+**Authority switched to `docs\design-and-specs\handoff-2026-12-09\{SPEC,DESIGN,TEST-PLAN}.md`** (186 cases, 16
 interview decisions, 16-step build order). The repo already implemented steps 1-14 against the
-*older* `docs\*.md` set, so this session is a **delta** pass, not a rebuild. Baseline before any
+*older* `docs\design-and-specs\*.md` set, so this session is a **delta** pass, not a rebuild. Baseline before any
 edit: `307 passed, 1 skipped`; `sync_core --check` OK; fork clean.
 
 **Gap analysis (mechanical):** 186 plan IDs vs 170 IDs referenced in `tests\` → **64 unimplemented
@@ -672,7 +672,7 @@ The only remaining work is the **user-driven stage-3 production run** (SPEC §7 
 - 2026-12-08 (8) — Step 9 done: `bridge.py` warm recall bridge (stdlib HTTP on 127.0.0.1, single-instance lock + stale reclaim, idle shutdown, lazy detached spawn) + `local_swap._retrieve_hits` warm-first/cold-fallback wiring — 17 TC-BRG tests green, full suite 223 passed / 1 skipped. End-to-end smoke under stack venv (fastembed+live Qdrant) confirmed /health+/search+lock. Gates OK. No V-items touched.
 - 2026-12-08 (9) — Step 10 done: `dedupe.py` post-pass (band 40-79 mark / 80-100 merge+tombstone), `recall.search_similar` dense-cosine, capture step 8 wiring, recall dup-mark exclusion, `registry.union_event_range` — 13 TC-DDP tests green, full suite 236 passed / 1 skipped. Key fix: age decided by registry `created_at`, not Qdrant payload. Gates OK. No V-items touched.
 - 2026-12-08 (10) — Step 11 done: `backfill.py` driver (discover sessions/chatsessions/bundle, composite-key dedup, chronological sort, per-session archive origin=backfill + index + add + registry, checkpoint after each, failure isolation, CLI) — 10 TC-BKF tests green, full suite 246 passed / 1 skipped. Added `infer` param (live tests use infer=False, LLM down). Gates OK. No V-items touched.
-- 2026-12-08 (11) — Step 12 done: `install.py` (hooks render/coverage, idempotent MCP register, config/state write, pre-flight, surgical uninstall + CLI subcommands) + `install.ps1`/`uninstall.ps1` drivers + `run_conformance.py` (--group gate + JSON report) + `docs/Installation.md` — 12 TC-INS tests green, full suite 258 passed / 1 skipped. Conformance net/install/dedupe groups verified green. LLM-down tolerated by pre-flight. Gates OK. No V-items touched.
+- 2026-12-08 (11) — Step 12 done: `install.py` (hooks render/coverage, idempotent MCP register, config/state write, pre-flight, surgical uninstall + CLI subcommands) + `install.ps1`/`uninstall.ps1` drivers + `run_conformance.py` (--group gate + JSON report) + `docs/design-and-specs/Installation.md` — 12 TC-INS tests green, full suite 258 passed / 1 skipped. Conformance net/install/dedupe groups verified green. LLM-down tolerated by pre-flight. Gates OK. No V-items touched.
 - 2026-12-08 (12) — Steps 13+14 done: `tests/fault` (5 TC-FLT refused-port drills), `tests/perf` (5 TC-PER budgets, in-process handler timing), `eval.py` harness + `tests/eval` (12 TC-EVL incl. mini-eval recall@5=1.0 + shipped mini.jsonl), stage-3 gate (TC-EVL-04, skips until LLM+full50) + `__main__.py` package CLI + TC-BKF-10 dry-run — full suite 282 passed / 2 LLM-gated skips. ALL 8 conformance groups green. Gates OK. No V-items touched. **All 14 build steps complete.**
 - 2026-12-08 (16) — Wrote `docs\User-Manual.md` (end-user + support reference): what it does, prerequisites, install/upgrade/remove, end-user usage (auto recall, trigger phrases, the 4 `mem0-companion` MCP tools with args, backfill incl. the `--yes` requirement), full config-key table for `%USERPROFILE%\.mem0\vscode-copilot-plugin\config.json` + env overrides (`PLUGIN_OPTION_*`/`MEM0_CODE_*`/`MEM0_USER_ID`), every file location (hooks, mcp.json `servers` key, data-dir inventory, source transcript roots, stack config/keyring), symptom→cause→action table, gates, and the safety rules for probing. Linked from README. Dependency answer documented in §9: runtime needs the mem0 **stack** (venv+Qdrant) but NOT the mem0 **repo clone** (6 modules vendored+committed in `adapter\core\` w/ manifest pinning cae3d8cd); however `install.ps1` step 1 runs `sync_core --check`, which DOES require the clone at the hardcoded default `C:\git\github\mem0-oss` (verified: absent → exit 1) and exposes no `-Mem0Upstream` param — noted as the clean future change, not implemented (DESIGN §17 requires the loud drift gate). Also verified cold recall works with LLM up (read-only vs `frank`, no writes).
 - 2026-12-08 (15) — LLM UP on :3030 (user started it; 30 models, configured `deepseek-v4-flash` present, key from Windows Credential Manager). Live `infer=True` round-trip verified (1 fact, 1.5s). Suite now **288 passed / 1 skipped** — the only remaining skip is the stage-3 gate, which now needs only `tests/eval/questions/full50.jsonl`. Install confirmed LIVE: hooks firing on this session (`hooks.jsonl` shows session-start + user-prompt for session b576dc3e), `mem0-companion` answers `initialize`/`tools/list`, collection at audited baseline (alex 6, conc 3, frank 1 = 10). Found+fixed a real trap: `scratch\stack_probe.py` (the probe PROGRESS points future sessions to) cleaned up with `Memory.delete_user()`, which **does not exist in mem0ai 2.2.1** — its except swallowed the failure and left scratch data in the REAL collection (same mode as the session-3 audit leftover); `get_all()` also now requires a user/agent/run filter. Both probes now delete by point id via Qdrant REST. Capture of this session happens at agentStop, so provenance/archive are still 0 until a session ends.

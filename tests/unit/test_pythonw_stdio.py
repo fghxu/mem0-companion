@@ -270,7 +270,7 @@ class _Stdin:
 
 # ===================================================== TC-PYW-11..15 (2026-12-10 fix)
 #
-# Authority: docs/handoff-2026-12-10/FIX-git-console-window.md.
+# Authority: docs/design-and-specs/handoff-2026-12-10/FIX-git-console-window.md.
 #
 # After the hooks moved to pythonw.exe a console window flashed on every agentStop:
 # the vendored memory_core._git() spawns git four times per repo resolution with no
@@ -443,7 +443,7 @@ def test_pyw_15_no_window_kwargs_really_suppresses_the_console():
 
 
 # ============================================================ TC-PYW-16..21
-# FIX handoff #2 (docs/handoff-2026-12-10/FIX-2-console-window-exhaustive.md).
+# FIX handoff #2 (docs/design-and-specs/handoff-2026-12-10/FIX-2-console-window-exhaustive.md).
 #
 # The git fix (f930a41) was necessary but not sufficient: config._machine_label()
 # calls platform.system()/platform.release(), which on Windows run `cmd /c ver`

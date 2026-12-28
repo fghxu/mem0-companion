@@ -38,7 +38,7 @@ for p in (ROOT / "adapter", ROOT / "adapter" / "core"):
 
 from mem0_adapter import install  # noqa: E402
 
-DOC = ROOT / "docs" / "Installation.md"
+DOC = ROOT / "docs" / "design-and-specs" / "Installation.md"
 
 
 def _ps_params(script: Path) -> list[str]:
@@ -52,7 +52,7 @@ def _doc_headings(section_title: str) -> list[str]:
     doc = DOC.read_text(encoding="utf-8")
     m = re.search(rf"^##\s+{re.escape(section_title)}\s*$(.*?)(?=^##\s|\Z)",
                   doc, re.MULTILINE | re.DOTALL)
-    assert m, f"docs/Installation.md has no '## {section_title}' section"
+    assert m, f"docs/design-and-specs/Installation.md has no '## {section_title}' section"
     return re.findall(r"^###\s+-+(\w+)", m.group(1), re.MULTILINE)
 
 
@@ -71,11 +71,11 @@ def test_ins_07_param_and_doc_lists_match_both_ways(script, section):
     undocumented = [p for p in params if p not in documented]
     assert not undocumented, (
         f"{script}: parameter(s) {undocumented} have no '### -Name' heading in "
-        f"docs/Installation.md '## {section}' (constraint I7)"
+        f"docs/design-and-specs/Installation.md '## {section}' (constraint I7)"
     )
     stale = [d for d in documented if d not in params]
     assert not stale, (
-        f"docs/Installation.md '## {section}' documents {stale}, which {script} "
+        f"docs/design-and-specs/Installation.md '## {section}' documents {stale}, which {script} "
         "does not accept (constraint I7)"
     )
 

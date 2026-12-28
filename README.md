@@ -2,15 +2,15 @@
 
 Automatic capture + recall of Copilot sessions into a **local-only** Mem0 stack.
 
-- **End-user + support guide: [docs/User-Manual.md](docs/User-Manual.md)**
-- **Provenance integrity (current work): [docs/PROVENANCE-INTEGRITY-SPEC.md](docs/PROVENANCE-INTEGRITY-SPEC.md) · [docs/PROVENANCE-INTEGRITY-DESIGN.md](docs/PROVENANCE-INTEGRITY-DESIGN.md)**
-- **Universal memory (foundation): [docs/UNIVERSAL-MEMORY-SPEC.md](docs/UNIVERSAL-MEMORY-SPEC.md) · [docs/UNIVERSAL-MEMORY-DESIGN.md](docs/UNIVERSAL-MEMORY-DESIGN.md)**
-- **Design reviews + revision-3 response: [docs/DESIGN-REVIEWS-2026-12-12.md](docs/DESIGN-REVIEWS-2026-12-12.md) · [docs/UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](docs/UNIVERSAL-MEMORY-REVIEW-RESPONSE.md)**
-- Install / uninstall: [docs/Installation.md](docs/Installation.md)
-- Requirements & decisions: [docs/SPEC.md](docs/SPEC.md)
-- Architecture: [docs/DESIGN.md](docs/DESIGN.md)
-- Test plan (197 TC-* cases): [docs/TEST-PLAN.md](docs/TEST-PLAN.md)
-- Agent entry point: [docs/KICKOFF.md](docs/KICKOFF.md) · live state: [PROGRESS.md](PROGRESS.md)
+- **End-user + support guide: [docs/design-and-specs/User-Manual.md](docs/design-and-specs/User-Manual.md)**
+- **Provenance integrity (current work): [docs/design-and-specs/PROVENANCE-INTEGRITY-SPEC.md](docs/design-and-specs/PROVENANCE-INTEGRITY-SPEC.md) · [docs/design-and-specs/PROVENANCE-INTEGRITY-DESIGN.md](docs/design-and-specs/PROVENANCE-INTEGRITY-DESIGN.md)**
+- **Universal memory (foundation): [docs/design-and-specs/UNIVERSAL-MEMORY-SPEC.md](docs/design-and-specs/UNIVERSAL-MEMORY-SPEC.md) · [docs/design-and-specs/UNIVERSAL-MEMORY-DESIGN.md](docs/design-and-specs/UNIVERSAL-MEMORY-DESIGN.md)**
+- **Design reviews + revision-3 response: [docs/design-and-specs/DESIGN-REVIEWS-2026-12-12.md](docs/design-and-specs/DESIGN-REVIEWS-2026-12-12.md) · [docs/design-and-specs/UNIVERSAL-MEMORY-REVIEW-RESPONSE.md](docs/design-and-specs/UNIVERSAL-MEMORY-REVIEW-RESPONSE.md)**
+- Install / uninstall: [docs/design-and-specs/Installation.md](docs/design-and-specs/Installation.md)
+- Requirements & decisions: [docs/design-and-specs/SPEC.md](docs/design-and-specs/SPEC.md)
+- Architecture: [docs/design-and-specs/DESIGN.md](docs/design-and-specs/DESIGN.md)
+- Test plan (197 TC-* cases): [docs/design-and-specs/TEST-PLAN.md](docs/design-and-specs/TEST-PLAN.md)
+- Agent entry point: [docs/design-and-specs/KICKOFF.md](docs/design-and-specs/KICKOFF.md) · live state: [PROGRESS.md](PROGRESS.md)
 
 ## Layout
 

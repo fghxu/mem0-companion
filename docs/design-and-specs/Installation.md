@@ -28,7 +28,7 @@ provenance registry stay local in every mode.
 > **Upgrading an install made before 2026-12-09?** Follow
 > [Installation-Patch-2026-12-09.md](./Installation-Patch-2026-12-09.md) first: it re-renders the
 > hooks file (one camelCase key per event, `pythonw.exe` on Windows) and merges the new config keys.
-> The two later fixes (`docs\handoff-2026-12-10\FIX-*.md`) change code only — no re-render needed.
+> The two later fixes (`docs\design-and-specs\handoff-2026-12-10\FIX-*.md`) change code only — no re-render needed.
 
 ## Prerequisites
 

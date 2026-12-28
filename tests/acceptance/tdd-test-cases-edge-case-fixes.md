@@ -1,7 +1,7 @@
 # TDD Test Cases — Post-Audit Edge-Case Fixes (EC-1 … EC-6)
 
 **Target repository:** `C:\git\mem0-companion` (baseline `origin/master` @ `4a64c72`).
-**Specification:** `docs/handoff-2026-12-17/post-audit-edge-case-fixes-spec.md`.
+**Specification:** `docs/design-and-specs/handoff-2026-12-17/post-audit-edge-case-fixes-spec.md`.
 **Test IDs:** `T-EC-01` … `T-EC-07` (all are new or extended regression tests; no existing test expectations may be weakened).
 
 Use **red/green TDD**: write/extend the tests below first, run them and confirm they fail for the stated missing behavior, implement the fix, re-run the targeted file, then run the full unit suite. Use `tmp_path` for every data/config/home directory; `monkeypatch` env vars when isolating `home`; never touch live `~/.mem0`, `~/.claude/settings.json`, the installed VS Code extension, `C:\git\github\mem0-oss`, `img/`, or `New folder/`. Do **not** edit the handoff/TDD docs or commit; leave changes in the working tree.
@@ -240,7 +240,7 @@ Static source contract on `scripts/install.ps1` (existing tests in this file use
 - In `Get-HarnessSourceAgent`, the `copilot-cli` branch checks `$Harnesses -contains 'vscode'`, returns `$SourceAgent` (not a hardcoded `'vscode-copilot'`) when true, and `'copilot-cli'` otherwise.
 - The `$params = @{...}` line uses `host = (Get-HarnessHost $h)` (and still `source_agent = (Get-HarnessSourceAgent $h)`).
 - The `write-config` invocation block contains a conditional on `$dd -ne $DataDir` that appends `--base-data-dir` with `$DataDir` to the args before calling `Invoke-AdapterJson`; assert both `"$dd -ne $DataDir"` and `"--base-data-dir"` appear in the source (and preferably in the same `write-config` block: split on `write-config` and examine the following chunk up to the next `Invoke-AdapterJson`).
-- No new top-level `param(` entries: existing `TC-INS-07` test (`test_ins_07_param_and_doc_lists_match_both_ways`) stays green without touching `docs/Installation.md`.
+- No new top-level `param(` entries: existing `TC-INS-07` test (`test_ins_07_param_and_doc_lists_match_both_ways`) stays green without touching `docs/design-and-specs/Installation.md`.
 - Changed region still parses as valid PowerShell if `pwsh` is available (optional; skip if `pwsh` not on PATH): run `pwsh -NoProfile -Command "[System.Management.Automation.Language.Parser]::ParseFile('scripts/install.ps1',[ref]$null,[ref]$errs); if($errs.Count){exit 1}"` or equivalent.
 
 **Manual/static sanity (not a test assertion):** confirm `-Harness copilot-cli` alone still writes `'copilot-cli'` (the `$Harnesses` list does not contain `'vscode'`).

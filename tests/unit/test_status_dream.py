@@ -341,7 +341,7 @@ def test_drm_7_9_instruction_block_gains_topic_trigger_sentence():
         return False
 
     assert has_topic_guidance(install.INSTRUCTION_BLOCK)
-    for rel in ("docs/templates/copilot-instructions-memory.md",
+    for rel in ("docs/design-and-specs/templates/copilot-instructions-memory.md",
                 ".github/copilot-instructions.md"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert has_topic_guidance(text), rel

@@ -10,11 +10,11 @@ You are the implementing agent for the **Mem0 VS Code Copilot Adapter**. All pro
 
 | Doc | Role | When to read |
 |---|---|---|
-| `docs\UNIVERSAL-MEMORY-SPEC.md` | **current authority** for identity, scope, recall, MCP, migration, and harness requirements (2026-12-12) | **first**, before any scoping/recall work |
-| `docs\UNIVERSAL-MEMORY-DESIGN.md` | **current authority** for the implementation: `scoping.py`, filters, migration tool, harness adapters, install, change map | with the spec, then per phase |
-| `docs\SPEC.md` | requirements, hard constraints, verified env facts (§5), acceptance gates (§7), decision log (§10) | §5 when you need endpoints/schemas; §7 at the end; an ADR only if tempted to deviate — then don't |
-| `docs\DESIGN.md` | architecture + detailed designs, contracts, schemas | **only the sections named for your current step** (map below) |
-| `docs\TEST-PLAN.md` | 197 TC-* cases + TDD workflow rules; new TC-UNI/TC-MIG/TC-HAR/TC-MCP cases live in the universal spec | §0 once (first session); then only the current step's category |
+| `docs\design-and-specs\UNIVERSAL-MEMORY-SPEC.md` | **current authority** for identity, scope, recall, MCP, migration, and harness requirements (2026-12-12) | **first**, before any scoping/recall work |
+| `docs\design-and-specs\UNIVERSAL-MEMORY-DESIGN.md` | **current authority** for the implementation: `scoping.py`, filters, migration tool, harness adapters, install, change map | with the spec, then per phase |
+| `docs\design-and-specs\SPEC.md` | requirements, hard constraints, verified env facts (§5), acceptance gates (§7), decision log (§10) | §5 when you need endpoints/schemas; §7 at the end; an ADR only if tempted to deviate — then don't |
+| `docs\design-and-specs\DESIGN.md` | architecture + detailed designs, contracts, schemas | **only the sections named for your current step** (map below) |
+| `docs\design-and-specs\TEST-PLAN.md` | 197 TC-* cases + TDD workflow rules; new TC-UNI/TC-MIG/TC-HAR/TC-MCP cases live in the universal spec | §0 once (first session); then only the current step's category |
 
 > **2026-12-13 — provenance-integrity release (next work).** The universal-memory
 > code is complete, but testing found that a save can still land without
@@ -55,7 +55,7 @@ If you find a genuine contradiction between docs and reality: append a dated not
 
 ## Context-management protocol (binding — this is how you survive 512K)
 
-- **Session-start ritual:** read `docs\KICKOFF.md` (this file) + `PROGRESS.md` (repo root). Then read *only* the DESIGN sections and TEST-PLAN category listed for the **current step** in the map below. Nothing else up front.
+- **Session-start ritual:** read `docs\design-and-specs\KICKOFF.md` (this file) + `PROGRESS.md` (repo root). Then read *only* the DESIGN sections and TEST-PLAN category listed for the **current step** in the map below. Nothing else up front.
 - **Update `PROGRESS.md` at every commit**: current step, per-step status, resolved V-items, next action, last commit hash, plus a ≤5-line session note. It is your only durable memory — future sessions start empty and resume from it.
 - **Targeted reads:** use grep and line-range reads. Never read a file >300 lines end-to-end unless truly necessary; never paste large file contents into your replies — reference paths and line ranges instead.
 - **Keep files small** (< ~400 lines each, split along DESIGN §2 module boundaries) so every future read stays cheap.
@@ -88,7 +88,7 @@ If you find a genuine contradiction between docs and reality: append a dated not
 | 9 | warm bridge | DESIGN §12.2 | TC-BRG |
 | 10 | dedupe post-pass | DESIGN §13, §8.1 | TC-DDP |
 | 11 | backfill driver (both parsers) | DESIGN §15, §7.2 | TC-BKF |
-| 12 | `install.ps1` + `docs\Installation.md` + `uninstall.ps1` + `run_conformance.py` | DESIGN §17, §18 | TC-INS |
+| 12 | `install.ps1` + `docs\design-and-specs\Installation.md` + `uninstall.ps1` + `run_conformance.py` | DESIGN §17, §18 | TC-INS |
 | 13 | fault + perf + eval harness + mini-eval | DESIGN §18, §19; SPEC §7 | TC-FLT, TC-PER, TC-EVL |
 | 14 | full backfill (33+144 sessions) + 50-question eval gate | SPEC §7; DESIGN §18 | TC-BKF, TC-EVL |
 

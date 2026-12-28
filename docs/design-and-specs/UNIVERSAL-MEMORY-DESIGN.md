@@ -1018,8 +1018,8 @@ The hook command for every harness is the same dispatcher with `--harness <name>
 | `tests/fixtures/transcripts/claude_code_sample.jsonl` | **new** | Phase 3 |
 | `tests/fixtures/migration/legacy_points.json` | **new** | Phase 2 |
 | `tests/acceptance/*` | **new** — TC-ACT-01/02/03/05/06/07 (Phase 0), TC-ACT-04 (Phase 1), TC-HAR-09/10 (Phase 3/4) | Phases 0–4 |
-| `docs/User-Manual.md` | update defaults/scope/reopen in Phase 5 | Phase 5 |
-| `docs/TEST-PLAN.md` | add TC-UNI/TC-CTX/TC-REOPEN/TC-MIG/TC-HAR/TC-ACT | Phase 0/5 |
+| `docs/design-and-specs/User-Manual.md` | update defaults/scope/reopen in Phase 5 | Phase 5 |
+| `docs/design-and-specs/TEST-PLAN.md` | add TC-UNI/TC-CTX/TC-REOPEN/TC-MIG/TC-HAR/TC-ACT | Phase 0/5 |
 
 Do **not** edit `adapter/core/*` by hand. Regenerate with `python scripts/sync_core.py` and verify with `--check`.
 
@@ -1079,8 +1079,8 @@ Exit gate: an approved agent-only record becomes visible to the target identity;
 ### Phase 5 — capability matrix, docs, full regression
 
 1. Publish the capability matrix (automatic capture / MCP recall / backfill only / reopen).
-2. Update `docs/User-Manual.md` defaults, scope semantics, reopen status, troubleshooting.
-3. Update `docs/TEST-PLAN.md` counts and categories.
+2. Update `docs/design-and-specs/User-Manual.md` defaults, scope semantics, reopen status, troubleshooting.
+3. Update `docs/design-and-specs/TEST-PLAN.md` counts and categories.
 4. Run the full suite, smoke, net, fault, perf, dedupe, and the existing eval gates.
 5. Update `PROGRESS.md`.
 
