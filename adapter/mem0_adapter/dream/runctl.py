@@ -430,7 +430,7 @@ def run(
                     )
                     proposals = result["proposals"]
                     _store_proposals(led, run_id, proposals)
-                    cache_statuses = _cache_statuses(snapshot, proposals)
+                    cache_statuses = {} if no_llm else _cache_statuses(snapshot, proposals)
                     from mem0_adapter.dream import prompts
 
                     summary = {
@@ -485,7 +485,7 @@ def run(
                         if result.get("partial") and status == "COMPLETED":
                             status = "PARTIAL"
                         commit_result = {**commit_result, "status": status}
-                        cache_statuses = _cache_statuses(
+                        cache_statuses = {} if no_llm else _cache_statuses(
                             snapshot, proposals, commit_result.get("applied_proposal_ids") or []
                         )
                     else:

@@ -470,6 +470,10 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
             "UPDATE dream_proposals SET status='ROLLED_BACK' WHERE run_id=? AND user_id=?",
             (run_id, led.user_id),
         )
+        led.con.execute(
+            "DELETE FROM dream_cluster_cache WHERE run_id=? AND user_id=?",
+            (run_id, led.user_id),
+        )
         led.con.commit()
     return {"status": "ROLLED_BACK", "run_id": run_id, "conflicts": conflicts}
 
