@@ -471,8 +471,7 @@ def test_p6_3_no_llm_recall_does_not_consume_verification_cap(make_cfg, monkeypa
         started=time.monotonic(), llm_factory=None, memory_factory=None, log=None,
     )
     runtime._recall_verification(runner)
-    assert len(runner.proposals) == 2
-    assert all(item["action_type"] == "RECALL_IGNORED" for item in runner.proposals)
+    assert runner.proposals == []
 
 
 def test_p6_3_recall_pool_does_not_starve_triage_and_stage3(make_cfg):
