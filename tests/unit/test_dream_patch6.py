@@ -514,7 +514,90 @@ def test_p6_3_recall_pool_does_not_starve_triage_and_stage3(make_cfg):
     ]
 
 
+def test_p6_3_unkeyed_stages_share_remainder_pool(make_cfg):
+    from mem0_adapter.dream import llm
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_input_tokens_per_run": 100000,
+        "max_smart_input_tokens_per_run": 100000,
+    }})
+    budget = llm.TokenBudget(cfg)
+    assert budget.stage_limit("2B", "2B.triage") == 50000
+    assert budget.stage_limit("3", "3.consolidate") == 50000
+    assert budget.stage_limit("4", "4.reflect") == 50000
+    budget.charge("fast", input_chars=120000, stage="2B", prompt_key="2B.triage")
+    assert budget.allow(80000, stage="3", prompt_key="3.consolidate")
+    budget.charge("smart", input_chars=80000, stage="3", prompt_key="3.consolidate")
+    assert not budget.allow(4000, stage="4", prompt_key="4.reflect")
+
+
 # ------------------------------------------------------------------ P6-4
+
+
+@pytest.mark.parametrize("mode", ["json_object", "reasoning"])
+def test_p6_4_runner_preflights_client_prompt_growth(make_cfg, mode):
+    from mem0_adapter.dream import llm, models, prompts, runtime
+
+    prompt_key = "7B.orientation"
+    records = [{"text": "record"}]
+    system = prompts.system_prompt(prompt_key)
+    user = prompts.build_user_message(records, "")
+    base_chars = len(system) + len(user)
+    schema = llm._inline_refs(models.OrientationProposal.model_json_schema())
+    if mode == "json_object":
+        smart = {"provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+                 "structured_mode": "json_object"}
+        addition = "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
+    else:
+        smart = {"provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+                 "reasoning": True, "structured_mode": "tool_auto"}
+        addition = f" Respond only by calling the tool {models.OrientationProposal.__name__}."
+    final_chars = base_chars + len(addition)
+    base_estimate = llm.estimate_input_tokens(base_chars, prompt_key)
+    final_estimate = llm.estimate_input_tokens(final_chars, prompt_key)
+    limit = max(1, int(final_estimate / 0.9) - 1)
+    assert base_estimate <= limit * 0.9
+    assert final_estimate > limit * 0.9
+    cfg = make_cfg(config_json={
+        "llm_smart": smart,
+        "dream": {
+            "stage_budget_share": {},
+            "max_input_tokens_per_run": limit,
+            "max_smart_input_tokens_per_run": limit,
+        },
+    })
+    client_calls = []
+    sender_calls = []
+
+    def sender(endpoint, rung, request, schema):
+        sender_calls.append(request)
+        return models.OrientationProposal().model_dump()
+
+    class RecordingStructuredLLM(llm.StructuredLLM):
+        def call(self, model, **kwargs):
+            client_calls.append((model, kwargs))
+            return super().call(model, **kwargs)
+
+    runner = None
+
+    def factory(tier):
+        return RecordingStructuredLLM(cfg, tier, runner.budget, sender=sender)
+
+    runner = runtime._Runner(
+        cfg, _snapshot(cfg), "run-prompt-growth", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=factory,
+        memory_factory=None, log=None,
+    )
+    result = runner.call(
+        "smart", models.OrientationProposal, records, "7B", "prompt-growth",
+        prompt_key=prompt_key,
+    )
+    assert result is None
+    assert client_calls == []
+    assert sender_calls == []
+    assert runner.errors == [{"stage": "7B", "unit": "prompt-growth", "error": "token-budget"}]
+    assert runner.budget.used["input"] == 0
+    assert runner.budget.reserved == {}
 
 
 def test_p6_4_runner_uses_full_prompt_estimate_and_classifies_budget_refusal(make_cfg):
