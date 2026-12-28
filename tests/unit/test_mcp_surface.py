@@ -193,7 +193,7 @@ def test_pi_47_install_defaults_to_removing_the_second_surface():
     assert match, "no -SingleSurface default found in install.ps1"
     assert match.group(1) == "remove"
 
-    doc = (ROOT / "docs" / "Installation.md").read_text(encoding="utf-8")
+    doc = (ROOT / "docs" / "design-and-specs" / "Installation.md").read_text(encoding="utf-8")
     section = doc.split("### -SingleSurface", 1)[1].split("### ", 1)[0]
     assert "`remove` (default)" in section, "Installation.md still documents a " \
         "different -SingleSurface default"

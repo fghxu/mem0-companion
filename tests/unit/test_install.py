@@ -194,7 +194,7 @@ def test_ins_06_every_param_documented():
     import re
 
     ps1 = (ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
-    doc = (ROOT / "docs" / "Installation.md").read_text(encoding="utf-8")
+    doc = (ROOT / "docs" / "design-and-specs" / "Installation.md").read_text(encoding="utf-8")
     # params declared in the [CmdletBinding()] param(...) block
     block = re.search(r"param\((.*?)\n\)", ps1, re.DOTALL).group(1)
     params = re.findall(r"\[.*?\]\$(\w+)", block)
