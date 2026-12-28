@@ -1092,6 +1092,32 @@ def _readback(client, operation: dict, applied: dict) -> bool:
     return all(payload.get(key) == value for key, value in (operation.get("fields") or {}).items())
 
 
+def _update_run_counters(con: sqlite3.Connection, run_id: str, user_id: str) -> None:
+    created = con.execute(
+        "SELECT COUNT(*) FROM ("
+        "SELECT proposal_id FROM dream_proposals WHERE run_id=? AND user_id=? "
+        "UNION SELECT proposal_id FROM dream_journal WHERE run_id=? AND user_id=? AND proposal_id IS NOT NULL)",
+        (run_id, user_id, run_id, user_id),
+    ).fetchone()[0]
+    applied = con.execute(
+        "SELECT COUNT(DISTINCT proposal_id) FROM dream_journal "
+        "WHERE run_id=? AND user_id=? AND status='APPLIED' AND proposal_id IS NOT NULL",
+        (run_id, user_id),
+    ).fetchone()[0]
+    rejected = con.execute(
+        "SELECT COUNT(*) FROM ("
+        "SELECT proposal_id FROM dream_proposals WHERE run_id=? AND user_id=? AND status='REJECTED' "
+        "UNION SELECT proposal_id FROM dream_journal WHERE run_id=? AND user_id=? "
+        "AND status IN ('ABORTED_CAS','SKIPPED') AND proposal_id IS NOT NULL)",
+        (run_id, user_id, run_id, user_id),
+    ).fetchone()[0]
+    con.execute(
+        "UPDATE dream_runs SET proposals_created=?,proposals_applied=?,proposals_rejected=? "
+        "WHERE run_id=? AND user_id=?",
+        (created, applied, rejected, run_id, user_id),
+    )
+
+
 def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str | None = None,
                    deferred_min_at: str | None = None, memory_factory=None) -> dict:
     if not operations:
@@ -1312,6 +1338,7 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
                         "conflicts": [item.get("proposal_id") for item in conflicts],
                         "pruned_snapshots": pruned,
                     }), run_id))
+    _update_run_counters(led.con, run_id, led.user_id)
     led.con.commit()
     return {
         "status": status, "applied": applied_count, "aborted": aborted_count,
@@ -1534,6 +1561,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
         "UPDATE dream_runs SET status=?,completed_at=?,summary_json=? WHERE run_id=? AND user_id=?",
         (status, now_iso(), json.dumps({"mismatches": mismatches, "aborted": aborted_count, "write_failures": write_failures, "conflicts": [item.get("proposal_id") for item in conflicts], "pruned_snapshots": pruned}), run_id, led.user_id),
     )
+    _update_run_counters(led.con, run_id, led.user_id)
     led.con.commit()
     applied_proposal_ids = [
         row[0] for row in led.con.execute(

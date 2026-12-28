@@ -91,9 +91,30 @@ def _insert_run(led, cfg, run_id: str, trigger: str, mode: str, status: str,
 
 
 def _finish_run(led, run_id: str, status: str, summary: dict, error: str | None = None) -> None:
+    snapshot = summary.get("snapshot") or {}
+    proposals = summary.get("proposals") or []
+    applied = summary.get("applied")
+    if applied is None:
+        applied = sum(
+            1 for proposal in proposals
+            if (proposal.get("validation") or {}).get("status") == "APPLIED"
+        )
+    rejected = summary.get("aborted")
+    if rejected is None:
+        rejected = sum(
+            1 for proposal in proposals
+            if (proposal.get("validation") or {}).get("status") == "REJECTED"
+        )
     led.con.execute(
-        "UPDATE dream_runs SET status=?,completed_at=?,summary_json=?,error_detail=? WHERE run_id=?",
-        (status, _now_iso(), json.dumps(summary, default=str), error, run_id),
+        "UPDATE dream_runs SET status=?,completed_at=?,summary_json=?,error_detail=?,"
+        "scanned_count=?,clusters_evaluated=?,proposals_created=?,proposals_applied=?,proposals_rejected=? "
+        "WHERE run_id=?",
+        (
+            status, _now_iso(), json.dumps(summary, default=str), error,
+            int(snapshot.get("scanned_count") or 0),
+            len(snapshot.get("evaluated_clusters") or []),
+            len(proposals), int(applied or 0), int(rejected or 0), run_id,
+        ),
     )
     led.con.commit()
 
