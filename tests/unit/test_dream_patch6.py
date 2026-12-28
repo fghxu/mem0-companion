@@ -224,4 +224,260 @@ def test_p6_2_label_fields_with_destructive_operation_stay_destructive(make_cfg)
 
 # ------------------------------------------------------------------ P6-3
 
+
+def _recall_snapshot(cfg, count=5):
+    from mem0_adapter import payload_ops
+
+    snapshot = _snapshot(cfg, count=count)
+    snapshot.sessions = []
+    snapshot.recall_queue = []
+    for index in range(count):
+        memory_id = f"m{index}"
+        session_id = f"session-{memory_id}"
+        payload = snapshot.points[memory_id]["payload"]
+        payload["data"] = "Use port 6333"
+        snapshot.tokens[memory_id] = payload_ops.token(payload)
+        snapshot.sessions.append({
+            "session_id": session_id, "machine_id": cfg.machine_id,
+            "data_dir": str(cfg.data_dir), "session_start": "2026-01-01T00:00:00Z",
+        })
+        snapshot.recall_queue.append({
+            "memory_id": memory_id, "session_id": session_id,
+            "data_dir": str(cfg.data_dir),
+            "injected_at": f"2026-01-02T00:00:{index:02d}Z",
+        })
+    return snapshot
+
+
+def _triage_snapshot(cfg):
+    from mem0_adapter import payload_ops
+
+    snapshot = _snapshot(
+        cfg, count=2,
+        vectors={"m0": [1.0, 0.0], "m1": [0.9, 0.435889894354]},
+    )
+    for memory_id, point in snapshot.points.items():
+        payload = point["payload"]
+        payload["data"] = "Use port 6333 because the service requires it"
+        payload["hash"] = memory_id
+        snapshot.tokens[memory_id] = payload_ops.token(payload)
+    snapshot.clusters = [["m0", "m1"]]
+    snapshot.cluster_keys = {("m0", "m1"): "cluster-key"}
+    return snapshot
+
+
+def test_p6_3_prompt_pools_are_independent_and_prompt_key_wins(make_cfg):
+    from mem0_adapter.dream import llm
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_input_tokens_per_run": 100000,
+        "stage_budget_share": {"2B": 0.5, "2B.transcript": 0.2},
+    }})
+    budget = llm.TokenBudget(cfg)
+    assert budget.stage_limit("2B", "2B.transcript") == 20000
+    assert budget.stage_limit("2B", "2B.recall") == 50000
+    assert budget.stage_limit("2B", "2B.triage") == 50000
+    budget.charge("fast", input_chars=48000, stage="2B", prompt_key="2B.transcript")
+    assert not budget.allow(1600, stage="2B", prompt_key="2B.transcript")
+    assert budget.allow(1600, stage="2B", prompt_key="2B.recall")
+
+
+def test_p6_3_default_prompt_pools_leave_triage_budget(make_cfg):
+    from mem0_adapter.dream import llm
+
+    cfg = make_cfg(config_json={"dream": {"max_input_tokens_per_run": 100000}})
+    budget = llm.TokenBudget(cfg)
+    assert budget.stage_limit("2B", "2B.transcript") == 30000
+    default_recall_limit = budget.stage_limit("2B", "2B.recall")
+    assert default_recall_limit == 10000
+    budget.charge("fast", input_chars=48000, stage="2B", prompt_key="2B.transcript")
+    assert not budget.allow(1600, stage="2B", prompt_key="2B.transcript")
+    assert budget.allow(1600, stage="2B", prompt_key="2B.recall")
+    budget.charge("fast", input_chars=40000, stage="2B", prompt_key="2B.recall")
+    assert not budget.allow(1600, stage="2B", prompt_key="2B.recall")
+    assert budget.allow(4000, stage="2B", prompt_key="2B.triage")
+
+
+def test_p6_3_legacy_stage_share_still_applies_to_prompt_calls(make_cfg):
+    cfg = make_cfg(config_json={"dream": {
+        "max_input_tokens_per_run": 100000,
+        "stage_budget_share": {"2B": 0.5},
+    }})
+    from mem0_adapter.dream import llm
+
+    budget = llm.TokenBudget(cfg)
+    assert cfg.dream["stage_budget_share"] == {"2B": 0.5}
+    assert budget.stage_limit("2B", "2B.transcript") == 50000
+    assert budget.stage_limit("2B", "2B.recall") == 50000
+
+
+def test_p6_3_config_defaults_and_share_sum_validation(make_cfg):
+    from mem0_adapter.config import ConfigError
+
+    cfg = make_cfg()
+    assert cfg.dream["stage_budget_share"] == {
+        "2B.transcript": 0.30, "2B.recall": 0.10, "7A": 0.10,
+    }
+    assert cfg.dream["max_recall_verifications_per_run"] == 20
+    legacy = make_cfg(
+        name="legacy", config_json={"dream": {"stage_budget_share": {"2B": 0.5}}},
+    )
+    assert legacy.dream["stage_budget_share"] == {"2B": 0.5}
+    valid_boundary = make_cfg(
+        name="valid-boundary",
+        config_json={"dream": {"stage_budget_share": {"2B": 0.5, "3": 0.4}}},
+    )
+    assert valid_boundary.dream["stage_budget_share"] == {"2B": 0.5, "3": 0.4}
+    for index, shares in enumerate((
+        {"2B": 0.5, "3": 0.5},
+        {"2B.transcript": 0.8, "2B.recall": 0.2},
+        {"2B": 0.9, "7A": 0.1},
+    )):
+        with pytest.raises(ConfigError):
+            make_cfg(
+                name=f"bad-shares-{index}",
+                config_json={"dream": {"stage_budget_share": shares}},
+            )
+
+
+def test_p6_3_recall_verification_is_recent_first_and_capped(make_cfg, monkeypatch):
+    import re
+
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg(config_json={"dream": {"max_recall_verifications_per_run": 2}})
+    snapshot = _recall_snapshot(cfg)
+    monkeypatch.setattr(
+        runtime.transcripts, "after_injection",
+        lambda *args, **kwargs: [{"role": "user", "content": "Use port 6333 after injection"}],
+    )
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            memory_id = re.search(r'"memory_id": "([^"]+)"', kwargs["user"]).group(1)
+            session_id = re.search(r'"session_id": "([^"]+)"', kwargs["user"]).group(1)
+            calls.append((memory_id, session_id))
+            return models.RecallVerdict(
+                memory_id=memory_id, session_id=session_id, applied=False, confidence=0.5,
+            ), {}
+
+    runner = runtime._Runner(
+        cfg, snapshot, "run-recall-cap", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=lambda tier: Client(),
+        memory_factory=None, log=None,
+    )
+    runtime._recall_verification(runner)
+    assert [memory_id for memory_id, _ in calls] == ["m4", "m3"]
+
+
+def test_p6_3_recall_pool_does_not_starve_triage_and_stage3(make_cfg):
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_input_tokens_per_run": 100000,
+        "max_smart_input_tokens_per_run": 100000,
+    }})
+    snapshot = _triage_snapshot(cfg)
+    calls = []
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            calls.append((self.tier, model))
+            if model is models.ClusterTriage:
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="SEMANTIC_DUP", member_ids=["m0", "m1"],
+                    confidence=0.9, rationale="duplicate",
+                )]), {}
+            return models.ConsolidationProposal(
+                outcome="NONE", source_ids=["m0", "m1"],
+            ), {}
+
+    runner = runtime._Runner(
+        cfg, snapshot, "run-triage-handoff", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=Client, memory_factory=None, log=None,
+    )
+    runner.budget.charge(
+        "fast", input_chars=200000, stage="2B", prompt_key="2B.recall",
+    )
+    handled = runtime._duplicates(runner)
+    clusters = runtime._triage(runner, handled)
+    runtime._consolidation(runner, handled, clusters)
+    assert [model for _, model in calls] == [
+        models.ClusterTriage, models.ConsolidationProposal,
+    ]
+
+
 # ------------------------------------------------------------------ P6-4
+
+
+def test_p6_4_runner_uses_full_prompt_estimate_and_classifies_budget_refusal(make_cfg):
+    from mem0_adapter.dream import llm, models, prompts, runtime
+
+    records = [{"text": "record"}]
+    prompt_key = "7B.orientation"
+    system = prompts.system_prompt(prompt_key)
+    user = prompts.build_user_message(records, "")
+    full_chars = len(system) + len(user)
+    record_chars = sum(len(json.dumps(record, ensure_ascii=False, default=str)) for record in records)
+    full_estimate = llm.estimate_input_tokens(full_chars, prompt_key)
+    record_estimate = llm.estimate_input_tokens(record_chars, prompt_key)
+    limit = max(1, int(full_estimate / 0.9) - 1)
+    assert record_estimate <= limit * 0.9
+    assert full_estimate > limit * 0.9
+    cfg = make_cfg(config_json={"llm_smart": {
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+    }})
+    cfg.dream["max_input_tokens_per_run"] = limit
+    cfg.dream["max_smart_input_tokens_per_run"] = limit
+    events = []
+    sender_calls = []
+
+    def sender(endpoint, rung, request, schema):
+        sender_calls.append(request)
+        return models.OrientationProposal().model_dump()
+
+    runner = None
+
+    def factory(tier):
+        return llm.StructuredLLM(cfg, tier, runner.budget, sender=sender)
+
+    runner = runtime._Runner(
+        cfg, _snapshot(cfg), "run-near-cap", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=factory,
+        memory_factory=None, log=lambda event, **fields: events.append((event, fields)),
+    )
+    result = runner.call(
+        "smart", models.OrientationProposal, records, "7B", "near-cap",
+        prompt_key=prompt_key,
+    )
+    assert result is None
+    assert sender_calls == []
+    assert runner.errors == [{"stage": "7B", "unit": "near-cap", "error": "token-budget"}]
+    assert [event for event, _ in events] == ["token-budget"]
+
+
+def test_p6_4_client_budget_refusal_is_not_llm_error(make_cfg):
+    from mem0_adapter.dream import llm, models, runtime
+
+    events = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            raise llm.StructuredOutputError("Dream token budget exhausted")
+
+    runner = runtime._Runner(
+        make_cfg(), _snapshot(make_cfg()), "run-client-budget", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=lambda tier: Client(),
+        memory_factory=None, log=lambda event, **fields: events.append((event, fields)),
+    )
+    result = runner.call(
+        "smart", models.OrientationProposal, [{"text": "record"}], "7B", "client-budget",
+        prompt_key="7B.orientation",
+    )
+    assert result is None
+    assert runner.errors == [{"stage": "7B", "unit": "client-budget", "error": "token-budget"}]
+    assert [event for event, _ in events] == ["token-budget"]
