@@ -255,6 +255,24 @@ def test_p6_2_artifact_actions_with_label_fields_stay_destructive(make_cfg, acti
     ) == "CIRCUIT_BREAKER_TRIPPED"
 
 
+def test_p6_2_empty_operation_fields_do_not_bypass_destructive_cap(make_cfg):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_mutations_per_run": 1, "max_label_mutations_per_run": 200,
+    }})
+    proposals = [
+        {
+            "action_type": "LEDGER_ONLY", "fields": {"categories": ["results"]},
+            "operations": [{"op_type": "QDRANT_PATCH", "fields": {}}],
+        }
+        for _ in range(2)
+    ]
+    assert validator.check_blast_radius(
+        cfg, proposals, active_managed_count=100, total_mutations=2,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
 # ------------------------------------------------------------------ P6-3
 
 
@@ -437,6 +455,24 @@ def test_p6_3_recall_order_uses_parsed_timestamps(make_cfg, monkeypatch):
     )
     runtime._recall_verification(runner)
     assert calls == ["m2", "m1"]
+
+
+def test_p6_3_no_llm_recall_does_not_consume_verification_cap(make_cfg, monkeypatch):
+    from mem0_adapter.dream import runtime
+
+    cfg = make_cfg(config_json={"dream": {"max_recall_verifications_per_run": 1}})
+    snapshot = _recall_snapshot(cfg, count=2)
+    monkeypatch.setattr(
+        runtime.transcripts, "after_injection",
+        lambda *args, **kwargs: [{"role": "user", "content": "Use port 6333 after injection"}],
+    )
+    runner = runtime._Runner(
+        cfg, snapshot, "run-recall-no-llm", no_llm=True, stages=None,
+        started=time.monotonic(), llm_factory=None, memory_factory=None, log=None,
+    )
+    runtime._recall_verification(runner)
+    assert len(runner.proposals) == 2
+    assert all(item["action_type"] == "RECALL_IGNORED" for item in runner.proposals)
 
 
 def test_p6_3_recall_pool_does_not_starve_triage_and_stage3(make_cfg):
