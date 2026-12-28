@@ -341,7 +341,17 @@ class _Runner:
             user = prompts.build_user_message(
                 records, str((getattr(self.cfg, "dream", {}) or {}).get("instructions") or ""),
             )
+            if tier not in self.clients:
+                self.clients[tier] = self.llm_factory(tier) if self.llm_factory else llm.StructuredLLM(self.cfg, tier, self.budget)
+            client = self.clients[tier]
             prompt_chars = len(system) + len(user)
+            if isinstance(client, llm.StructuredLLM):
+                rung = client.current_rung
+                if client.endpoint.structured_mode != "auto":
+                    rung = client.endpoint.structured_mode
+                prompt_chars = llm._message_chars(llm._initial_messages(
+                    model, system, user, client.endpoint, rung,
+                ))
             if self.budget.exhausted or not self.budget.allow(
                 prompt_chars, stage=stage, prompt_key=prompt_key,
             ):
@@ -352,9 +362,7 @@ class _Runner:
             reservation = self.budget.reserve(
                 tier, input_chars=prompt_chars, stage=stage, prompt_key=prompt_key,
             )
-            if tier not in self.clients:
-                self.clients[tier] = self.llm_factory(tier) if self.llm_factory else llm.StructuredLLM(self.cfg, tier, self.budget)
-            parsed, raw = self.clients[tier].call(
+            parsed, raw = client.call(
                 model, system=system, user=user,
                 stage=stage, prompt_key=prompt_key, reservation=reservation,
             )

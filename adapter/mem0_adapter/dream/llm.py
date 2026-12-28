@@ -177,6 +177,21 @@ class TokenBudget:
         self._charge_prompt(pool, estimated)
         return token
 
+    def resize(self, token: int, *, input_chars: int, prompt_key: str | None = None) -> None:
+        """Resize an active reservation when the client adds prompt instructions."""
+        reserved = self.reserved.get(token)
+        if reserved is None:
+            return
+        tier, stage, pool, previous = reserved
+        estimated = estimate_input_tokens(input_chars, prompt_key)
+        delta = estimated - previous
+        self.reserved[token] = (tier, stage, pool, estimated)
+        self.used["input"] += delta
+        if tier == "smart":
+            self.used["smart_input"] += delta
+        self._charge_stage(stage, delta)
+        self._charge_prompt(pool, delta)
+
     def release(self, token: int | None, *, input_tokens: int | None = None,
                 output_tokens: int = 0, success: bool = True) -> None:
         """Settle a reservation with actual usage, or roll it back on failure."""
@@ -552,6 +567,34 @@ def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
     raise StructuredOutputError("LLM response contains no structured output")
 
 
+def _message_chars(messages: list[dict]) -> int:
+    return sum(len(str(message.get("content") or "")) for message in messages)
+
+
+def _initial_messages(model_cls, system: str, user: str, endpoint: Endpoint,
+                      rung: str | None = None) -> list[dict]:
+    schema = _inline_refs(model_cls.model_json_schema())
+    name = model_cls.__name__
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    if endpoint.reasoning:
+        messages[0]["content"] += f" Respond only by calling the tool {name}."
+    rung = rung or endpoint.structured_mode
+    if rung == "auto":
+        rung = "tool_auto" if endpoint.reasoning else "tool_forced"
+    if rung == "tool_auto":
+        messages[0]["content"] += f" Respond only by calling the tool {name}."
+    elif rung == "json_schema" and endpoint.provider == "openai":
+        pass
+    elif rung != "tool_forced":
+        messages[-1]["content"] += (
+            "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
+        )
+    return messages
+
+
 class StructuredLLM:
     def __init__(self, cfg, tier: str, budget: TokenBudget, *, sender: Callable | None = None):
         self.cfg = cfg
@@ -570,22 +613,17 @@ class StructuredLLM:
         self._last_stage = stage
         self._last_prompt_key = prompt_key
         self._reservation = reservation
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ]
+        if self.endpoint.structured_mode != "auto":
+            self.current_rung = self.endpoint.structured_mode
+        messages = _initial_messages(model_cls, system, user, self.endpoint, self.current_rung)
         if self._reservation is None:
             self._reservation = self.budget.reserve(
-                self.tier,
-                input_chars=sum(len(str(message.get("content") or "")) for message in messages),
+                self.tier, input_chars=_message_chars(messages),
                 stage=stage, prompt_key=prompt_key,
             )
         self._reservation_active = self._reservation is not None
-        if self.endpoint.reasoning:
-            messages[0]["content"] += f" Respond only by calling the tool {name}."
-        if self.endpoint.structured_mode != "auto":
-            self.current_rung = self.endpoint.structured_mode
         validation_attempts = 0
+        first_attempt = True
         self._last_messages = messages
         while True:
             rung = self.current_rung
@@ -603,7 +641,7 @@ class StructuredLLM:
                     request["tools"] = [{"type": "function", "function": {"name": name, "parameters": schema}}]
                     if rung == "tool_forced":
                         request["tool_choice"] = {"type": "function", "function": {"name": name}}
-                if rung == "tool_auto":
+                if rung == "tool_auto" and not first_attempt:
                     messages[0]["content"] += f" Respond only by calling the tool {name}."
             elif rung == "json_schema" and self.endpoint.provider == "openai":
                 request["response_format"] = {"type": "json_schema", "json_schema": {"name": name, "schema": schema, "strict": False}}
@@ -613,15 +651,21 @@ class StructuredLLM:
                     messages[-1]["content"] += (
                         "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
                     )
+            first_attempt = False
             if not self.endpoint.reasoning:
                 if self.send_temperature and self.endpoint.temperature is not None:
                     request["temperature"] = self.endpoint.temperature
                 request["max_tokens"] = max_output_tokens or self.endpoint.max_tokens
             else:
                 request["max_completion_tokens"] = max_output_tokens or self.endpoint.max_tokens
+            prompt_chars = _message_chars(messages)
+            if self._reservation_active:
+                self.budget.resize(
+                    self._reservation, input_chars=prompt_chars, prompt_key=prompt_key,
+                )
             if not self.budget.allow(
-                sum(len(str(message.get("content") or "")) for message in messages),
-                stage=stage, prompt_key=prompt_key, reservation=self._reservation,
+                prompt_chars, stage=stage, prompt_key=prompt_key,
+                reservation=self._reservation,
             ):
                 if self._reservation_active:
                     self.budget.release(self._reservation, success=False)
