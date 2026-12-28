@@ -226,11 +226,16 @@ def test_rollback_refuses_later_completed_writer(make_cfg):
 
     cfg = make_cfg()
     led = ledger.open_ledger(cfg)
-    for run_id, status in (("old", "COMPLETED"), ("new", "COMPLETED")):
+    # P5-2: only a run that started strictly later is a blocker. Equal start
+    # times are not "later" for each other.
+    for run_id, status, started_at in (
+        ("old", "COMPLETED", "2026-01-01T00:00:00Z"),
+        ("new", "COMPLETED", "2026-01-02T00:00:00Z"),
+    ):
         led.con.execute(
             "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,data_dir,started_at,heartbeat_at) "
             "VALUES(?,?,'cli','apply','3','1',?,?,?,?)",
-            (run_id, cfg.user_id, status, str(cfg.data_dir), "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+            (run_id, cfg.user_id, status, str(cfg.data_dir), started_at, started_at),
         )
         led.con.execute(
             "INSERT INTO dream_journal(user_id,run_id,seq,op_type,target_memory_id,status) VALUES(?,?,1,'QDRANT_PATCH','m', 'APPLIED')",
@@ -240,6 +245,7 @@ def test_rollback_refuses_later_completed_writer(make_cfg):
     try:
         result = committer.rollback_run(cfg, led, "old", qdrant=FakeQdrantRest())
         assert result["status"] == "REFUSED"
+        assert result["later_runs"] == ["new"]
     finally:
         led.close()
 

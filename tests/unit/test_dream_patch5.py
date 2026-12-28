@@ -87,6 +87,92 @@ def _synthesis(run, parents):
     return proposal
 
 
+# ------------------------------------------------------------------ P5-2
+
+
+def _overlapping_runs(cfg, led, qdrant, *, old_started="2026-01-01T00:00:00Z", new_started="2026-01-02T00:00:00Z"):
+    """Run A wrote decay_factor; the newer run B wrote epistemic_status on the same memory."""
+    qdrant.add_point("m1", {
+        "user_id": cfg.user_id, "data": "old", "hash": "old", "updated_at": "old", "rev": 3,
+        "decay_factor": 0.5, "epistemic_status": "transcript_verified",
+    })
+    for run_id, started_at, fields in (
+        ("old", old_started, {"decay_factor": [1.0, 0.5]}),
+        ("new", new_started, {"epistemic_status": [None, "transcript_verified"]}),
+    ):
+        _run_row(led, cfg, run_id, status="COMPLETED", started_at=started_at)
+        led.con.execute(
+            "INSERT INTO dream_journal(user_id,run_id,seq,op_type,target_memory_id,fields_json,status) "
+            "VALUES(?,?,1,'QDRANT_PATCH','m1',?,'APPLIED')",
+            (cfg.user_id, run_id, json.dumps(fields)),
+        )
+    led.con.commit()
+
+
+def _run_status(led, run_id):
+    return led.con.execute("SELECT status FROM dream_runs WHERE run_id=?", (run_id,)).fetchone()[0]
+
+
+def test_p5_2_newest_run_rolls_back_over_older_overlapping_run(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg()
+    qdrant = FakeQdrantRest()
+    led = ledger.open_ledger(cfg)
+    try:
+        _overlapping_runs(cfg, led, qdrant)
+        plan = committer.rollback_run(cfg, led, "new", qdrant=qdrant, dry_run=True)
+        assert plan["later_runs"] == []
+        result = committer.rollback_run(cfg, led, "new", qdrant=qdrant)
+        assert result["status"] == "ROLLED_BACK"
+        assert result["conflicts"] == []
+        assert qdrant.points["m1"]["epistemic_status"] is None
+        assert qdrant.points["m1"]["decay_factor"] == 0.5
+        assert _run_status(led, "old") == "COMPLETED"
+        assert _run_status(led, "new") == "ROLLED_BACK"
+    finally:
+        led.close()
+
+
+def test_p5_2_cascade_rolls_back_newer_then_older_and_terminates(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg()
+    qdrant = FakeQdrantRest()
+    led = ledger.open_ledger(cfg)
+    try:
+        _overlapping_runs(cfg, led, qdrant)
+        result = committer.rollback_run(cfg, led, "old", qdrant=qdrant, cascade=True)
+        assert result["status"] == "ROLLED_BACK"
+        assert _run_status(led, "new") == "ROLLED_BACK"
+        assert _run_status(led, "old") == "ROLLED_BACK"
+        assert qdrant.points["m1"]["decay_factor"] == 1.0
+        assert qdrant.points["m1"]["epistemic_status"] is None
+        assert qdrant.points["m1"]["rev"] == 5
+    finally:
+        led.close()
+
+
+def test_p5_2_equal_start_times_are_not_later_for_each_other(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer
+
+    cfg = make_cfg()
+    qdrant = FakeQdrantRest()
+    led = ledger.open_ledger(cfg)
+    try:
+        _overlapping_runs(cfg, led, qdrant, old_started="2026-01-01T00:00:00Z", new_started="2026-01-01T00:00:00Z")
+        result = committer.rollback_run(cfg, led, "old", qdrant=qdrant)
+        assert result["status"] == "ROLLED_BACK"
+        assert _run_status(led, "new") == "COMPLETED"
+        assert qdrant.points["m1"]["decay_factor"] == 1.0
+        assert qdrant.points["m1"]["epistemic_status"] == "transcript_verified"
+    finally:
+        led.close()
+
+
 # ------------------------------------------------------------------ P5-1
 
 
