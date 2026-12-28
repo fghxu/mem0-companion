@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mem0_adapter import entities
+from mem0_adapter import platforms
+
+platforms.disable_mem0_telemetry()
 
 from mem0_adapter.dream import DREAM_NAMESPACE
 from mem0_adapter.dream import collector, committer, consolidator, encounters, llm, models

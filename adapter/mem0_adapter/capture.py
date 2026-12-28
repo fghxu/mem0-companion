@@ -21,9 +21,12 @@ from typing import Any
 
 from mem0_adapter import CAPTURE_VERSION
 from mem0_adapter import archive as archive_mod
+from mem0_adapter import platforms
+
+platforms.disable_mem0_telemetry()
+
 from mem0_adapter import llm_provider
 from mem0_adapter import normalizer
-from mem0_adapter import platforms
 from mem0_adapter import tags as tags_mod
 from mem0_adapter import transcript as transcript_mod
 from mem0_adapter.parsers import get_parser, resolve_parser

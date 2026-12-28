@@ -30,6 +30,9 @@ from mem0_adapter import CAPTURE_VERSION
 from mem0_adapter import archive as archive_mod
 from mem0_adapter import normalizer
 from mem0_adapter import platforms
+
+platforms.disable_mem0_telemetry()
+
 from mem0_adapter.capture import INSTRUCTIONS, build_metadata, derive_title
 from mem0_adapter.parsers import get_parser
 

@@ -28,6 +28,11 @@ _DATA_DIR_NAME = "vscode-copilot-plugin"
 _JOINERS = {"win32": ntpath}
 
 
+def disable_mem0_telemetry() -> None:
+    """Disable mem0 telemetry before any mem0 module is imported."""
+    os.environ["MEM0_TELEMETRY"] = "false"
+
+
 def _joiner(platform: str | None):
     return ntpath if _is_win(platform) else posixpath
 

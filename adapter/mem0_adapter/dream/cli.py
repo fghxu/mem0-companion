@@ -33,6 +33,8 @@ def _print(value, as_json: bool = False) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # mem0 reads this flag when it is first imported, before configure_sdk runs.
+    os.environ["MEM0_TELEMETRY"] = "false"
     parser = argparse.ArgumentParser(prog="mem0_adapter dream")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("plan", "run", "status", "inspect", "rollback", "restore", "gc", "schedule", "audit-instructions"):

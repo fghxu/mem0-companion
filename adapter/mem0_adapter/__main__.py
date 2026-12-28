@@ -31,6 +31,7 @@ _VERBS = {
 
 
 def main(argv: list[str] | None = None) -> int:
+    platforms.disable_mem0_telemetry()
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
         platforms.log_stderr("usage: python -m mem0_adapter {" + "|".join(_VERBS) + "} [args...]")

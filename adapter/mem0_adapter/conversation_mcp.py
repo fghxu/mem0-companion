@@ -30,6 +30,10 @@ for _p in (_HERE.parent, _HERE.parent / "core"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from mem0_adapter import platforms
+
+platforms.disable_mem0_telemetry()
+
 from mem0_adapter import categories, reopen  # module-level so tests can substitute it
 from mem0_adapter import tags as tags_mod
 
