@@ -600,6 +600,44 @@ def test_p6_4_runner_preflights_client_prompt_growth(make_cfg, mode):
     assert runner.budget.reserved == {}
 
 
+def test_p6_4_reservation_tracks_client_prompt_growth(make_cfg):
+    from mem0_adapter.dream import llm
+
+    cfg = make_cfg(config_json={"llm_smart": {
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+        "structured_mode": "json_object",
+    }})
+    budget = llm.TokenBudget(cfg)
+    structured = llm.StructuredLLM(cfg, "smart", budget, sender=None)
+    reservation = budget.reserve(
+        "smart", input_chars=len("system") + len("user"),
+        stage="7B", prompt_key="7B.orientation",
+    )
+    seen = {}
+
+    def sender(endpoint, rung, request, schema):
+        seen["chars"] = sum(
+            len(str(message.get("content") or "")) for message in request["messages"]
+        )
+        seen["reserved"] = budget.reserved[reservation][3]
+        seen["used"] = budget.used["input"]
+        structured._last_usage = {"prompt_tokens": 123, "completion_tokens": 4}
+        return {"value": "ok"}
+
+    structured.sender = sender
+    parsed, _ = structured.call(
+        Output, system="system", user="user", stage="7B",
+        prompt_key="7B.orientation", reservation=reservation,
+    )
+    assert parsed.value == "ok"
+    assert seen["reserved"] == llm.estimate_input_tokens(seen["chars"], "7B.orientation")
+    assert seen["used"] == seen["reserved"]
+    assert budget.used["input"] == 123
+    assert budget.used["smart_input"] == 123
+    assert budget.used["output"] == 4
+    assert budget.reserved == {}
+
+
 def test_p6_4_runner_uses_full_prompt_estimate_and_classifies_budget_refusal(make_cfg):
     from mem0_adapter.dream import llm, models, prompts, runtime
 
