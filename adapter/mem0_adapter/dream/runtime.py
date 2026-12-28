@@ -1000,6 +1000,9 @@ def _reflection(run: _Runner) -> None:
 def _synthesis(run: _Runner) -> None:
     if not run.enabled("5"):
         return
+    existing = [point for point in run.snapshot.points.values()
+                if _payload(point).get("origin") == "dream" and _payload(point).get("dream_kind") == "synthesis" and not _payload(point).get("archived")]
+    claimed_artifacts: set[str] = set()
     for memo in run.memos:
         if memo.get("memo_kind") not in ("pattern", "recurring_problem", "preference"):
             continue
@@ -1015,31 +1018,46 @@ def _synthesis(run: _Runner) -> None:
         parsed, raw = result
         if not parsed.supporting_ids or any(value not in {_id(point) for point in parents} for value in parsed.supporting_ids):
             continue
+
+        matches: list[tuple[float, str]] = []
+        try:
+            if existing:
+                vector = run.memory().embedding_model.embed(parsed.text, "add")
+                for point in existing:
+                    cosine = collector._cosine(
+                        vector,
+                        collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, _id(point)),
+                    )
+                    if cosine >= 0.85:
+                        matches.append((cosine, _id(point)))
+                matches.sort(key=lambda item: (-item[0], item[1]))
+        except Exception as exc:
+            proposal = run.add("SYNTHESIS", stage="5", parents=parsed.supporting_ids, text=parsed.text,
+                               categories=[parsed.domain_category], tags=parsed.tags,
+                               confidence=min(0.95, parsed.confidence), llm_output=raw, dream_kind="synthesis")
+            run.errors.append({
+                "stage": "5", "unit": proposal["proposal_id"],
+                "error": llm._diagnostic(exc),
+            })
+            proposal["operations"] = [_insert(proposal, run.snapshot, run.cfg, run.run_id, kind="synthesis",
+                                               text=parsed.text, categories=[parsed.domain_category], tags=parsed.tags, confidence=parsed.confidence)]
+            continue
+
+        chosen = next((artifact_id for _cosine, artifact_id in matches
+                       if artifact_id not in claimed_artifacts), None)
+        if matches and chosen is None:
+            run.log("synthesis-target-claimed", stage="5", unit=memo["proposal_id"], target=matches[0][1])
+            continue
+
         proposal = run.add("SYNTHESIS", stage="5", parents=parsed.supporting_ids, text=parsed.text,
                            categories=[parsed.domain_category], tags=parsed.tags,
                            confidence=min(0.95, parsed.confidence), llm_output=raw, dream_kind="synthesis")
+        if chosen is not None:
+            proposal["update_artifact_id"] = chosen
+            proposal["target_memory_id"] = chosen
+            claimed_artifacts.add(chosen)
         proposal["operations"] = [_insert(proposal, run.snapshot, run.cfg, run.run_id, kind="synthesis",
                                            text=parsed.text, categories=[parsed.domain_category], tags=parsed.tags, confidence=parsed.confidence)]
-        existing = [point for point in run.snapshot.points.values()
-                    if _payload(point).get("origin") == "dream" and _payload(point).get("dream_kind") == "synthesis" and not _payload(point).get("archived")]
-        if existing:
-            try:
-                vector = run.memory().embedding_model.embed(parsed.text, "add")
-                for point in existing:
-                    if collector._cosine(
-                        vector,
-                        collector._exact_vector(run.snapshot.vectors, run.snapshot.exact_vectors, _id(point)),
-                    ) >= 0.85:
-                        proposal["update_artifact_id"] = _id(point)
-                        proposal["target_memory_id"] = _id(point)
-                        proposal["operations"] = [_insert(proposal, run.snapshot, run.cfg, run.run_id, kind="synthesis",
-                                                           text=parsed.text, categories=[parsed.domain_category], tags=parsed.tags, confidence=parsed.confidence)]
-                        break
-            except Exception as exc:
-                run.errors.append({
-                    "stage": "5", "unit": proposal["proposal_id"],
-                    "error": llm._diagnostic(exc),
-                })
 
 
 def _procedures(run: _Runner) -> None:
@@ -1453,6 +1471,7 @@ def execute(cfg, snapshot, *, run_id: str, no_llm: bool = False, stages: str | N
             operations.append({
                 **operation, "proposal_id": proposal["proposal_id"], "run_id": run_id,
                 "stage": proposal["stage"], "atomic_group": proposal.get("atomic_group") or proposal["proposal_id"],
+                "confidence": float(proposal.get("confidence") or 0.0),
                 "cited_memory_ids": cited_ids,
                 "expected_tokens": {
                     **_tokens_for(snapshot, needed),

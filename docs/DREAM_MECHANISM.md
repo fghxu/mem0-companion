@@ -453,7 +453,9 @@ Memos are emitted as `MEMO` proposals with no operations. They are stored in `dr
 - If the parents do not satisfy `reflector.synthesis_eligible` (`synthesis_min_sources`, `synthesis_min_sessions`), emit `ARCHIVE` with `archived=true`, `dream_state="superseded"` and update the ledger artifact to `dream_state="superseded"`, `stale=0`.
 - Otherwise call smart tier prompt `5.refresh` with the active parents. A valid response creates a `SYNTHESIS` proposal targeting the existing artifact ID (`update_artifact_id`), with operations replacing that artifact from the current parents.
 
-**Synthesis (`_synthesis`)** requires stage `5` and processes `run.memos` whose kind is `pattern`, `recurring_problem`, or `preference`. Parents must be non-ambiguous and satisfy `reflector.synthesis_eligible` (default at least 3 sources across at least 2 sessions using provenance session IDs). The smart tier receives prompt `5.synthesis` and returns `SynthesisProposal` with text 15–1200 characters. Valid supporting IDs become a `SYNTHESIS` artifact with `dream_kind="synthesis"`, epistemic `inferred`, category prefix `synthesized_knowledge`. If there is an existing active synthesis artifact with cosine similarity >= 0.85 to the new text (using `run.memory().embedding_model.embed`), the proposal sets `update_artifact_id` to that existing artifact; if embedding fails, the error is recorded and a new artifact is kept.
+**Synthesis (`_synthesis`)** requires stage `5` and processes `run.memos` whose kind is `pattern`, `recurring_problem`, or `preference`. Parents must be non-ambiguous and satisfy `reflector.synthesis_eligible` (default at least 3 sources across at least 2 sessions using provenance session IDs). The smart tier receives prompt `5.synthesis` and returns `SynthesisProposal` with text 15-1200 characters. Valid supporting IDs become a `SYNTHESIS` artifact with `dream_kind="synthesis"`, epistemic `inferred`, category prefix `synthesized_knowledge`.
+
+The active synthesis artifact list is computed once before the memo loop. For each valid proposal, the runtime embeds its text once, finds artifacts with cosine similarity >= 0.85, and sorts matches by `(-cosine, artifact_id)`. It selects the first match not already claimed during this Stage 5 pass and records that claim before processing the next memo. If every match is already claimed, no proposal is added and `synthesis-target-claimed` is logged with the memo proposal ID and matched artifact ID. With no match, a new artifact is created. If embedding fails, the Stage 5 error is recorded and the new-artifact proposal is kept.
 
 ### Stage 6 — verified procedures
 
@@ -540,13 +542,13 @@ After all proposal stages, `runtime.execute` acquires current Qdrant points for 
 
 `check_blast_radius` counts `ARCHIVE`, `QUARANTINE`, `SUPERSEDE`, and `DEDUPE` as archives. Score-only decay is a proposal whose fields are exactly `{"decay_factor"}` and whose operations are only `QDRANT_PATCH` with that field. Label-only mutations are metadata patches limited to `categories`, `category`, `epistemic_status`, or `derivability`.
 
-Validated proposals become operations carrying `proposal_id`, `run_id`, `stage`, `atomic_group`, `cited_memory_ids`, `expected_tokens`, and `cas_exempt`. The Stage 9 result also includes `antiborges` metrics, validation results, errors, LLM calls, token usage, wiki pages, and `partial`.
+Validated proposals become operations carrying `proposal_id`, `run_id`, `stage`, `atomic_group`, `confidence`, `cited_memory_ids`, `expected_tokens`, and `cas_exempt`. The Stage 9 result also includes `antiborges` metrics, validation results, errors, LLM calls, token usage, wiki pages, and `partial`.
 
 ### Stage 10 — transactional commit
 
 Stage 10 is covered in [Output formats and storage destinations](#11-output-formats-and-storage-destinations), [Error handling and retry mechanisms](#12-error-handling-and-retry-mechanisms), and [Source function trace](#19-source-function-trace). Its core path is:
 
-1. Coalesce operations by target and reject conflicting field writers before any write. Conflicts reject the whole atomic group; if no operations remain, the run is `PARTIAL`.
+1. Resolve full-write conflicts before any write. At most one `QDRANT_INSERT` survives per target; duplicate winners are ordered by stage priority, descending confidence, then proposal ID. A same-target insert and patch from different atomic groups rejects the insert group. Malformed groups containing same-target full/partial writes are rejected in full. Losing groups and their sibling proposals are rejected as non-blocking dedupe records. Existing patch field conflicts remain blocking and reject their whole atomic groups. If no operations remain, the run is `PARTIAL`.
 2. Take a Qdrant snapshot unless every operation is `INDEX_WRITE`. A failed snapshot aborts commit with an exception.
 3. Back up `memory-ledger.db` to `<shared_dir>/dream/backups/memory-ledger-<run_id>.db`.
 4. Prepare before/after images for each operation and write `PREPARED` journal rows.
@@ -556,7 +558,7 @@ Stage 10 is covered in [Output formats and storage destinations](#11-output-form
 8. Apply Qdrant patches/inserts or index file writes; on a write error, best-effort rollback the applied writes in the batch and mark proposals rejected (`write-failed: ...`).
 9. Update ledger changes and mark journal/proposal status in one SQLite transaction per batch.
 10. Verify readback for every `APPLIED` journal row. Mismatches produce `PARTIAL`.
-11. Finish with `COMPLETED` unless mismatches, aborts, write failures, or conflicts make it `PARTIAL`. Completed commits update `dream_checkpoints`, reset `dream_counters.adds_since_last_run`, and update `dream_runs` counters. Recovery artifacts beyond `snapshot_retention_count` (default 5) are pruned best-effort.
+11. Finish with `COMPLETED` unless mismatches, aborts, write failures, or blocking conflicts make it `PARTIAL`. Non-blocking dedupe rejections alone do not prevent `COMPLETED`. Commit results and `summary_json` keep `conflicts` for blocking proposal IDs and add `deduplicated` for non-blocking proposal IDs. Completed commits update `dream_checkpoints`, reset `dream_counters.adds_since_last_run`, and update `dream_runs` counters. Recovery artifacts beyond `snapshot_retention_count` (default 5) are pruned best-effort.
 
 ## 6. LLM involvement and prompts
 
@@ -757,7 +759,7 @@ A low-confidence contradiction/temporal finding is re-asked on the smart tier vi
 - Stage 9 rule 1 rejects artifact text outside 15–1600 chars; rule 3 rejects invalid correction/synthesis/procedure citations; rule 5 rejects unsupported quotes; rule 6 blocks archiving or rewriting user-asserted memories.
 - Rule 4 blocks Dream-parent chains; rule 10 CAS aborts if a target or cited memory changed or was archived since Stage 1.
 - Rule 11 circuit breaker aborts an entire validation batch if archive fraction or mutation limits are exceeded. In `runctl.run` this ends the run as `CIRCUIT_BREAKER_TRIPPED` without commit.
-- `commit_core._coalesce_plan` rejects conflicting field writers for the same target before any write and rejects their atomic groups; a batch with no accepted operations finishes `PARTIAL`.
+- `commit_core._coalesce_plan` resolves duplicate same-target inserts and insert-versus-patch conflicts before any write, rejecting losing or malformed atomic groups as non-blocking dedupe records. It then rejects conflicting patch field writers as blocking conflicts and their atomic groups; a batch with no accepted operations finishes `PARTIAL`.
 - `payload_ops.token` compare-and-swap is rechecked under the write lock; a mismatch produces `ABORTED_CAS`, not a forced overwrite.
 
 ## 10. Memory creation, modification, and deletion
@@ -878,7 +880,7 @@ Each wiki page contains:
 | Validation rejection | Stage 9 rules 1–9, merge, atomic group | Proposal status `REJECTED`; not committed. | No |
 | Circuit breaker | `validate_batch` rule 11 | All validated proposals rejected; run status `CIRCUIT_BREAKER_TRIPPED`; no commit. | No; inspect and adjust limits/re-run. |
 | Anti-Borges | `enforce_antiborges` rule 12 | Excess artifacts/index writes rejected; lower-confidence inserts rejected first. | No |
-| Coalesce conflict | `commit_core._coalesce_plan` | Conflicting writers' atomic groups rejected before any write; if no accepted operations → `PARTIAL`. | No |
+| Coalesce conflict | `commit_core._coalesce_plan` | Duplicate or malformed full-write groups are rejected as non-blocking dedupe records; patch field conflicts remain blocking. If no accepted operations remain, the run is `PARTIAL`. | No |
 | Snapshot failure | `client.snapshot()` returns falsy | `RuntimeError("Qdrant snapshot failed")`; run becomes `FAILED` before COMMITTING. | No |
 | Ledger backup failure | SQLite backup exception | Aborts commit before COMMITTING; run becomes `FAILED`. | No |
 | Qdrant write failure | Exception in batch write | Best-effort rollback of applied writes in batch; group marked `SKIPPED`; proposal rejected with `write-failed: ...`; run `PARTIAL`. | No retry of write failure. |
@@ -1396,7 +1398,7 @@ sequenceDiagram
 |  | `_triage`, `_triage` 2C loop | Stage 2B findings, 2C smart re-ask, temporal/scope/conflict emission. |
 |  | `_consolidation` | Stage 3 WINNER/MERGE/NONE and archive eligibility. |
 |  | `_reflection` | Stage 4 memo proposals. |
-|  | `_synthesis` | Stage 5 synthesis artifacts and similarity update detection. |
+|  | `_synthesis` | Stage 5 synthesis artifacts, deterministic similarity selection, and per-run artifact claims. |
 |  | `_procedures` | Stage 6 procedure artifact and verification gate. |
 |  | `_categories` | Stage 7A category batches. |
 |  | `_orientation`, `_filter_orientation_proposal`, `_filter_cited_items` | Stage 7B orientation proposal and active-citation filtering. |
@@ -1437,7 +1439,7 @@ sequenceDiagram
 |  | `restore_point` | Targeted unarchive/reactivate under write lock with ledger update. |
 |  | `shadow_alias_swap` | Opt-in copy/barrier/replay/alias switch helper; no production caller. |
 | [`adapter/mem0_adapter/dream/commit_core.py`](../adapter/mem0_adapter/dream/commit_core.py) | `commit` | Coalesce, snapshot, backup, prepare, journal, transition COMMITTING, batch apply/retry, ledger/proposal updates, readback, checkpoint, summary. |
-|  | `_coalesce_plan`, `coalesce`, `_merged_patch` | Field-conflict rejection and patch merging. |
+|  | `_coalesce_plan`, `coalesce`, `_merged_patch` | Full-write dedupe/conflict preflight, blocking field-conflict rejection, and patch merging. |
 |  | `_prepare`, `_prepare_one`, `_journal` | Before/after images and PREPARED rows. |
 |  | `_batches`, `_components`, `_physical_count` | Atomic components and max-10 physical batch construction. |
 |  | `_guard_group` | Under-lock CAS verification for targets/parents/citations. |
@@ -1620,7 +1622,7 @@ Global behavior: `--data-dir PATH` is accepted on every subcommand and overrides
 | `schedule` | `--data-dir`, `--json`, `--install` or `--uninstall` or `--status` | Install, remove, or query the OS scheduler; no action flag defaults to `status`. Exits 1 if the scheduler returns `status="error"`. |
 | `audit-instructions` | `--data-dir`, `--json` | Print a read-only Markdown report of verified procedures and high-encounter decisions/constraints. Does not modify instruction files. |
 
-Exit codes for `plan` and `run`: `0` for any status other than `FAILED` (including `PLANNED`, `COMPLETED`, `PARTIAL`, `DEFERRED_*`, `CIRCUIT_BREAKER_TRIPPED`, and `skipped:*`), `1` when `status == "FAILED"`. `schedule` exits `1` when the returned dict has `status="error"`. `restore` exits `1` if `restore_point` returns a dict. The underlying Python result object from `run` includes `status`, `run_id`, `proposals`, `errors`, `llm_calls`, `token_usage`, and commit fields (applied, aborted, write_failures, mismatches, conflicts) as applicable.
+Exit codes for `plan` and `run`: `0` for any status other than `FAILED` (including `PLANNED`, `COMPLETED`, `PARTIAL`, `DEFERRED_*`, `CIRCUIT_BREAKER_TRIPPED`, and `skipped:*`), `1` when `status == "FAILED"`. `schedule` exits `1` when the returned dict has `status="error"`. `restore` exits `1` if `restore_point` returns a dict. The underlying Python result object from `run` includes `status`, `run_id`, `proposals`, `errors`, `llm_calls`, `token_usage`, and commit fields (applied, aborted, write_failures, mismatches, conflicts, deduplicated) as applicable.
 
 ### Examples
 

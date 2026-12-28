@@ -542,16 +542,121 @@ def _merge_ledger_changes(changes: list[dict]) -> dict:
 def _coalesce_plan(operations: list[dict]) -> tuple[list[dict], list[dict]]:
     """Return accepted original operations and proposal-level rejections.
 
-    Conflict detection is deliberately done before any writes.  Rejecting a
-    whole atomic group prevents a later stage from partially applying a
+    Full-write conflicts are resolved before patch field conflicts. Rejecting
+    a whole atomic group prevents a later stage from partially applying a
     correction or consolidation.
     """
+    groups: dict[str, list[dict]] = {}
+    for operation in operations:
+        groups.setdefault(_group_key(operation), []).append(operation)
+
+    rejected_groups: set[str] = set()
+    rejection_records: dict[str, dict] = {}
+
+    def reject_group(group: str, source_operations: list[dict], *, reject_rule: int,
+                     reject_reason: str, non_blocking: bool,
+                     field_conflicts: list[str] | None = None) -> None:
+        if group in rejected_groups:
+            return
+        rejected_groups.add(group)
+        source_proposals = {_proposal_key(item) for item in source_operations}
+        for item in groups[group]:
+            proposal_id = _proposal_key(item)
+            if not proposal_id or proposal_id in rejection_records:
+                continue
+            is_source = proposal_id in source_proposals
+            rejection_records[proposal_id] = {
+                **item,
+                "field_conflicts": (field_conflicts or []) if is_source else [],
+                "validation": {
+                    "status": "REJECTED",
+                    "reject_rule": reject_rule if is_source else 3,
+                    "reject_reason": reject_reason if is_source else "atomic-group-rejected",
+                },
+                "non_blocking": non_blocking,
+            }
+
+    # A group with two full writes, or a full and partial write, for one target
+    # is malformed and cannot be applied partially.
+    for group, items in groups.items():
+        writes_by_target: dict[str, list[dict]] = {}
+        for item in items:
+            if item.get("op_type") in ("QDRANT_INSERT", "QDRANT_PATCH"):
+                writes_by_target.setdefault(str(item["target_memory_id"]), []).append(item)
+        malformed_sources = [
+            item
+            for target_items in writes_by_target.values()
+            if (
+                sum(item.get("op_type") == "QDRANT_INSERT" for item in target_items) > 1
+                or (
+                    any(item.get("op_type") == "QDRANT_INSERT" for item in target_items)
+                    and any(item.get("op_type") == "QDRANT_PATCH" for item in target_items)
+                )
+            )
+            for item in target_items
+        ]
+        if malformed_sources:
+            reject_group(
+                group, malformed_sources, reject_rule=10,
+                reject_reason="conflicting-target-write", non_blocking=True,
+            )
+
+    # Keep the deterministic winner for each target. Recompute after rejecting
+    # a losing group so its sibling inserts cannot win another target.
+    while True:
+        active = [item for item in operations if _group_key(item) not in rejected_groups]
+        inserts_by_target: dict[str, list[dict]] = {}
+        for item in active:
+            if item.get("op_type") == "QDRANT_INSERT":
+                inserts_by_target.setdefault(str(item["target_memory_id"]), []).append(item)
+        duplicate = None
+        for target_items in inserts_by_target.values():
+            if len({_group_key(item) for item in target_items}) > 1:
+                duplicate = target_items
+                break
+        if duplicate is None:
+            break
+        ordered = sorted(duplicate, key=lambda item: (
+            stage_priority(item.get("stage")),
+            -float(item.get("confidence") or 0.0),
+            str(item.get("proposal_id") or ""),
+        ))
+        loser = ordered[1]
+        reject_group(
+            _group_key(loser), [loser], reject_rule=10,
+            reject_reason="duplicate-target-insert", non_blocking=True,
+        )
+
+    # A patch in another group wins over a full payload built from the Stage 1
+    # snapshot. Recompute after each rejection because a rejected group also
+    # removes its sibling operations.
+    while True:
+        active = [item for item in operations if _group_key(item) not in rejected_groups]
+        writes_by_target: dict[str, list[dict]] = {}
+        for item in active:
+            if item.get("op_type") in ("QDRANT_INSERT", "QDRANT_PATCH"):
+                writes_by_target.setdefault(str(item["target_memory_id"]), []).append(item)
+        conflict_insert = None
+        for target_items in writes_by_target.values():
+            patches = [item for item in target_items if item.get("op_type") == "QDRANT_PATCH"]
+            for insert in (item for item in target_items if item.get("op_type") == "QDRANT_INSERT"):
+                if any(_group_key(patch) != _group_key(insert) for patch in patches):
+                    conflict_insert = insert
+                    break
+            if conflict_insert is not None:
+                break
+        if conflict_insert is None:
+            break
+        reject_group(
+            _group_key(conflict_insert), [conflict_insert], reject_rule=10,
+            reject_reason="conflicting-target-write", non_blocking=True,
+        )
+
+    operations = [item for item in operations if _group_key(item) not in rejected_groups]
     patches = sorted(
         (item for item in operations if item.get("op_type") == "QDRANT_PATCH"),
         key=lambda item: stage_priority(item.get("stage")),
     )
-    rejected_groups: set[str] = set()
-    rejection_records: dict[str, dict] = {}
 
     while True:
         accepted_patches: list[dict] = []
@@ -575,24 +680,10 @@ def _coalesce_plan(operations: list[dict]) -> tuple[list[dict], list[dict]]:
                 accepted_patches.append(operation)
                 continue
 
-            rejected_groups.add(group)
-            source_proposal = _proposal_key(operation)
-            for item in operations:
-                if _group_key(item) != group:
-                    continue
-                proposal_id = _proposal_key(item)
-                if not proposal_id or proposal_id in rejection_records:
-                    continue
-                is_source = proposal_id == source_proposal
-                rejection_records[proposal_id] = {
-                    **item,
-                    "field_conflicts": conflicts if is_source else [],
-                    "validation": {
-                        "status": "REJECTED",
-                        "reject_rule": 10 if is_source else 3,
-                        "reject_reason": "field-conflict" if is_source else "atomic-group-rejected",
-                    },
-                }
+            reject_group(
+                group, [operation], reject_rule=10, reject_reason="field-conflict",
+                non_blocking=False, field_conflicts=conflicts,
+            )
             conflict_found = True
             break
         if not conflict_found:
@@ -600,6 +691,12 @@ def _coalesce_plan(operations: list[dict]) -> tuple[list[dict], list[dict]]:
 
     accepted = [item for item in operations if _group_key(item) not in rejected_groups]
     return accepted, list(rejection_records.values())
+
+
+def _split_rejections(rejections: list[dict]) -> tuple[list[dict], list[dict]]:
+    blocking = [item for item in rejections if not item.get("non_blocking", False)]
+    deduplicated = [item for item in rejections if item.get("non_blocking", False)]
+    return blocking, deduplicated
 
 
 def coalesce(operations: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -1121,28 +1218,34 @@ def _update_run_counters(con: sqlite3.Connection, run_id: str, user_id: str) -> 
 def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str | None = None,
                    deferred_min_at: str | None = None, memory_factory=None) -> dict:
     if not operations:
-        return {"status": "SKIPPED", "applied": 0, "aborted": 0, "mismatches": []}
+        return {"status": "SKIPPED", "applied": 0, "aborted": 0, "mismatches": [], "conflicts": [], "deduplicated": []}
     run_id = str(operations[0]["run_id"])
-    operations, conflicts = _coalesce_plan(operations)
-    if conflicts:
-        for operation in conflicts:
-            validation = operation.get("validation") or {}
-            led.con.execute(
-                "UPDATE dream_proposals SET status='REJECTED',reject_rule=?,reject_reason=? "
-                "WHERE proposal_id=? AND user_id=?",
-                (
-                    validation.get("reject_rule"), validation.get("reject_reason"),
-                    operation.get("proposal_id"), led.user_id,
-                ),
-            )
+    operations, rejections = _coalesce_plan(operations)
+    conflicts, deduplicated = _split_rejections(rejections)
+    conflict_ids = [item.get("proposal_id") for item in conflicts]
+    dedup_ids = [item.get("proposal_id") for item in deduplicated]
+    for operation in rejections:
+        validation = operation.get("validation") or {}
+        led.con.execute(
+            "UPDATE dream_proposals SET status='REJECTED',reject_rule=?,reject_reason=? "
+            "WHERE proposal_id=? AND user_id=?",
+            (
+                validation.get("reject_rule"), validation.get("reject_reason"),
+                operation.get("proposal_id"), led.user_id,
+            ),
+        )
+    if rejections:
         led.con.commit()
     if not operations:
         led.con.execute(
             "UPDATE dream_runs SET status='PARTIAL',completed_at=?,summary_json=? WHERE run_id=?",
-            (now_iso(), json.dumps({"conflicts": [item.get("proposal_id") for item in conflicts]}), run_id),
+            (now_iso(), json.dumps({"conflicts": conflict_ids, "deduplicated": dedup_ids}), run_id),
         )
         led.con.commit()
-        return {"status": "PARTIAL", "applied": 0, "aborted": 0, "write_failures": [], "mismatches": []}
+        return {
+            "status": "PARTIAL", "applied": 0, "aborted": 0, "write_failures": [],
+            "mismatches": [], "conflicts": conflict_ids, "deduplicated": dedup_ids,
+        }
     client = qdrant or payload_ops._client(cfg)
     index_only = all(operation["op_type"] == "INDEX_WRITE" for operation in operations)
     snapshot_name = None if index_only else client.snapshot()
@@ -1322,20 +1425,22 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
                     "UPDATE dream_proposals SET status=? WHERE proposal_id=? AND user_id=?",
                     (proposal_status, proposal_id, led.user_id),
                 )
-    led.con.execute(
-        "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,last_completed_at,total_runs) VALUES(?,?,?,?,?,1) "
-        "ON CONFLICT(user_id) DO UPDATE SET last_run_id=excluded.last_run_id,watermark_at=excluded.watermark_at,"
-        "last_completed_at=excluded.last_completed_at,total_runs=dream_checkpoints.total_runs+1",
-        (led.user_id, "3.0.0", run_id, watermark, now_iso()),
-    )
-    led.con.execute("UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?", (now_iso(), led.user_id))
-    status = "PARTIAL" if mismatches or aborted_count or write_failures or conflicts else "COMPLETED"
+    status = "PARTIAL" if mismatches or aborted_count or write_failures or conflict_ids else "COMPLETED"
+    if status == "COMPLETED":
+        led.con.execute(
+            "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,last_completed_at,total_runs) VALUES(?,?,?,?,?,1) "
+            "ON CONFLICT(user_id) DO UPDATE SET last_run_id=excluded.last_run_id,watermark_at=excluded.watermark_at,"
+            "last_completed_at=excluded.last_completed_at,total_runs=dream_checkpoints.total_runs+1",
+            (led.user_id, "3.0.0", run_id, watermark, now_iso()),
+        )
+        led.con.execute("UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?", (now_iso(), led.user_id))
     pruned = prune_recovery_artifacts(cfg, led, client) if status in ("COMPLETED", "PARTIAL") else []
     led.con.execute("UPDATE dream_runs SET status=?,completed_at=?,summary_json=? WHERE run_id=?",
                     (status, now_iso(), json.dumps({
                         "mismatches": mismatches, "aborted": aborted_count,
                         "write_failures": write_failures,
-                        "conflicts": [item.get("proposal_id") for item in conflicts],
+                        "conflicts": conflict_ids,
+                        "deduplicated": dedup_ids,
                         "pruned_snapshots": pruned,
                     }), run_id))
     _update_run_counters(led.con, run_id, led.user_id)
@@ -1343,7 +1448,7 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
     return {
         "status": status, "applied": applied_count, "aborted": aborted_count,
         "write_failures": write_failures, "mismatches": mismatches,
-        "conflicts": [item.get("proposal_id") for item in conflicts],
+        "conflicts": conflict_ids, "deduplicated": dedup_ids,
         "pruned_snapshots": pruned,
     }
 
@@ -1373,24 +1478,30 @@ def _apply_merged_ledger(con, user_id: str, operation: dict) -> None:
 def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str | None = None,
            deferred_min_at: str | None = None, memory_factory=None) -> dict:
     if not operations:
-        return {"status": "SKIPPED", "applied": 0, "aborted": 0, "mismatches": []}
+        return {"status": "SKIPPED", "applied": 0, "aborted": 0, "mismatches": [], "conflicts": [], "deduplicated": []}
     run_id = str(operations[0]["run_id"])
-    accepted, conflicts = _coalesce_plan(operations)
-    for operation in conflicts:
+    accepted, rejections = _coalesce_plan(operations)
+    conflicts, deduplicated = _split_rejections(rejections)
+    conflict_ids = [item.get("proposal_id") for item in conflicts]
+    dedup_ids = [item.get("proposal_id") for item in deduplicated]
+    for operation in rejections:
         validation = operation.get("validation") or {}
         led.con.execute(
             "UPDATE dream_proposals SET status='REJECTED',reject_rule=?,reject_reason=? WHERE proposal_id=? AND user_id=?",
             (validation.get("reject_rule"), validation.get("reject_reason"), operation.get("proposal_id"), led.user_id),
         )
-    if conflicts:
+    if rejections:
         led.con.commit()
     if not accepted:
         led.con.execute(
             "UPDATE dream_runs SET status='PARTIAL',completed_at=?,summary_json=? WHERE run_id=? AND user_id=?",
-            (now_iso(), json.dumps({"conflicts": [item.get("proposal_id") for item in conflicts]}), run_id, led.user_id),
+            (now_iso(), json.dumps({"conflicts": conflict_ids, "deduplicated": dedup_ids}), run_id, led.user_id),
         )
         led.con.commit()
-        return {"status": "PARTIAL", "applied": 0, "aborted": 0, "write_failures": [], "mismatches": []}
+        return {
+            "status": "PARTIAL", "applied": 0, "aborted": 0, "write_failures": [],
+            "mismatches": [], "conflicts": conflict_ids, "deduplicated": dedup_ids,
+        }
 
     client = qdrant or payload_ops._client(cfg)
     index_only = all(item.get("op_type") == "INDEX_WRITE" for item in accepted)
@@ -1548,7 +1659,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
         if row and row[0] == "APPLIED" and not _readback(client, operation, {}):
             mismatches.append(str(operation["target_memory_id"]))
     watermark = min(run_started_at or now_iso(), deferred_min_at) if deferred_min_at else (run_started_at or now_iso())
-    status = "PARTIAL" if mismatches or aborted_count or write_failures or conflicts else "COMPLETED"
+    status = "PARTIAL" if mismatches or aborted_count or write_failures or conflict_ids else "COMPLETED"
     if status == "COMPLETED":
         led.con.execute(
             "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,last_completed_at,total_runs) VALUES(?,?,?,?,?,1) "
@@ -1559,7 +1670,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
     pruned = prune_recovery_artifacts(cfg, led, client) if status in ("COMPLETED", "PARTIAL") else []
     led.con.execute(
         "UPDATE dream_runs SET status=?,completed_at=?,summary_json=? WHERE run_id=? AND user_id=?",
-        (status, now_iso(), json.dumps({"mismatches": mismatches, "aborted": aborted_count, "write_failures": write_failures, "conflicts": [item.get("proposal_id") for item in conflicts], "pruned_snapshots": pruned}), run_id, led.user_id),
+        (status, now_iso(), json.dumps({"mismatches": mismatches, "aborted": aborted_count, "write_failures": write_failures, "conflicts": conflict_ids, "deduplicated": dedup_ids, "pruned_snapshots": pruned}), run_id, led.user_id),
     )
     _update_run_counters(led.con, run_id, led.user_id)
     led.con.commit()
@@ -1569,7 +1680,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
             (run_id, led.user_id),
         ).fetchall()
     ]
-    return {"status": status, "applied": applied_count, "aborted": aborted_count, "write_failures": write_failures, "mismatches": mismatches, "conflicts": [item.get("proposal_id") for item in conflicts], "applied_proposal_ids": applied_proposal_ids, "pruned_snapshots": pruned}
+    return {"status": status, "applied": applied_count, "aborted": aborted_count, "write_failures": write_failures, "mismatches": mismatches, "conflicts": conflict_ids, "deduplicated": dedup_ids, "applied_proposal_ids": applied_proposal_ids, "pruned_snapshots": pruned}
 
 
 __all__ = ["commit", "ledger_images", "rows", "now_iso"]
