@@ -434,8 +434,10 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
     targets = {row["target_memory_id"] for row in target_rows}
     later = _rows(led.con.execute(
         "SELECT DISTINCT j.run_id FROM dream_journal j JOIN dream_runs r ON r.run_id=j.run_id "
-        "WHERE r.status='COMPLETED' AND r.user_id=? AND j.user_id=? AND j.target_memory_id IN (%s) AND j.run_id<>?" % ",".join("?" * len(targets or {""})) ,
-        (led.user_id, led.user_id, *targets, run_id),
+        "WHERE r.status='COMPLETED' AND r.user_id=? AND j.user_id=? AND j.run_id<>? "
+        "AND r.started_at > (SELECT started_at FROM dream_runs WHERE run_id=? AND user_id=?) "
+        "AND j.target_memory_id IN (%s)" % ",".join("?" * len(targets or {""})),
+        (led.user_id, led.user_id, run_id, run_id, led.user_id, *targets),
     )) if targets else []
     if later and not cascade:
         return {"status": "REFUSED", "reason": "later-completed-run", "later_runs": [row["run_id"] for row in later]}
