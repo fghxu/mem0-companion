@@ -173,6 +173,183 @@ def test_p5_2_equal_start_times_are_not_later_for_each_other(make_cfg):
         led.close()
 
 
+# ------------------------------------------------------------------ P5-3
+
+
+def _long_transcript(cfg, tmp_path, *, count=40, chars=1500):
+    import hashlib
+
+    from conftest import CopilotTranscript
+
+    transcript = CopilotTranscript(tmp_path / "s", "s")
+    transcript.turn("earlier question", "earlier answer")
+    start = transcript.offset
+    for index in range(count):
+        transcript.user(f"turn {index:02d} " + "x" * chars)
+    end = transcript.offset
+    archive = Path(cfg.data_dir) / "archive" / cfg.machine_id / "s" / "events.jsonl"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_bytes(transcript.bytes)
+    return {
+        "memory_id": "m1", "machine_id": cfg.machine_id, "session_id": "s",
+        "event_range_start": 0, "event_range_end": count - 1,
+        "capture_cursor_start": start, "capture_cursor_end": end,
+        "capture_span_sha256": hashlib.sha256(transcript.bytes[start:end]).hexdigest(),
+        "parser": "copilot-events", "parser_version": "1",
+        "archive_path": str(archive.parent),
+    }
+
+
+def test_p5_3_claim_window_is_capped_and_keeps_cited_turns_in_order(make_cfg, tmp_path):
+    from mem0_adapter.dream import transcripts
+
+    cfg = make_cfg()
+    row = _long_transcript(cfg, tmp_path)
+    result = transcripts.slice_for_memory(
+        cfg, row, run_tmp=tmp_path / "tmp", tail_chars=3000, cited_turn_ids=[5, 38],
+    )
+    assert not isinstance(result, transcripts.Unverifiable), result
+    claim = result.claim_window
+    assert len(claim) <= 6000
+    assert "[5] USER: turn 05" in claim
+    assert "[38] USER: turn 38" in claim
+    assert claim.index("[5] USER:") < claim.index("[38] USER:")
+    assert "messages omitted" in claim
+    assert claim.count("USER:") <= 4
+    assert result.text.startswith(claim)
+
+    uncited = transcripts.slice_for_memory(cfg, row, run_tmp=tmp_path / "tmp2", tail_chars=3000)
+    assert len(uncited.claim_window) <= 6000
+    assert "[39] USER: turn 39" in uncited.claim_window
+    assert "[0] USER: turn 00" not in uncited.claim_window
+
+
+def test_p5_3_large_claim_cap_reproduces_today_output(make_cfg, tmp_path):
+    from mem0_adapter import normalizer
+    from mem0_adapter.dream import transcripts
+    from mem0_adapter.parsers import get_parser
+
+    cfg = make_cfg(config_json={"dream": {"slice_claim_max_chars": 10**9}})
+    row = _long_transcript(cfg, tmp_path)
+    run_tmp = tmp_path / "tmp"
+    result = transcripts.slice_for_memory(cfg, row, run_tmp=run_tmp, tail_chars=3000)
+    assert not isinstance(result, transcripts.Unverifiable), result
+    parsed = get_parser("copilot-events").parse(run_tmp / "m1.flush.jsonl", 0)
+    messages = normalizer.to_messages(parsed.records or parsed.events, cfg)
+    expected, truncated = transcripts._render(messages[:40], 0)
+    assert result.claim_window == expected
+    assert result.truncated_tool_lines == truncated
+    assert "messages omitted" not in result.claim_window
+
+
+def test_p5_3_runtime_slice_passes_cited_turn_ids_from_payload(make_cfg, monkeypatch):
+    from mem0_adapter.dream import runtime, transcripts
+
+    cfg = make_cfg()
+    snapshot = _snapshot(cfg)
+    snapshot.points["m0"]["payload"]["cited_turn_ids"] = [3, 9]
+    seen = {}
+
+    def fake_slice(cfg, row, **kwargs):
+        seen.update(kwargs)
+        return transcripts.Slice(
+            memory_id="m0", session_id="s", text="t", claim_window="t", tail="",
+            truncated_tool_lines=set(),
+        )
+
+    monkeypatch.setattr(runtime.transcripts, "slice_for_memory", fake_slice)
+    runner = runtime._Runner(
+        cfg, snapshot, "run-cited", no_llm=True, stages=None, started=time.monotonic(),
+        llm_factory=None, memory_factory=None, log=None,
+    )
+    assert runtime._slice(runner, "m0")["text"] == "t"
+    assert seen["cited_turn_ids"] == [3, 9]
+
+
+def test_p5_3_stage_budget_caps_transcript_verification_and_leaves_room_for_smart(make_cfg, monkeypatch):
+    import re
+
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_input_tokens_per_run": 100000, "max_smart_input_tokens_per_run": 100000,
+    }})
+    snapshot = _snapshot(cfg, count=100)
+    snapshot.verification_queue = [f"m{index}" for index in range(100)]
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {
+        "text": "transcript evidence line\n" * 200, "truncated_tool_lines": set(),
+        "claim_window": "", "tail": "",
+    })
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append(kwargs)
+            if model is models.TranscriptVerdict:
+                memory_id = re.search(r'"memory_id": "([^"]+)"', kwargs["user"]).group(1)
+                parsed = models.TranscriptVerdict(
+                    memory_id=memory_id, verdict="UNVERIFIABLE", confidence=0.9,
+                    rationale="The transcript does not contain the claim.",
+                )
+            else:
+                parsed = models.OrientationProposal()
+            return parsed, parsed.model_dump()
+
+    runner = runtime._Runner(
+        cfg, snapshot, "run-budget", no_llm=False, stages=None, started=time.monotonic(),
+        llm_factory=lambda tier: Client(), memory_factory=None, log=None,
+    )
+    runtime._verification(runner)
+    assert 0 < len(calls) < 100
+    assert runner.budget.stage_used["2B"] <= 50000
+    assert {"stage": "2B", "unit": "m99", "error": "token-budget"} in runner.errors
+    verified = runner.budget.used["input"]
+    result = runner.call(
+        "smart", models.OrientationProposal, [{"read_only_pins": {}}],
+        "7B", "orientation", prompt_key="7B.orientation",
+    )
+    assert result is not None
+    assert verified < 90000
+    assert runner.budget.used["input"] < 90000
+
+
+@pytest.mark.parametrize("chars,tokens", [
+    (34585, 18019), (34749, 18056), (34871, 18153), (9707, 6342), (13401, 7590),
+])
+def test_p5_3_transcript_estimate_is_within_25_percent_of_measured_usage(chars, tokens):
+    from mem0_adapter.dream import llm
+
+    estimate = llm.estimate_input_tokens(chars, "2B.transcript")
+    assert estimate >= 0.75 * tokens
+    assert llm.estimate_input_tokens(chars, "3.consolidate") == chars // 4
+
+
+def test_p5_3_transcript_prompt_is_gated_by_the_dense_estimate(make_cfg):
+    from mem0_adapter.dream import llm
+
+    budget = llm.TokenBudget(make_cfg(config_json={"dream": {"max_input_tokens_per_run": 10000}}))
+    assert budget.allow(20000)
+    assert not budget.allow(20000, prompt_key="2B.transcript")
+
+
+def test_p5_3_config_validates_claim_cap_and_stage_shares(make_cfg):
+    from mem0_adapter.config import ConfigError
+
+    cfg = make_cfg()
+    assert cfg.dream["slice_claim_max_chars"] == 6000
+    assert cfg.dream["stage_budget_share"] == {"2B": 0.5}
+    merged = make_cfg(config_json={"dream": {"stage_budget_share": {"3": 0.2}}})
+    assert merged.dream["stage_budget_share"] == {"2B": 0.5, "3": 0.2}
+    for bad in (
+        {"slice_claim_max_chars": 0},
+        {"stage_budget_share": {"2B": 1.5}},
+        {"stage_budget_share": {"2B": 0}},
+        {"stage_budget_share": []},
+    ):
+        with pytest.raises(ConfigError):
+            make_cfg(config_json={"dream": bad})
+
+
 # ------------------------------------------------------------------ P5-1
 
 
