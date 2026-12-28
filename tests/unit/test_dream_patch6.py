@@ -531,6 +531,112 @@ def test_p6_3_unkeyed_stages_share_remainder_pool(make_cfg):
     assert not budget.allow(4000, stage="4", prompt_key="4.reflect")
 
 
+def test_p6_3_fake_provider_scale_preserves_pools_and_stage3(make_cfg, monkeypatch):
+    import math
+    import re
+
+    from mem0_adapter import payload_ops
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_input_tokens_per_run": 100000,
+        "max_smart_input_tokens_per_run": 100000,
+        "max_recall_verifications_per_run": 300,
+    }})
+    snapshot = _snapshot(cfg, count=100)
+    snapshot.verification_queue = [f"m{index}" for index in range(100)]
+    snapshot.sessions = []
+    snapshot.recall_queue = []
+    for index in range(100):
+        memory_id = f"m{index}"
+        point = snapshot.points[memory_id]
+        point["payload"]["data"] = "Use port 6333 because the service requires it"
+        snapshot.tokens[memory_id] = payload_ops.token(point["payload"])
+        snapshot.sessions.append({
+            "session_id": f"session-{memory_id}", "machine_id": cfg.machine_id,
+            "data_dir": str(cfg.data_dir), "session_start": "2026-01-01T00:00:00Z",
+        })
+    for index in range(300):
+        memory_id = f"m{index % 100}"
+        snapshot.recall_queue.append({
+            "memory_id": memory_id, "session_id": f"session-{memory_id}",
+            "data_dir": str(cfg.data_dir),
+            "injected_at": f"2026-01-02T00:00:{index % 60:02d}Z",
+        })
+    snapshot.vectors = {f"m{index}": [0.0, 1.0] for index in range(100)}
+    snapshot.clusters = []
+    snapshot.cluster_keys = {}
+    for index in range(25):
+        left, right = f"m{index * 2}", f"m{index * 2 + 1}"
+        snapshot.vectors[left] = [1.0, 0.0]
+        snapshot.vectors[right] = [0.9, math.sqrt(1.0 - 0.9**2)]
+        snapshot.clusters.append([left, right])
+        snapshot.cluster_keys[(left, right)] = f"cluster-{index}"
+    monkeypatch.setattr(runtime, "_slice", lambda run, memory_id: {
+        "text": "Use port 6333 because the service requires it",
+        "truncated_tool_lines": set(), "claim_window": "", "tail": "",
+    })
+    monkeypatch.setattr(
+        runtime.transcripts, "after_injection",
+        lambda *args, **kwargs: [{"role": "user", "content": "Use port 6333 after injection"}],
+    )
+    calls = []
+
+    class Client:
+        def __init__(self, tier):
+            self.tier = tier
+
+        def call(self, model, **kwargs):
+            memory_ids = re.findall(r'"memory_id": "([^"]+)"', kwargs["user"])
+            calls.append((self.tier, model, kwargs["stage"], kwargs["prompt_key"]))
+            if model is models.TranscriptVerdict:
+                return models.TranscriptVerdict(
+                    memory_id=memory_ids[0], verdict="UNVERIFIABLE", confidence=0.9,
+                    rationale="The transcript does not contain the claim.",
+                ), {}
+            if model is models.RecallVerdict:
+                session_id = re.search(r'"session_id": "([^"]+)"', kwargs["user"]).group(1)
+                return models.RecallVerdict(
+                    memory_id=memory_ids[0], session_id=session_id,
+                    applied=False, confidence=0.5,
+                ), {}
+            if model is models.ClusterTriage:
+                return models.ClusterTriage(findings=[models.ClusterFinding(
+                    type="SEMANTIC_DUP", member_ids=memory_ids[:2],
+                    confidence=0.9, rationale="duplicate",
+                )]), {}
+            if model is models.ConsolidationProposal:
+                return models.ConsolidationProposal(
+                    outcome="NONE", source_ids=memory_ids[:2],
+                ), {}
+            raise AssertionError(model)
+
+    runner = runtime._Runner(
+        cfg, snapshot, "run-p6-scale", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=Client, memory_factory=None, log=None,
+    )
+    runtime._verification(runner)
+    runtime._recall_verification(runner)
+    handled = runtime._duplicates(runner)
+    clusters = runtime._triage(runner, handled)
+    runtime._consolidation(runner, handled, clusters)
+
+    transcript_calls = [call for call in calls if call[1] is models.TranscriptVerdict]
+    recall_calls = [call for call in calls if call[1] is models.RecallVerdict]
+    triage_calls = [call for call in calls if call[1] is models.ClusterTriage]
+    stage3_calls = [call for call in calls if call[1] is models.ConsolidationProposal]
+    assert 0 < len(transcript_calls) <= 100
+    assert 0 < len(recall_calls) <= 300
+    assert triage_calls
+    assert stage3_calls
+    assert runner.budget.prompt_used["2B.transcript"] <= 30000
+    assert runner.budget.prompt_used["2B.recall"] <= 10000
+    assert runner.budget.prompt_used["__remainder__"] <= 50000
+    assert runner.budget.used["smart_input"] > 0
+    assert runner.budget.reserved == {}
+    assert all(item["error"] == "token-budget" for item in runner.errors)
+
+
 # ------------------------------------------------------------------ P6-4
 
 
@@ -635,6 +741,63 @@ def test_p6_4_reservation_tracks_client_prompt_growth(make_cfg):
     assert budget.used["input"] == 123
     assert budget.used["smart_input"] == 123
     assert budget.used["output"] == 4
+    assert budget.reserved == {}
+
+
+def test_p6_4_runner_success_settles_exact_prompt_reservation(make_cfg):
+    from mem0_adapter.dream import llm, models, runtime
+
+    cfg = make_cfg(config_json={"llm_smart": {
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+        "structured_mode": "json_object",
+    }})
+    sender_calls = []
+
+    def sender(endpoint, rung, request, schema):
+        sender_calls.append(request)
+        return models.OrientationProposal().model_dump()
+
+    runner = None
+
+    def factory(tier):
+        return llm.StructuredLLM(cfg, tier, runner.budget, sender=sender)
+
+    runner = runtime._Runner(
+        cfg, _snapshot(cfg), "run-exact-success", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=factory,
+        memory_factory=None, log=None,
+    )
+    result = runner.call(
+        "smart", models.OrientationProposal, [{"text": "record"}], "7B", "exact-success",
+        prompt_key="7B.orientation",
+    )
+    assert result is not None
+    assert len(sender_calls) == 1
+    assert runner.budget.used["input"] > 0
+    assert runner.budget.used["smart_input"] == runner.budget.used["input"]
+    assert runner.budget.reserved == {}
+    assert runner.errors == []
+
+
+def test_p6_4_failed_enlarged_prompt_releases_all_accounting(make_cfg):
+    from mem0_adapter.dream import llm
+
+    cfg = make_cfg(config_json={"llm_smart": {
+        "provider": "openai", "base_url": "http://127.0.0.1:3030/v1",
+        "structured_mode": "json_object",
+    }})
+    budget = llm.TokenBudget(cfg)
+
+    def sender(endpoint, rung, request, schema):
+        raise RuntimeError("provider failed")
+
+    structured = llm.StructuredLLM(cfg, "smart", budget, sender=sender)
+    with pytest.raises(llm.StructuredOutputError):
+        structured.call(Output, system="system", user="user", stage="7B",
+                        prompt_key="7B.orientation")
+    assert budget.used == {"input": 0, "output": 0, "smart_input": 0}
+    assert budget.stage_used.get("7B", 0) == 0
+    assert budget.prompt_used.get("__remainder__", 0) == 0
     assert budget.reserved == {}
 
 
