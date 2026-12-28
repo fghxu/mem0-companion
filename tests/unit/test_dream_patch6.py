@@ -222,6 +222,18 @@ def test_p6_2_label_fields_with_destructive_operation_stay_destructive(make_cfg)
     ) == "CIRCUIT_BREAKER_TRIPPED"
 
 
+def test_p6_2_destructive_action_with_label_fields_stays_destructive(make_cfg):
+    from mem0_adapter.dream import validator
+
+    cfg = make_cfg(config_json={"dream": {
+        "max_mutations_per_run": 1, "max_label_mutations_per_run": 200,
+    }})
+    proposal = _label_proposal("ARCHIVE", {"epistemic_status": "quarantined"})
+    assert validator.check_blast_radius(
+        cfg, [proposal], active_managed_count=100, total_mutations=1,
+    ) == "CIRCUIT_BREAKER_TRIPPED"
+
+
 # ------------------------------------------------------------------ P6-3
 
 
@@ -369,6 +381,41 @@ def test_p6_3_recall_verification_is_recent_first_and_capped(make_cfg, monkeypat
     )
     runtime._recall_verification(runner)
     assert [memory_id for memory_id, _ in calls] == ["m4", "m3"]
+
+
+def test_p6_3_recall_order_uses_parsed_timestamps(make_cfg, monkeypatch):
+    import re
+
+    from mem0_adapter.dream import models, runtime
+
+    cfg = make_cfg(config_json={"dream": {"max_recall_verifications_per_run": 2}})
+    snapshot = _recall_snapshot(cfg)
+    snapshot.recall_queue = snapshot.recall_queue[:3]
+    snapshot.recall_queue[0]["injected_at"] = "2026-01-02T00:00:00+02:00"
+    snapshot.recall_queue[1]["injected_at"] = "2026-01-01T23:30:00Z"
+    snapshot.recall_queue[2]["injected_at"] = "2026-01-02T00:00:00Z"
+    monkeypatch.setattr(
+        runtime.transcripts, "after_injection",
+        lambda *args, **kwargs: [{"role": "user", "content": "Use port 6333 after injection"}],
+    )
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            memory_id = re.search(r'"memory_id": "([^"]+)"', kwargs["user"]).group(1)
+            calls.append(memory_id)
+            return models.RecallVerdict(
+                memory_id=memory_id, session_id=f"session-{memory_id}",
+                applied=False, confidence=0.5,
+            ), {}
+
+    runner = runtime._Runner(
+        cfg, snapshot, "run-recall-time-order", no_llm=False, stages=None,
+        started=time.monotonic(), llm_factory=lambda tier: Client(),
+        memory_factory=None, log=None,
+    )
+    runtime._recall_verification(runner)
+    assert calls == ["m2", "m1"]
 
 
 def test_p6_3_recall_pool_does_not_starve_triage_and_stage3(make_cfg):
