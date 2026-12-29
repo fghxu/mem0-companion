@@ -323,7 +323,7 @@ Always pass `--dry-run`/`--check` first and keep backups.
 - `run_conformance.py` maps both `mini` and `eval` to `tests/eval`; the full 50-question eval gate is not separately wired there.
 - MCP audit default dir `C:\temp\logs\mem0` may not exist on a fresh machine; audit failures are swallowed, so create the dir or set `MEM0_CODE_MCP_LOG_DIR`/`mcp_log_dir`.
 - Egress gate limits: direct `llm.provider=openai`/`anthropic` with empty `base_url`, inherited stack/Qdrant endpoints, plain HTTP remote `base_url` with egress enabled, and raw `MEM0_API_URL` are verified caveats; local-only operation is not enforced as a network firewall.
-- `config.py` validates some keys with no runtime consumer (`copilot_memory`, `dedupe_similarity_threshold`, `llm.concurrency`, `backfill.batch_size`, `backfill.llm_concurrency`, `eval.question_files`, `dream.max_cluster_size`).
+- `config.py` validates some keys with no runtime consumer (`copilot_memory`, `dedupe_similarity_threshold`, `llm.concurrency`, `backfill.batch_size`, `backfill.llm_concurrency`, `eval.question_files`). `dream.max_cluster_size` and `dream.max_cluster_prompt_tokens` are enforced by collector splitting.
 - Older documentation under `docs/design-and-specs/` occasionally conflicts with current code (hook event count, `mem0-local` default handling, migrate options, reopen verification); current code and [CHANGELOG.md](../CHANGELOG.md) win.
 
 ## Related documents

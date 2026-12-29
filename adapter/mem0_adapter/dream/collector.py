@@ -520,35 +520,52 @@ def cluster_estimated_tokens(snapshot: Snapshot, cluster: list[str]) -> int:
 
 
 def _split_large_component(snapshot: Snapshot, component: list[str], max_size: int, tight: float,
-                           on_timeout=None) -> list[list[str]]:
+                           on_timeout=None, similarities: dict[str, dict[str, float]] | None = None,
+                           ) -> list[list[str]]:
     if len(component) <= max_size:
         return [sorted(component)] if len(component) >= 2 else []
     if max_size < 2:
         return []
+    sims = similarities if similarities is not None else {}
+    if similarities is None:
+        for index, left in enumerate(component):
+            vector = _exact_vector(snapshot.vectors, snapshot.exact_vectors, left)
+            row = sims.setdefault(left, {})
+            for right in component[index + 1:]:
+                value = _cosine(
+                    vector, _exact_vector(snapshot.vectors, snapshot.exact_vectors, right),
+                )
+                row[right] = value
+                sims.setdefault(right, {})[left] = value
     remaining = set(component)
+    tight_neighbors = {memory_id: set() for memory_id in component}
+    for left in component:
+        for right, value in sims.get(left, {}).items():
+            if value >= tight and right in tight_neighbors:
+                tight_neighbors[left].add(right)
+    degrees = {memory_id: len(tight_neighbors[memory_id] & remaining) for memory_id in component}
     result = []
     while len(remaining) >= 2:
         if on_timeout is not None:
             on_timeout()
-        degrees = {}
-        for memory_id in remaining:
-            degrees[memory_id] = sum(
-                other != memory_id and _cosine(
-                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, memory_id),
-                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, other),
-                ) >= tight
-                for other in remaining
-            )
-        seed = min(remaining, key=lambda value: (-degrees[value], value))
+        seed = min(remaining, key=lambda value: (-degrees.get(value, 0), value))
+        seed_vector = _exact_vector(snapshot.vectors, snapshot.exact_vectors, seed)
+        row = sims.setdefault(seed, {})
+
+        def similarity(value: str) -> float:
+            cached = row.get(value)
+            if cached is None:
+                cached = _cosine(
+                    seed_vector,
+                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, value),
+                )
+                row[value] = cached
+                sims.setdefault(value, {})[seed] = cached
+            return cached
+
         neighbors = sorted(
             (value for value in remaining if value != seed),
-            key=lambda value: (
-                -_cosine(
-                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, seed),
-                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, value),
-                ),
-                value,
-            ),
+            key=lambda value: (-similarity(value), value),
         )
         chosen = neighbors[:max_size - 1]
         if not chosen:
@@ -556,6 +573,10 @@ def _split_large_component(snapshot: Snapshot, component: list[str], max_size: i
         cluster = sorted([seed, *chosen])
         result.append(cluster)
         remaining.difference_update(cluster)
+        for value in cluster:
+            for other in tight_neighbors.get(value, ()):
+                if other in remaining:
+                    degrees[other] = degrees.get(other, 0) - 1
     return result
 
 
@@ -651,6 +672,7 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
             parent[right_root] = left_root
 
     tight_pairs = set()
+    similarities: dict[str, dict[str, float]] = {}
     lower_bound = min(tight, max(0.0, theme - 0.05), theme)
     for i, j in _edges(
         snapshot.vectors, eligible, lower_bound,
@@ -662,6 +684,8 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
             _exact_vector(snapshot.vectors, snapshot.exact_vectors, left),
             _exact_vector(snapshot.vectors, snapshot.exact_vectors, right),
         )
+        similarities.setdefault(left, {})[right] = similarity
+        similarities.setdefault(right, {})[left] = similarity
         if similarity >= tight:
             union(left, right)
             tight_pairs.add((left, right))
@@ -693,7 +717,9 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
         sessions.discard("")
         if len(members) < 2 or (root not in tight_roots and len(sessions) < 2):
             continue
-        for cluster in _split_large_component(snapshot, members, max_size, tight, check_timeout):
+        for cluster in _split_large_component(
+            snapshot, members, max_size, tight, check_timeout, similarities,
+        ):
             components.extend(_split_oversized_cluster(snapshot, cluster, max_tokens, check_timeout))
     components = [sorted(cluster) for cluster in components if cluster]
     components.sort(key=lambda group: tuple(sorted(group)))

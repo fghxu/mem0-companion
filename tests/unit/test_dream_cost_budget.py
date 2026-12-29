@@ -194,6 +194,19 @@ def test_cost_37_provider_parse_failure_charges_usage(make_cfg, monkeypatch, con
     assert structured.last_output_tokens == 50
 
 
+def test_cost_19_structured_llm_sends_requested_max_tokens(make_cfg):
+    seen = {}
+
+    def sender(endpoint, rung, request, schema):
+        seen.update(request)
+        return {"value": "ok"}
+
+    structured, _ = _structured(make_cfg, sender)
+    structured.call(Output, system="system", user="user", max_output_tokens=1400)
+    assert seen["max_tokens"] == 1400
+    assert structured.last_requested_max_output == 1400
+
+
 def test_cost_38_failed_non_retry_attempt_charges_available_usage(make_cfg):
     def sender(endpoint, rung, request, schema):
         structured._last_usage = {"prompt_tokens": 17, "completion_tokens": 5}

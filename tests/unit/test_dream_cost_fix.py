@@ -285,3 +285,29 @@ def test_deferred_cluster_does_not_pin_watermark_or_strip_verification(make_cfg)
     finally:
         led.close()
         registry.close()
+
+
+def test_cluster_splitting_reuses_similarities_instead_of_recomputing_degrees(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector
+
+    vectors = {f"m{index:03d}": [1.0, 0.0] for index in range(80)}
+    snapshot = _snapshot(vectors)
+    cfg = make_cfg(config_json={"dream": {
+        "tight_cosine_threshold": 0.99,
+        "theme_cosine_threshold": 1.0,
+        "max_cluster_size": 8,
+        "max_cluster_prompt_tokens": 100000,
+    }})
+    calls = {"count": 0}
+    original = collector._cosine
+
+    def counting(left, right):
+        calls["count"] += 1
+        return original(left, right)
+
+    monkeypatch.setattr(collector, "_cosine", counting)
+    clusters = collector._cluster(snapshot, cfg)
+    assert len(clusters) == 10
+    assert all(len(cluster) == 8 for cluster in clusters)
+    assert sorted(memory_id for cluster in clusters for memory_id in cluster) == sorted(vectors)
+    assert calls["count"] <= 8000

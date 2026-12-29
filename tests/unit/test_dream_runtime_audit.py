@@ -482,6 +482,11 @@ def test_collector_skips_clean_cluster_and_persists_processed_cache(make_cfg):
         second = collector.collect(cfg, qdrant=q, led=led, registries=[registry], run_started_at="2026-01-02T00:00:00Z")
         assert second.clusters == []
         assert second.clean_clusters == [["m1", "m2"]]
+        assert second.cached_cluster_count == 1
+        q.points["m1"]["hash"] = "changed"
+        third = collector.collect(cfg, qdrant=q, led=led, registries=[registry], run_started_at="2026-01-02T00:00:00Z")
+        assert third.clusters == [["m1", "m2"]]
+        assert third.cached_cluster_count == 0
     finally:
         led.close()
         registry.close()

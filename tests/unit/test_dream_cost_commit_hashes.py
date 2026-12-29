@@ -406,3 +406,69 @@ def test_committed_hash_controls_verification_queue(make_cfg):
     finally:
         led.close()
         registry.close()
+
+
+def test_dream_state_and_encounter_updates_do_not_self_seed_verification(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector
+    from mem0_adapter.provenance import Registry
+
+    cfg = _cfg(make_cfg)
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", _point(cfg, "m1", "h1"), [1.0, 0.0])
+    registry = Registry(Path(cfg.data_dir) / "provenance.db")
+    seed_session_row(registry, cfg.machine_id, "s1")
+    registry.link_memory("m1", cfg.machine_id, "s1", event_range=(0, 0), text_hash="h1")
+    registry.con.execute(
+        "UPDATE memories SET created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z' "
+        "WHERE memory_id='m1'"
+    )
+    registry.con.execute(
+        "UPDATE sessions SET updated_at='2026-04-04T00:00:00Z' WHERE session_id='s1'"
+    )
+    registry.con.commit()
+    led = _run(cfg)
+    try:
+        led.upsert_state(
+            "m1", kind="atomic", epistemic_status="transcript_verified",
+            last_dreamed_hash="h1", last_dream_run_id=RUN_ID,
+        )
+        led.con.execute(
+            "UPDATE memory_state SET updated_at='2026-04-02T00:00:00Z' "
+            "WHERE user_id=? AND memory_id='m1'",
+            (cfg.user_id,),
+        )
+        led.add_encounter(
+            "m1", cfg.machine_id, "s1", seen_at="2026-04-03T00:00:00Z",
+            source="recall_verified",
+        )
+        led.con.execute(
+            "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,"
+            "last_completed_at,total_runs) VALUES(?,?,?,?,?,1) "
+            "ON CONFLICT(user_id) DO UPDATE SET watermark_at=excluded.watermark_at",
+            (cfg.user_id, "3.1.0", RUN_ID, "2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
+        )
+        led.con.commit()
+        snapshot = collector.collect(
+            cfg, qdrant=qdrant, led=led, registries=[registry],
+            run_started_at="2026-04-05T00:00:00Z", with_vector=False,
+        )
+        assert "m1" not in snapshot.verification_queue
+        assert snapshot.deferred_min_at is None
+
+        qdrant.add_point("m2", _point(cfg, "m2", "h2"), [1.0, 0.0])
+        registry.link_memory("m2", cfg.machine_id, "s1", event_range=(0, 0), text_hash="h2")
+        registry.con.execute(
+            "UPDATE memories SET created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z' "
+            "WHERE memory_id='m2'"
+        )
+        registry.con.commit()
+        changed = collector.collect(
+            cfg, qdrant=qdrant, led=led, registries=[registry],
+            run_started_at="2026-04-05T00:00:00Z", with_vector=False,
+        )
+        assert "m2" in changed.verification_queue
+        assert "m1" not in changed.verification_queue
+    finally:
+        led.close()
+        registry.close()

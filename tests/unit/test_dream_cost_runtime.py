@@ -154,13 +154,42 @@ def test_procedure_model_enforces_rendered_length_bounds():
 
 
 def test_single_rejection_keeps_original_reason(make_cfg):
-    from mem0_adapter.dream import collector, runtime
+    from mem0_adapter.dream import models, runtime
 
-    snapshot = collector.Snapshot()
+    class Client:
+        def __init__(self):
+            self.last_input_tokens = 10
+            self.last_output_tokens = 5
+
+        def call(self, model, **kwargs):
+            if model is models.ReflectionBatch:
+                return models.ReflectionBatch(memos=[models.ReflectionMemo(
+                    kind="trap", theme="testing",
+                    statement="Always run the focused test before the suite",
+                    supporting_ids=["a", "b"], confidence=0.8,
+                )]), {}
+            assert model is models.ProcedureProposal
+            return models.ProcedureProposal(
+                title="Run tests",
+                trigger_symptom="A test fails after an edit",
+                steps=["Run pytest for the changed module"],
+                how_verified={"kind": "transcript", "memory_id": "a", "session_id": "s1",
+                              "evidence_quote": "pytest passed"},
+                supporting_ids=["a"], domain_category="workflows", confidence=0.8,
+            ), {}
+
+    snapshot = _points()
     result = runtime.execute(
-        make_cfg(), snapshot, run_id="run-rejection", stages="6", qdrant=FakeQdrantRest(),
+        make_cfg(), snapshot, run_id="run-rejection", stages="4,6",
+        qdrant=FakeQdrantRest(), llm_factory=lambda _tier: Client(),
     )
-    assert result["telemetry"]["stage_calls"] == {}
+    procedures = [item for item in result["proposals"] if item["action_type"] == "PROCEDURE"]
+    assert len(procedures) == 1
+    validation = procedures[0]["validation"]
+    assert validation["status"] == "REJECTED"
+    assert validation["reject_reason"] == "unverified-procedure"
+    assert "original_reject_reason" not in validation
+    assert result["operations"] == []
 
 
 def test_output_cap_violation_disables_tier_after_three_calls(make_cfg):
@@ -196,7 +225,7 @@ def test_output_cap_violation_disables_tier_after_three_calls(make_cfg):
     )
 
 
-def test_memo_persistence_plan_immutability_and_rollback(make_cfg):
+def test_memo_persistence_and_rollback(make_cfg):
     from mem0_adapter import ledger
     from mem0_adapter.dream import committer, runctl
 
@@ -389,5 +418,230 @@ def test_run_summary_and_row_include_telemetry_models_and_warnings(make_cfg, mon
         assert summary["warnings"] == result["warnings"]
         log = (Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl").read_text(encoding="utf-8")
         assert "dream_config_warning" in log
+    finally:
+        led.close()
+
+
+def test_runner_passes_stage_output_cap_and_logs_bounded_usage(make_cfg):
+    from mem0_adapter.dream import models
+
+    class Client:
+        def __init__(self):
+            self.kwargs = None
+            self.last_input_tokens = 40
+            self.last_output_tokens = 25
+
+        def call(self, model, **kwargs):
+            self.kwargs = kwargs
+            return models.OrientationProposal(), {}
+
+    client = Client()
+    events = []
+    run = _runner(make_cfg, _points(), client, dream={
+        "stage_output_tokens": {"7B.orientation": 777},
+    }, events=events)
+    result = run.call(
+        "smart", models.OrientationProposal, [{"text": "record"}], "7B", "unit-1",
+        prompt_key="7B.orientation",
+    )
+    assert result is not None
+    assert client.kwargs["max_output_tokens"] == 777
+    assert run.prompt_calls == {"7B.orientation": 1}
+    assert run.stage_calls == {"7B": 1}
+    usage = [fields for event, fields in events if event == "llm_usage"]
+    assert len(usage) == 1
+    event = usage[0]
+    assert event["stage"] == "7B"
+    assert event["prompt_key"] == "7B.orientation"
+    assert event["tier"] == "smart"
+    assert event["unit"] == "unit-1"
+    assert event["input_tokens"] == 40
+    assert event["output_tokens"] == 25
+    assert event["requested_cap"] == 777
+    assert event["estimated_input_tokens"] > 0
+    assert "record" not in json.dumps(events, default=str)
+
+
+def test_runner_output_cap_gate_blocks_before_client_call(make_cfg):
+    from mem0_adapter.dream import models
+
+    class Client:
+        def call(self, model, **kwargs):
+            raise AssertionError("the budget gate must reject before calling the client")
+
+    run = _runner(make_cfg, _points(), Client(), dream={
+        "stage_output_tokens": {"7B.orientation": 2000},
+        "max_output_tokens_per_run": 1000,
+    })
+    assert run.call(
+        "smart", models.OrientationProposal, [{"text": "record"}], "7B", "unit-1",
+        prompt_key="7B.orientation",
+    ) is None
+    assert run.partial is True
+    assert run.clients == {}
+    assert run.llm_calls == 0
+    assert run.errors == [{"stage": "7B", "unit": "unit-1", "error": "token-budget"}]
+
+
+def test_plan_mode_does_not_persist_memos_but_apply_mode_does(make_cfg, monkeypatch):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector, committer, quiescence, resources, runctl
+
+    proposal = {
+        "proposal_id": "memo-run-1", "stage": "4", "action_type": "MEMO",
+        "cluster_key": "key", "text": "A durable memo", "parents": ["a", "b"],
+        "memo_kind": "pattern", "theme": "theme", "confidence": 0.8,
+    }
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return collector.Snapshot(
+                clusters=[["a", "b"]], cluster_keys={("a", "b"): "key"},
+                evaluated_clusters=[["a", "b"]],
+            )
+
+    class Pipeline:
+        @staticmethod
+        def execute(*args, **kwargs):
+            return {
+                "proposals": [proposal], "operations": [], "errors": [], "llm_calls": 1,
+                "token_usage": {}, "validation": {}, "telemetry": {}, "warnings": [],
+            }
+
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+
+    plan_cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "plan"}})
+    plan_result = runctl.run(
+        plan_cfg, force=True, qdrant=FakeQdrantRest(), collector=Collector, pipeline=Pipeline,
+    )
+    assert plan_result["status"] == "PLANNED"
+    led = ledger.open_ledger(plan_cfg)
+    try:
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_memos").fetchone()[0] == 0
+    finally:
+        led.close()
+
+    apply_cfg = make_cfg(
+        config_json={"dream": {"enabled": True, "mode": "apply"}}, name="apply",
+    )
+    apply_result = runctl.run(
+        apply_cfg, force=True, qdrant=FakeQdrantRest(), collector=Collector, pipeline=Pipeline,
+    )
+    assert apply_result["status"] == "COMPLETED"
+    led = ledger.open_ledger(apply_cfg)
+    try:
+        rows = led.con.execute(
+            "SELECT run_id,cluster_key,memo_index,statement FROM dream_cluster_memos"
+        ).fetchall()
+        assert rows == [(apply_result["run_id"], "key", 0, "A durable memo")]
+    finally:
+        led.close()
+
+
+def test_two_run_acceptance_second_run_skips_all_llm_calls(make_cfg, monkeypatch):
+    import math
+
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer, models, quiescence, resources, runctl
+    from mem0_adapter.provenance import Registry
+
+    cfg = make_cfg(config_json={"dream": {
+        "enabled": True, "mode": "apply", "orientation_enabled": False,
+        "session_cooldown_seconds": 1, "max_clusters_per_run": 25,
+        "max_verifications_per_run": 40,
+    }})
+    qdrant = FakeQdrantRest()
+    texts = {
+        "a": "The workspace keeps build output organized and clean",
+        "b": "The repository keeps dependency versions tidy and current",
+    }
+    vectors = {"a": [1.0, 0.0], "b": [0.9, math.sqrt(1.0 - 0.81)]}
+    registry = Registry(Path(cfg.data_dir) / "provenance.db")
+    for memory_id in ("a", "b"):
+        session_id = f"session-{memory_id}"
+        seed_session_row(registry, cfg.machine_id, session_id)
+        registry.link_memory(
+            memory_id, cfg.machine_id, session_id, event_range=(0, 0), text_hash=f"h-{memory_id}",
+        )
+        registry.con.execute(
+            "UPDATE sessions SET updated_at='2025-01-01T00:00:00Z' WHERE session_id=?", (session_id,)
+        )
+        registry.con.execute(
+            "UPDATE memories SET created_at='2026-01-01T00:00:00Z',updated_at='2026-01-01T00:00:00Z' "
+            "WHERE memory_id=?", (memory_id,)
+        )
+        qdrant.add_point(memory_id, {
+            "user_id": cfg.user_id, "data": texts[memory_id], "hash": f"h-{memory_id}",
+            "categories": ["workflows"], "created_at": "2026-01-01T00:00:00Z",
+            "last_seen_at": "2026-12-28T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+            "rev": 1,
+        }, vectors[memory_id])
+    registry.con.commit()
+    led = ledger.open_ledger(cfg)
+    try:
+        for memory_id in ("a", "b"):
+            led.upsert_state(
+                memory_id, kind="atomic", epistemic_status="user_asserted",
+                last_dreamed_hash=f"h-{memory_id}", last_dream_run_id="prior-run",
+            )
+        led.con.execute(
+            "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,"
+            "last_completed_at,total_runs) VALUES(?,?,?,?,?,1)",
+            (cfg.user_id, "3.1.0", "prior-run", "2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
+        )
+        led.con.commit()
+    finally:
+        led.close()
+        registry.close()
+
+    calls = []
+
+    class Client:
+        def call(self, model, **kwargs):
+            calls.append(model.__name__)
+            if model is models.ClusterTriage:
+                return models.ClusterTriage(findings=[]), {}
+            if model is models.ReflectionBatch:
+                return models.ReflectionBatch(memos=[models.ReflectionMemo(
+                    kind="pattern", theme="workspace hygiene",
+                    statement="Keep build output and dependency versions tidy.",
+                    supporting_ids=["a", "b"], confidence=0.8,
+                )]), {}
+            raise AssertionError(f"unexpected LLM model in two-run acceptance: {model}")
+
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+
+    first = runctl.run(cfg, force=True, qdrant=qdrant, llm_factory=lambda _tier: Client())
+    assert first["status"] == "COMPLETED", first
+    assert sorted(calls) == ["ClusterTriage", "ReflectionBatch"]
+    assert first["telemetry"]["prompt_calls"] == {"2B.triage": 1, "4.reflect": 1}
+
+    calls.clear()
+    second = runctl.run(cfg, force=True, qdrant=qdrant, llm_factory=lambda _tier: Client())
+    assert second["status"] == "COMPLETED", second
+    assert calls == []
+    assert second["llm_calls"] == 0
+    assert second["telemetry"]["prompt_calls"] == {}
+
+    led = ledger.open_ledger(cfg)
+    try:
+        rows = led.con.execute(
+            "SELECT run_id,clusters_cached,fast_input_tokens,smart_input_tokens "
+            "FROM dream_runs ORDER BY started_at"
+        ).fetchall()
+        assert len(rows) == 2
+        assert rows[0][0] == first["run_id"]
+        assert rows[0][1] == 0
+        assert rows[0][2] > 0 and rows[0][3] > 0
+        assert rows[1] == (second["run_id"], 1, 0, 0)
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_memos").fetchone()[0] == 1
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_cache").fetchone()[0] == 1
     finally:
         led.close()
