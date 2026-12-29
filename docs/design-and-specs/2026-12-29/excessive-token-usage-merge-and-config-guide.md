@@ -288,7 +288,62 @@ python scripts\dream_token_usage.py <run-id>
 python scripts\dream_token_usage.py -last_n_dates 2
 ```
 
-## 6. Known follow-ups (do not block this merge)
+## 6. Scaling to the ~6000-memory remote PC
+
+The config values above were validated locally on ~1390 active managed memories
+with `--limit-clusters 2`. They are **not a capacity guarantee** for 6000
+memories. The remote host needs to scale its execution plan, not just copy the
+config.
+
+What the remote agent should know:
+
+1. **There is no hard memory-count limit in config.** The collector scans all
+   eligible memories on every run to build clusters. `max_clusters_per_run`
+   only limits how many clusters are evaluated per run; the rest are deferred.
+   A 6000-memory library will therefore take many runs to drain.
+2. **Expect roughly 300+ clusters.** On the local snapshot, ~1390 active
+   memories produced about 69 clusters (2 selected + 67 deferred), close to the
+   `max_cluster_size=20` ceiling. If the remote density is similar, 6000
+   memories means roughly 300 clusters; if clustering is looser, it can be
+   higher. Measure before running LLM stages:
+
+   ```powershell
+   python -m mem0_adapter dream plan --trigger cli --force --no-llm `
+     --limit-clusters 10 --data-dir "<data-dir>" --json
+   ```
+
+   Read the snapshot's cluster/deferred counts, verification queue length,
+   recall queue length, and uncategorized candidate count, and note how long
+   Stage 1 takes. This spends no LLM tokens.
+3. **Do not start the remote PC with 25 clusters per run.** Based on the local
+   per-cluster measurements (about 52k total tokens per 20-member cluster plus
+   roughly 147k verification and 51k category overhead per run), a 25-cluster
+   run is roughly 1.4–1.5M tokens. That exceeds the 90% input/output gates
+   (900k input / 360k output) for the `1,000,000 / 400,000` budget, so the run
+   will stop as `PARTIAL`; because `PARTIAL` runs do not persist the cluster
+   cache, the next run can repeat the same work. Use:
+   - `--limit-clusters 2` for the first smoke/validation run;
+   - `--limit-clusters 5` to `10` for routine progress runs;
+   - consider setting `dream.max_clusters_per_run` to `10` on the remote data
+     dir until the cache/watermark follow-ups below are fixed. Keep the config
+     value at 25 only if the operator always passes `--limit-clusters`.
+4. **Fixed per-run overhead dominates early 6000-memory runs.** Verification
+   (40 transcript + ~20 recall calls) is ~147k tokens per run, and 7A
+   categories is capped at 100 memories per run (5 batches, ~51k tokens).
+   With thousands of uncategorized memories, category work alone can require
+   many runs. The same verification candidates may be repeated while the
+   watermark is pinned (see Section 7).
+5. **Total budget implication.** At roughly 600k–700k tokens per 10-cluster
+   run, 300 clusters is on the order of dozens of runs and tens of millions of
+   tokens if verification/category overhead repeats. Do not launch a bulk
+   catch-up on the remote PC until the two follow-up issues in Section 7 are
+   fixed or explicitly accepted as a temporary cost.
+6. **Bedrock limits still apply.** Keep the remote `llm` / `llm_smart` Bedrock
+   provider blocks unchanged. If the Bedrock model's maximum output is below a
+   configured stage cap, clamp that cap to the model limit instead of sending
+   an unsupported `maxTokens` value.
+
+## 7. Known follow-ups (do not block this merge)
 
 The merged code fix is required to make runs complete and to stop the worst
 repetition, but two pre-existing behaviors still need a separate follow-up:
