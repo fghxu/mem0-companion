@@ -1,0 +1,103 @@
+
+# ====== plan
+$env:PYTHONPATH = 'C:\git\mem0-companion\adapter'
+& 'C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe' -m mem0_adapter dream plan --trigger cli --force --data-dir 'C:\Users\Frank\.mem0\vscode-copilot-plugin' --json
+
+
+# =====================  manual run  dreaming
+# force mem0 dreaming run.
+$env:PYTHONPATH = 'C:\git\mem0-companion\adapter'
+& 'C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe' `
+  -m mem0_adapter dream run --trigger cli --force `
+  --data-dir "C:\Users\Frank\.mem0\vscode-copilot-plugin" --json
+  
+# check above command run status
+cls;while ($r = @(Get-CimInstance Win32_Process | ? CommandLine -match 'mem0_adapter dream run' | select ProcessId,CreationDate,CommandLine)) { Write-Host (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); $r | fl; sleep 10 }
+
+# OR 
+
+@'
+import sqlite3, os, json
+p=os.path.join(os.environ['USERPROFILE'],'.mem0','shared','memory-ledger.db')
+con=sqlite3.connect(f'file:{p}?mode=ro', uri=True); con.row_factory=sqlite3.Row
+for r in con.execute("SELECT run_id,trigger,mode,status,started_at,completed_at FROM dream_runs ORDER BY started_at DESC LIMIT 4"):
+    print(dict(r))
+con.close()
+'@ | & 'C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe'
+==>
+{'run_id': 'dream-20261228T110958Z-ce074e', 'trigger': 'cli', 'mode': 'apply', 'status': 'PARTIAL', 'started_at': '2026-12-28T11:09:58+00:00', 'completed_at': '2026-12-28T11:11:43+00:00'}
+{'run_id': 'dream-20261228T110850Z-8332c7', 'trigger': 'scheduled', 'mode': 'apply', 'status': 'DEFERRED_BUSY', 'started_at': '2026-12-28T11:08:50+00:00', 'completed_at': None}
+{'run_id': 'dream-20261228T110803Z-35a66d', 'trigger': 'scheduled', 'mode': 'apply', 'status': 'DEFERRED_BUSY', 'started_at': '2026-12-28T11:08:03+00:00', 'completed_at': None}
+{'run_id': 'dream-20261228T103213Z-e6e734', 'trigger': 'cli', 'mode': 'plan', 'status': 'COMPLETED', 'started_at': '2026-12-28T10:32:13+00:00', 'completed_at': '2026-12-28T10:34:33+00:00'}
+
+# ===================== 
+
+
+
+
+#=====  verify the dreaming results
+
+& 'C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe' `
+  'C:\git\mem0-companion\scripts\dream_run_report.py' `
+  --run-id 'dream-20261229T002748Z-2e975e' `
+  --output-dir 'C:\git\mem0-companion\scratch\dream-run-report'
+  
+  
+  
+#====  verify synthesized memory and their parent memory
+& 'C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe' `
+  'C:\git\mem0-companion\scripts\dream_memory_review.py' `
+  '01f25b8607fef4d4ef9f4b1ce61319118b40db794e9f6f5794736e0e279df87f'
+
+
+
+# ====    take the output (applied) file from dream_run_report.py
+for each id ,   query their synthesized memeory, print them out in the next line of the id
+and then all its parents memory in separat lines below.
+
+& 'C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe' `
+  'C:\git\mem0-companion\scripts\dream_applied_analysis.py' `
+  'C:\git\mem0-companion\scratch\dream-run-report\dream-20261229T002748Z-2e975e-applied.txt'
+ 
+ 
+# ===== token usage
+
+cd C:\git\mem0-companion
+
+# Today only (default: local midnight to now), writes default output file
+.\.venv\Scripts\python.exe scripts\dream_token_usage.py
+
+# Last 2 calendar days, inclusive of today
+.\.venv\Scripts\python.exe scripts\dream_token_usage.py -last_n_dates 2
+
+
+# Single run (console output; optional -outputfile)
+.\.venv\Scripts\python.exe scripts\dream_token_usage.py dream-20261228T110958Z-ce074e
+.\.venv\Scripts\python.exe scripts\dream_token_usage.py dream-20261228T110958Z-ce074e -outputfile out\run.txt
+
+
+
+# Explicit inclusive date range; endDate defaults to today
+.\.venv\Scripts\python.exe scripts\dream_token_usage.py -startDate 2026/12/28 -endDate 2026/12/29
+
+# Override output path
+.\.venv\Scripts\python.exe scripts\dream_token_usage.py -startDate 2026/12/01 -outputfile out\dec.txt
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+$env:PYTHONPATH = 'C:\git\mem0-companion\adapter'
+# Set MEM0_LLM_API_KEY in your environment before running (never commit API keys).
+& 'C:\git\ad-hoc\mem0-install\.venv\Scripts\python.exe' `
+  -m mem0_adapter dream run --trigger cli --force --limit-clusters 2 `
+  --data-dir "C:\Users\Frank\.mem0\vscode-copilot-plugin" --json
