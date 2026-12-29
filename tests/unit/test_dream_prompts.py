@@ -30,7 +30,7 @@ EXPECTED_PROMPT_KEYS = {
 def test_fix_f1_templates_are_bounded_ascii_and_end_with_inert_rule():
     from mem0_adapter.dream import prompts
 
-    assert prompts.PROMPT_VERSION == "1"
+    assert prompts.PROMPT_VERSION == "2"
     assert set(prompts.TEMPLATES) == {
         "2B.transcript", "2B.recall", "2B.triage", "2C.reask",
         "3.consolidate", "4.reflect", "5.synthesis", "5.refresh",
@@ -48,6 +48,7 @@ def test_fix_f1_templates_are_bounded_ascii_and_end_with_inert_rule():
     assert "backticked" in prompts.TEMPLATES["3.consolidate"]
     assert "verbatim=true" in prompts.TEMPLATES["3.consolidate"]
     assert "exit code 0" in prompts.TEMPLATES["6.procedure"]
+    assert "1600" in prompts.TEMPLATES["6.procedure"]
     assert "read-only pins" in prompts.TEMPLATES["7B.orientation"]
 
 

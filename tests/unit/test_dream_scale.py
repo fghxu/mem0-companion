@@ -250,7 +250,7 @@ def test_p4_2_run_timeout_is_failed_without_proposals(make_cfg, monkeypatch):
         led.close()
 
 
-def test_p4_2_deferral_uses_encounter_index(make_cfg):
+def test_deferred_cluster_does_not_touch_encounter_index(make_cfg):
     from mem0_adapter.dream import collector
 
     class NoIteration(list):
@@ -268,9 +268,12 @@ def test_p4_2_deferral_uses_encounter_index(make_cfg):
         "c": [{"memory_id": "c", "seen_at": "2026-01-02"}],
         "d": [{"memory_id": "d", "seen_at": "2026-01-03"}],
     }
+    snapshot.verification_queue = ["a", "b", "c", "d"]
     cfg = make_cfg(config_json={"dream": {"max_clusters_per_run": 1}})
     assert collector._cluster(snapshot, cfg) == [["a", "b"]]
-    assert snapshot.deferred_min_at == "2026-01-02"
+    assert snapshot.deferred_clusters == [["c", "d"]]
+    assert snapshot.deferred_min_at is None
+    assert snapshot.verification_queue == ["a", "b", "c", "d"]
 
 
 def test_p4_2_summary_never_serializes_vectors(make_cfg):

@@ -72,6 +72,19 @@ def test_cluster_key_changes_with_member_state(make_cfg):
     member["encounter_count"] = 2
     second = collector.cluster_key(cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s", members=[member])
     assert first != second
+    for field, value in (
+        ("categories", ["workflows"]), ("epistemic_status", "transcript_verified"),
+        ("tags", ["tag"]), ("project_id", "project"), ("session_id", "session"),
+        ("origin", "capture"), ("verbatim", True),
+    ):
+        changed = {**member, field: value}
+        assert collector.cluster_key(
+            cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s",
+            members=[changed],
+        ) != collector.cluster_key(
+            cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s",
+            members=[member],
+        ), field
 
 
 def test_structured_llm_send_redacts_messages_and_charges_usage(make_cfg, monkeypatch):
@@ -686,7 +699,7 @@ def _cluster_snapshot(cfg):
     return snapshot
 
 
-def test_cluster_limit_defers_seeds_and_does_not_cache_unevaluated_clusters(make_cfg):
+def test_cluster_limit_defers_without_pinning_or_caching_unevaluated_clusters(make_cfg):
     from mem0_adapter import ledger
     from mem0_adapter.dream import collector, runctl
     from mem0_adapter.provenance import Registry
@@ -723,19 +736,12 @@ def test_cluster_limit_defers_seeds_and_does_not_cache_unevaluated_clusters(make
         )
         assert len(snapshot.clusters) == 1
         assert len(snapshot.deferred_clusters) == 1
-        assert snapshot.deferred_min_at == "2026-01-01T00:00:00Z"
+        assert snapshot.deferred_min_at is None
         deferred_ids = {
             memory_id for cluster in snapshot.deferred_clusters for memory_id in cluster
         }
         assert deferred_ids
-        expected_seed = min(
-            snapshot.provenance[memory_id]["created_at"] for memory_id in deferred_ids
-        )
-        assert snapshot.deferred_min_at == expected_seed
-        deferred_ids = {
-            memory_id for cluster in snapshot.deferred_clusters for memory_id in cluster
-        }
-        assert not (deferred_ids & set(snapshot.verification_queue))
+        assert deferred_ids <= set(snapshot.verification_queue)
         assert set(snapshot.cluster_keys) == {
             tuple(cluster) for cluster in [*snapshot.clusters, *snapshot.deferred_clusters]
         }

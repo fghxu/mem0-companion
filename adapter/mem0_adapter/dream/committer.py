@@ -441,6 +441,13 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
     )) if targets else []
     if later and not cascade:
         return {"status": "REFUSED", "reason": "later-completed-run", "later_runs": [row["run_id"] for row in later]}
+    memo_later = _rows(led.con.execute(
+        "SELECT DISTINCT m.run_id,r.started_at FROM dream_cluster_memos m JOIN dream_runs r ON r.run_id=m.run_id "
+        "WHERE r.status IN ('COMPLETED','PARTIAL') AND m.user_id=? AND m.run_id<>? "
+        "AND r.started_at > (SELECT started_at FROM dream_runs WHERE run_id=? AND user_id=?) "
+        "AND NOT EXISTS (SELECT 1 FROM dream_journal j WHERE j.run_id=m.run_id AND j.user_id=m.user_id)",
+        (led.user_id, run_id, run_id, led.user_id),
+    )) if cascade else []
     rows = _rows(led.con.execute("SELECT * FROM dream_journal WHERE run_id=? AND user_id=? AND status='APPLIED' ORDER BY seq DESC", (run_id, led.user_id)))
     if dry_run:
         plan = _dry_run_rollback(client, rows)
@@ -448,9 +455,13 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
             "status": "DRY_RUN", "run_id": run_id,
             "later_runs": [row["run_id"] for row in later], **plan,
         }
-    for later_run in sorted((row["run_id"] for row in later), key=lambda value: next(
-        row["started_at"] for row in later if row["run_id"] == value
-    ), reverse=True):
+    for later_run in sorted(
+        {row["run_id"] for row in [*later, *memo_later]},
+        key=lambda value: next(
+            row["started_at"] for row in [*later, *memo_later] if row["run_id"] == value
+        ),
+        reverse=True,
+    ):
         rollback_run(cfg, led, later_run, qdrant=client, cascade=True, memory_factory=memory_factory)
     conflicts = []
     with locks.qdrant_write_lock(cfg, 5.0):
@@ -472,6 +483,10 @@ def rollback_run(cfg, led, run_id: str, *, qdrant=None, cascade: bool = False, d
         )
         led.con.execute(
             "DELETE FROM dream_cluster_cache WHERE run_id=? AND user_id=?",
+            (run_id, led.user_id),
+        )
+        led.con.execute(
+            "DELETE FROM dream_cluster_memos WHERE run_id=? AND user_id=?",
             (run_id, led.user_id),
         )
         led.con.commit()

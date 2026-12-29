@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 DDL = """
 CREATE TABLE IF NOT EXISTS schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -78,6 +78,23 @@ CREATE TABLE IF NOT EXISTS dream_cluster_cache(
   status TEXT NOT NULL CHECK(status IN ('CLEAN','PROCESSED')),
   member_count INTEGER NOT NULL, run_id TEXT NOT NULL, evaluated_at TEXT NOT NULL,
   PRIMARY KEY(user_id, cluster_key));
+CREATE TABLE IF NOT EXISTS dream_cluster_memos(
+  user_id TEXT NOT NULL,
+  cluster_key TEXT NOT NULL,
+  memo_index INTEGER NOT NULL,
+  memo_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  theme TEXT,
+  statement TEXT NOT NULL,
+  project_id TEXT,
+  supporting_ids_json TEXT NOT NULL,
+  confidence REAL NOT NULL,
+  raw_json TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(user_id, cluster_key, memo_index)
+);
+CREATE INDEX IF NOT EXISTS idx_memos_run ON dream_cluster_memos(user_id, run_id);
 CREATE TABLE IF NOT EXISTS dream_artifacts(
   user_id TEXT NOT NULL, memory_id TEXT NOT NULL,
   dream_run_id TEXT NOT NULL REFERENCES dream_runs(run_id), dream_proposal_id TEXT NOT NULL,
@@ -246,7 +263,11 @@ class Ledger:
         )
 
     def upsert_state(self, memory_id: str, **fields: Any) -> None:
-        values = {key: fields.get(key) for key in STATE_COLUMNS}
+        current = self.get_state(memory_id) or {}
+        values = {
+            key: fields[key] if key in fields else current.get(key)
+            for key in STATE_COLUMNS
+        }
         values.setdefault("kind", "atomic")
         values["kind"] = values["kind"] or "atomic"
         values["archived"] = int(bool(values["archived"]))

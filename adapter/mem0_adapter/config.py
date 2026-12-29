@@ -105,6 +105,14 @@ DEFAULTS: dict[str, Any] = {
         "tight_cosine_threshold": 0.88, "theme_cosine_threshold": 0.80,
         "synthesis_min_sources": 3, "synthesis_min_sessions": 2,
         "max_cluster_size": 20, "max_clusters_per_run": 25,
+        "max_cluster_prompt_tokens": 8000,
+        "stage_output_tokens": {
+            "2B.transcript": 800, "2B.recall": 400, "2B.triage": 800,
+            "2C.reask": 800, "3.consolidate": 1000, "4.reflect": 1600,
+            "5.synthesis": 1000, "5.refresh": 1000, "6.procedure": 1400,
+            "7A.categories": 800, "7B.orientation": 1200,
+        },
+        "max_synthesis_calls_per_run": 10, "max_procedure_calls_per_run": 10,
         "max_mutations_per_run": 50, "max_decay_mutations_per_run": 500,
         "max_label_mutations_per_run": 200,
         "max_archive_fraction": 0.25,
@@ -535,7 +543,8 @@ def _validate_dream(block: Any) -> None:
         "max_recall_verifications_per_run", "synthesis_min_sources",
         "synthesis_min_sessions", "max_cluster_size", "max_clusters_per_run",
         "max_mutations_per_run", "max_decay_mutations_per_run", "max_label_mutations_per_run",
-        "max_wall_seconds", "max_input_tokens_per_run",
+        "max_cluster_prompt_tokens", "max_synthesis_calls_per_run",
+        "max_procedure_calls_per_run", "max_wall_seconds", "max_input_tokens_per_run",
         "max_output_tokens_per_run", "max_smart_input_tokens_per_run", "min_free_ram_mb",
         "cpu_threads", "inter_call_delay_ms", "decay_after_days", "derivable_decay_days",
         "derivable_archive_days", "stale_archive_days", "snapshot_retention_count",
@@ -559,6 +568,32 @@ def _validate_dream(block: Any) -> None:
             raise ConfigError(f"config: dream.stage_budget_share.{key} must be a number in (0, 1]")
     if sum(float(value) for value in shares.values()) > 0.9 + 1e-9:
         raise ConfigError("config: dream.stage_budget_share values must sum to at most 0.9")
+    output_caps = block.get("stage_output_tokens")
+    if not isinstance(output_caps, dict):
+        raise ConfigError("config: dream.stage_output_tokens must be a JSON object")
+    for key, value in output_caps.items():
+        if not isinstance(key, str) or not key:
+            raise ConfigError("config: dream.stage_output_tokens keys must be non-empty strings")
+        _positive_int(value, f"dream.stage_output_tokens.{key}")
+
+
+def dream_config_warnings(cfg) -> list[str]:
+    """Return non-fatal warnings for Dream settings above design guardrails."""
+    dream = cfg.dream
+    limits = (
+        ("max_input_tokens_per_run", 60000 * 10),
+        ("max_output_tokens_per_run", 15000 * 10),
+        ("max_smart_input_tokens_per_run", 40000 * 10),
+        ("max_clusters_per_run", 100),
+        ("max_verifications_per_run", 200),
+        ("slice_tail_chars", 12000),
+        ("slice_claim_max_chars", 24000),
+    )
+    return [
+        f"config: dream.{key}={dream[key]} exceeds design guardrail {limit}"
+        for key, limit in limits
+        if dream.get(key, 0) > limit
+    ]
 
 
 def _validate_llm_smart(raw: Mapping[str, Any]) -> None:

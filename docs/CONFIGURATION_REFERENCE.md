@@ -314,8 +314,12 @@ Set the `dream` block in `config.json` or as a JSON object in `MEM0_CODE_DREAM` 
 | `dream.theme_cosine_threshold` | Whole block only | `0.80` | Optional | Number in `[0, 1]`; theme cluster threshold. | Dream (cluster/analysis) | Next Dream run |
 | `dream.synthesis_min_sources` | Whole block only | `3` | Optional | Positive integer; minimum distinct sources for synthesis. | Dream (analysis/validator) | Next Dream run |
 | `dream.synthesis_min_sessions` | Whole block only | `2` | Optional | Positive integer; minimum distinct sessions for synthesis. | Dream (analysis/validator) | Next Dream run |
-| `dream.max_cluster_size` | Whole block only | `20` | Unused | Positive integer validated, but no production consumer found. | None | None |
-| `dream.max_clusters_per_run` | Whole block only | `25` | Optional | Positive integer; cluster cap per run. | Dream (runtime) | Next Dream run |
+| `dream.max_cluster_size` | Whole block only | `20` | Optional | Positive integer; maximum members per emitted cluster. Oversized union-find components are split deterministically. | Dream (collector) | Next Dream run |
+| `dream.max_cluster_prompt_tokens` | Whole block only | `8000` | Optional | Positive integer; cap on estimated cluster prompt tokens. Oversized multi-member clusters are recursively split. | Dream (collector) | Next Dream run |
+| `dream.max_clusters_per_run` | Whole block only | `25` | Optional | Positive integer; selected uncached cluster cap after cache checks. | Dream (collector/runtime) | Next Dream run |
+| `dream.stage_output_tokens` | Whole block only | See defaults below | Optional | JSON object mapping non-empty prompt key strings to positive integer output caps. Configured prompt keys override defaults; unspecified default keys remain. | Dream (runner/client/budget) | Next Dream run |
+| `dream.max_synthesis_calls_per_run` | Whole block only | `10` | Optional | Positive integer; attempted Stage 5 call cap for fresh memos. Reaching the cap does not itself mark the run partial. | Dream (runtime) | Next Dream run |
+| `dream.max_procedure_calls_per_run` | Whole block only | `10` | Optional | Positive integer; attempted Stage 6 call cap for fresh memos. Reaching the cap does not itself mark the run partial. | Dream (runtime) | Next Dream run |
 | `dream.max_mutations_per_run` | Whole block only | `50` | Optional | Positive integer; total mutation cap. | Dream (committer/validator) | Next Dream run |
 | `dream.max_decay_mutations_per_run` | Whole block only | `500` | Optional | Positive integer; decay mutation cap. | Dream (decay stage) | Next Dream run |
 | `dream.max_label_mutations_per_run` | Whole block only | `200` | Optional | Positive integer; label mutation cap. | Dream (label stage) | Next Dream run |
@@ -339,6 +343,24 @@ Set the `dream` block in `config.json` or as a JSON object in `MEM0_CODE_DREAM` 
 | `dream.wiki_enabled` | Whole block only | `false` | Optional | Boolean; enables wiki page generation and exposes `wiki_list`/`wiki_read` in the conversation MCP tool list. Tool list caching means MCP restart is needed to add/remove those tools. | Dream (wiki), conversation_mcp | Next Dream run; restart MCP server |
 | `dream.wiki_max_lines_per_page` | Whole block only | `600` | Optional | Positive integer; wiki page size limit. | Dream (wiki) | Next Dream run |
 
+Default `dream.stage_output_tokens` values are:
+
+```text
+2B.transcript 800
+2B.recall 400
+2B.triage 800
+2C.reask 800
+3.consolidate 1000
+4.reflect 1600
+5.synthesis 1000
+5.refresh 1000
+6.procedure 1400
+7A.categories 800
+7B.orientation 1200
+```
+
+Each cap is passed to the token-budget output gate and the LLM client for its prompt key. `dream_config_warnings(cfg)` returns non-fatal warnings when input, output, or smart-input budgets exceed 10 times their design defaults (600000, 150000, and 400000 tokens), `max_clusters_per_run` exceeds 100, `max_verifications_per_run` exceeds 200, `slice_tail_chars` exceeds 12000, or `slice_claim_max_chars` exceeds 24000. Dream run results include `warnings`, and each warning is logged as `dream_config_warning` without blocking the run.
+
 ## Validated but currently unused keys
 
 The following keys exist in `DEFAULTS` and are loaded (some validated), but no production behavior reads them in this checkout:
@@ -348,7 +370,6 @@ The following keys exist in `DEFAULTS` and are loaded (some validated), but no p
 - `llm.concurrency` and `llm_smart.concurrency` — validated `[1, 3]`; no client code applies it.
 - `backfill.batch_size` and `backfill.llm_concurrency` — present in `DEFAULTS`; the backfill implementation does not read them and has its own CLI arguments/chunking.
 - `eval.question_files` — present in `DEFAULTS`; the eval CLI requires `--questions` and ignores this key.
-- `dream.max_cluster_size` — validated positive integer; no consumer.
 - `archive.compress` and `archive.retention_days` — read only inside `ArchiveStore.finalize()` and `ArchiveStore.gc()`. Those methods exist and are exercised by tests, but no automatic adapter caller invokes them; in the normal runtime these keys have no effect.
 - `SectionView.keyring_users` — defined in `llm_provider.py` but unused; key resolution always uses keyring service `mem0-companion`, username `llm`.
 

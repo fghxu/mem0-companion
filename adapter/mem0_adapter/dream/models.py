@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 Verdict = Literal[
@@ -112,6 +112,15 @@ class ProcedureProposal(BaseModel):
     domain_category: Literal["workflows", "problems_and_fixes"]
     tags: list[str] = Field(default_factory=list, max_length=8)
     confidence: float = Field(ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def validate_rendered_length(self):
+        from mem0_adapter.dream import reflector
+
+        text = reflector.procedure_artifact(None, self.model_dump()) or ""
+        if not 15 <= len(text) <= 1600:
+            raise ValueError("procedure text must be 15..1600 characters")
+        return self
 
 
 class CategoryAssignment(BaseModel):

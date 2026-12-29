@@ -175,7 +175,7 @@ Migrations add `sessions.transcript_kind`, `sessions.title`, `memories.tags_json
 
 ## Dream ledger `shared/memory-ledger.db`
 
-Opened by `ledger.Ledger` for a configured user id; WAL mode. Schema version constant `SCHEMA_VERSION = "1"`. All tables are keyed/filtered by `user_id`.
+Opened by `ledger.Ledger` for a configured user id; WAL mode. Schema version constant `SCHEMA_VERSION = "2"`. All tables are keyed/filtered by `user_id`.
 
 ### `schema_meta`
 
@@ -188,6 +188,8 @@ Primary key `(user_id, memory_id)`. Columns:
 `user_id, memory_id, kind CHECK(kind IN ('atomic','dream')), owner_machine_id, origin_session_id, origin_session_start, archived INTEGER NOT NULL DEFAULT 0, dream_state NOT NULL DEFAULT 'active' CHECK(dream_state IN ('active','decayed','deduped','consolidated_source','superseded','archived','quarantined','archived_derivable','source_deleted','rolled_back','deleted','purged')), epistemic_status CHECK(epistemic_status IS NULL OR epistemic_status IN ('transcript_verified','user_asserted','unverifiable','quarantined','corrected','consolidated','inferred','verified_procedure')), confidence REAL, decay_factor REAL NOT NULL DEFAULT 1.0, derivability TEXT, first_seen_at, last_seen_at, encounter_count INTEGER NOT NULL DEFAULT 1, superseded_by, valid_until, scope_qualifier, conflict_group_id, categories_json, last_dreamed_hash, last_dream_run_id, updated_at NOT NULL`.
 
 Index: `idx_state_updated(user_id, updated_at)`.
+
+After an applied Dream patch, `last_dreamed_hash` equals the target payload hash at preparation time and `last_dream_run_id` equals the Dream run ID. Merged patches preserve these values when their fields do not include a hash. Verification uses the payload hash and provenance timestamps; `memory_state.updated_at` alone does not make a memory eligible again.
 
 ### `memory_encounters`
 
@@ -205,6 +207,8 @@ Index: `idx_state_updated(user_id, updated_at)`.
 
 `run_id TEXT PRIMARY KEY, user_id, trigger CHECK(trigger IN ('cli','scheduled','idle')), mode CHECK(mode IN ('plan','apply','orient')), pipeline_version, prompt_version, fast_model, smart_model, status CHECK(status IN ('RUNNING','PLANNED','COMMITTING','COMPLETED','PARTIAL','FAILED','DEFERRED_BUSY','DEFERRED_RESOURCE','CIRCUIT_BREAKER_TRIPPED','ROLLED_BACK','ROLLED_BACK_AFTER_CRASH')), data_dir, worker_pid, started_at, heartbeat_at, completed_at, qdrant_snapshot_name, ledger_backup_path, scanned_count, clusters_evaluated, clusters_cached, proposals_created, proposals_applied, proposals_rejected, fast_input_tokens, fast_output_tokens, smart_input_tokens, smart_output_tokens, dream_to_atomic_ratio, error_detail, summary_json`. Index: `idx_runs_user(user_id, started_at)`.
 
+At run completion, `fast_input_tokens`, `fast_output_tokens`, `smart_input_tokens`, and `smart_output_tokens` come from telemetry tier counters; `fast_model` and `smart_model` come from effective configuration; and `clusters_cached` comes from `snapshot.cached_cluster_count`.
+
 ### `dream_checkpoints`
 
 `user_id TEXT PRIMARY KEY, pipeline_version, last_run_id, watermark_at, last_completed_at, total_runs INTEGER NOT NULL DEFAULT 0`.
@@ -212,6 +216,16 @@ Index: `idx_state_updated(user_id, updated_at)`.
 ### `dream_cluster_cache`
 
 `user_id, cluster_key, status CHECK(status IN ('CLEAN','PROCESSED')), member_count, run_id, evaluated_at, PRIMARY KEY(user_id, cluster_key)`.
+
+Both `CLEAN` and `PROCESSED` statuses cause an exact cluster-key match to be skipped before cluster selection. Cache keys include cache-key version 2, pipeline version 3.1.0, prompt version 2, effective model names, instructions hash, thresholds, and complete sorted member descriptors.
+
+### `dream_cluster_memos`
+
+`user_id, cluster_key, memo_index, memo_id, run_id, kind, theme, statement, project_id, supporting_ids_json, confidence, raw_json, created_at`, with primary key `(user_id, cluster_key, memo_index)`. Index: `idx_memos_run(user_id, run_id)`.
+
+Apply runs, including `PARTIAL` runs, persist fresh Stage 4 `MEMO` proposals after runtime execution. Rows are grouped by non-empty cluster key, indexed in proposal order, and assigned deterministic memo IDs. Malformed or legacy proposals without a cluster key or text are skipped. Plan mode does not write this table.
+
+For selected clusters, the collector loads rows in `memo_index` order into `snapshot.memo_cache` with `fresh=False` and `cached=True`. Cached memos are reused by Stage 4 without an LLM call or duplicate `MEMO` proposals. Stages 5 and 6 process only fresh memos; cached memos may remain available for Stage 7B orientation. Rollback and cascade rollback delete memo rows belonging to the rolled-back run.
 
 ### `dream_artifacts`
 
@@ -316,8 +330,8 @@ Written by `capture.build_metadata()` / `memory_add` and relevant to recall/filt
 - `EvidenceStore._migrate()` creates tables/indexes, removes obsolete `sidekick_*` tables, and adds missing columns (`retrievals.rank/score/memory_text/context_chars`, `flushes.attempts`, `session_scopes.directory`).
 - `provenance.Registry._migrate()` adds `sessions.transcript_kind`, `sessions.title`, `memories.tags_json`, `memories.capture_cursor_start`, `memories.capture_cursor_end`, `memories.capture_span_sha256`.
 - `archive_index._ensure_schema()` detects a missing `title` column and rebuilds the FTS table from the registry.
-- `ledger.Ledger` creates every table with `CREATE TABLE IF NOT EXISTS` and schema version metadata; no automatic destructive migration was found.
-- Dream rollback recovery uses ledger images (state, artifacts, lineage, encounters, edges, open questions, topic pages) and journal before/after fields; restore filters only known state columns.
+- `ledger.Ledger` creates every table with `CREATE TABLE IF NOT EXISTS` and schema version metadata; no automatic destructive migration was found. Schema version 2 adds `dream_cluster_memos` and its run index without changing existing Dream proposal or journal columns.
+- Dream rollback recovery uses ledger images (state, artifacts, lineage, encounters, edges, open questions, topic pages) and journal before/after fields; restore filters only known state columns. Rollback and cascade rollback also delete `dream_cluster_cache` and `dream_cluster_memos` rows for the rolled-back run.
 
 ## Integrity and retention notes
 

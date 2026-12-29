@@ -15,6 +15,7 @@ from typing import Any
 
 from mem0_adapter import ledger as ledger_columns
 from mem0_adapter import locks, payload_ops
+from mem0_adapter.dream import DREAM_PIPELINE_VERSION
 
 
 def _diagnostic(value) -> str:
@@ -255,8 +256,23 @@ def _restore_ledger_images(
             _restore_rows(con, "dream_topic_pages", [image])
 
 
-def _state_values(image: dict | None, memory_id: str, payload: dict) -> dict:
+def _state_values(
+    image: dict | None,
+    memory_id: str,
+    payload: dict,
+    *,
+    target_hash: str | None = None,
+    run_id: str | None = None,
+) -> dict:
     current = dict(image or {})
+    hash_value = payload.get("hash")
+    if hash_value is None:
+        hash_value = target_hash if target_hash is not None else current.get("last_dreamed_hash")
+    dream_run_id = (
+        run_id
+        if run_id is not None
+        else payload.get("last_dream_run_id") or current.get("last_dream_run_id")
+    )
     current.update({
         "kind": "dream" if payload.get("origin") == "dream" else current.get("kind") or "atomic",
         "archived": int(bool(payload.get("archived", current.get("archived")))),
@@ -273,7 +289,8 @@ def _state_values(image: dict | None, memory_id: str, payload: dict) -> dict:
         "scope_qualifier": payload.get("scope_qualifier", current.get("scope_qualifier")),
         "conflict_group_id": payload.get("conflict_group_id", current.get("conflict_group_id")),
         "categories_json": json.dumps(payload["categories"]) if "categories" in payload else current.get("categories_json"),
-        "last_dreamed_hash": payload.get("hash", current.get("last_dreamed_hash")),
+        "last_dreamed_hash": hash_value,
+        "last_dream_run_id": dream_run_id,
     })
     return {key: current.get(key) for key in ledger_columns.STATE_COLUMNS}
 
@@ -772,7 +789,7 @@ def _index_content(operation: dict) -> tuple[Path, str]:
 def _prepare_one(cfg, led, original: dict, client, run_id: str) -> dict:
     operation = dict(original)
     operation["user_id"] = led.user_id
-    operation.setdefault("run_id", run_id)
+    operation["run_id"] = run_id
     target = str(operation["target_memory_id"])
     if operation["op_type"] == "INDEX_WRITE":
         path, after = _index_content(operation)
@@ -785,30 +802,55 @@ def _prepare_one(cfg, led, original: dict, client, run_id: str) -> dict:
         )
         operation["ledger_after"] = operation.get("ledger_after") or {}
     elif operation["op_type"] == "LEDGER_ONLY":
+        try:
+            records = client.retrieve([target], with_vector=False)
+        except Exception:
+            records = []
+        current = (records[0].get("payload") or {}) if records else {}
+        operation["_target_hash"] = current.get("hash")
         operation["fields_json"] = {}
         operation["ledger_before"] = ledger_images(
             led.con, led.user_id, target, operation.get("ledger_after") or {}
         )
         changes = dict(operation.get("ledger_after") or {})
         fields = operation.get("fields") or {}
-        if fields:
+        state_payload = {
+            **(operation["ledger_before"].get("memory_state") or {}),
+            **(changes.get("memory_state") or {}),
+            **fields,
+        }
+        if fields or changes.get("memory_state") is not None:
             changes["memory_state"] = _state_values(
-                operation["ledger_before"].get("memory_state"), target, fields
+                operation["ledger_before"].get("memory_state"),
+                target,
+                state_payload,
+                target_hash=current.get("hash"),
+                run_id=operation["run_id"],
             )
         if changes:
             operation["ledger_after"] = changes
     elif operation["op_type"] == "QDRANT_PATCH":
         records = client.retrieve([target], with_vector=False)
         current = (records[0].get("payload") or {}) if records else {}
+        operation["_target_hash"] = current.get("hash")
         fields = operation.get("fields") or {}
         operation["fields_json"] = {key: [current.get(key), value] for key, value in fields.items()}
         operation["ledger_before"] = ledger_images(
             led.con, led.user_id, target, operation.get("ledger_after") or {}
         )
         changes = dict(operation.get("ledger_after") or {})
-        if fields:
+        state_payload = {
+            **(operation["ledger_before"].get("memory_state") or {}),
+            **(changes.get("memory_state") or {}),
+            **fields,
+        }
+        if fields or changes.get("memory_state") is not None:
             changes["memory_state"] = _state_values(
-                operation["ledger_before"].get("memory_state"), target, fields
+                operation["ledger_before"].get("memory_state"),
+                target,
+                state_payload,
+                target_hash=current.get("hash"),
+                run_id=operation["run_id"],
             )
         if changes:
             operation["ledger_after"] = changes
@@ -818,6 +860,7 @@ def _prepare_one(cfg, led, original: dict, client, run_id: str) -> dict:
         payload = dict(operation.get("insert_payload") or {})
         payload["rev"] = int(current.get("rev") or 0) + 1
         operation["insert_payload"] = payload
+        operation["_target_hash"] = payload.get("hash")
         operation["_new_insert"] = not current
         operation["_applied_payload"] = payload
         changed = {
@@ -831,7 +874,11 @@ def _prepare_one(cfg, led, original: dict, client, run_id: str) -> dict:
         changes = dict(operation.get("ledger_after") or {})
         if payload:
             changes["memory_state"] = _state_values(
-                operation["ledger_before"].get("memory_state"), target, payload
+                operation["ledger_before"].get("memory_state"),
+                target,
+                payload,
+                target_hash=payload.get("hash"),
+                run_id=operation["run_id"],
             )
         if changes:
             operation["ledger_after"] = changes
@@ -936,14 +983,20 @@ def _merged_patch(operations: list[dict]) -> dict:
         merged["ledger_after"] = _merge_ledger_changes(ledger_changes)
     else:
         merged.pop("ledger_after", None)
-    if merged["fields"]:
+    if merged["fields"] or any(operation.get("ledger_after") for operation in ordered):
         before_state = (ordered[0].get("ledger_before") or {}).get("memory_state")
-        state = _state_values(before_state, str(merged["target_memory_id"]), merged["fields"])
+        state = _state_values(
+            before_state,
+            str(merged["target_memory_id"]),
+            merged["fields"],
+            target_hash=ordered[0].get("_target_hash"),
+            run_id=ordered[0].get("run_id"),
+        )
         for operation in ordered:
             previous = (operation.get("ledger_before") or {}).get("memory_state") or {}
             current = (operation.get("ledger_after") or {}).get("memory_state") or {}
             for key in ledger_columns.STATE_COLUMNS:
-                if key not in (operation.get("fields") or {}) and current.get(key) != previous.get(key):
+                if key not in ("last_dreamed_hash", "last_dream_run_id") and key not in (operation.get("fields") or {}) and current.get(key) != previous.get(key):
                     state[key] = current.get(key)
         merged.setdefault("ledger_after", {})["memory_state"] = state
     return merged
@@ -1431,7 +1484,7 @@ def _commit_legacy(cfg, led, operations: list[dict], *, qdrant=None, run_started
             "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,last_completed_at,total_runs) VALUES(?,?,?,?,?,1) "
             "ON CONFLICT(user_id) DO UPDATE SET last_run_id=excluded.last_run_id,watermark_at=excluded.watermark_at,"
             "last_completed_at=excluded.last_completed_at,total_runs=dream_checkpoints.total_runs+1",
-            (led.user_id, "3.0.0", run_id, watermark, now_iso()),
+            (led.user_id, DREAM_PIPELINE_VERSION, run_id, watermark, now_iso()),
         )
         led.con.execute("UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?", (now_iso(), led.user_id))
     pruned = prune_recovery_artifacts(cfg, led, client) if status in ("COMPLETED", "PARTIAL") else []
@@ -1664,7 +1717,7 @@ def commit(cfg, led, operations: list[dict], *, qdrant=None, run_started_at: str
         led.con.execute(
             "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,last_completed_at,total_runs) VALUES(?,?,?,?,?,1) "
             "ON CONFLICT(user_id) DO UPDATE SET last_run_id=excluded.last_run_id,watermark_at=excluded.watermark_at,last_completed_at=excluded.last_completed_at,total_runs=dream_checkpoints.total_runs+1",
-            (led.user_id, "3.0.0", run_id, watermark, now_iso()),
+            (led.user_id, DREAM_PIPELINE_VERSION, run_id, watermark, now_iso()),
         )
         led.con.execute("UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?", (now_iso(), led.user_id))
     pruned = prune_recovery_artifacts(cfg, led, client) if status in ("COMPLETED", "PARTIAL") else []

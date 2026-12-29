@@ -1,6 +1,7 @@
 """Dream run lifecycle, guards, heartbeat and plan-mode helpers."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from mem0_adapter import ledger as ledger_mod
 from mem0_adapter import locks
+from mem0_adapter.dream import DREAM_PIPELINE_VERSION, prompts
 
 
 def _now_iso() -> str:
@@ -79,18 +81,21 @@ class Heartbeat:
 
 def _insert_run(led, cfg, run_id: str, trigger: str, mode: str, status: str,
                 started_at: str, error: str | None = None) -> None:
+    fast_model = str((getattr(cfg, "llm", {}) or {}).get("model") or "")
+    smart_model = str((getattr(cfg, "llm_smart", {}) or {}).get("model") or fast_model)
     led.con.execute(
         "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,"
-        "data_dir,started_at,heartbeat_at,error_detail) VALUES(?,?,?,?, '3.0.0','1',?,?,?,?,?)",
+        "data_dir,started_at,heartbeat_at,error_detail,fast_model,smart_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
-            run_id, cfg.user_id, trigger, mode, status, str(cfg.data_dir), started_at,
-            started_at, error,
+            run_id, cfg.user_id, trigger, mode, DREAM_PIPELINE_VERSION, prompts.PROMPT_VERSION, status,
+            str(cfg.data_dir), started_at, started_at, error, fast_model, smart_model,
         ),
     )
     led.con.commit()
 
 
-def _finish_run(led, run_id: str, status: str, summary: dict, error: str | None = None) -> None:
+def _finish_run(led, run_id: str, status: str, summary: dict, error: str | None = None,
+                cfg=None) -> None:
     snapshot = summary.get("snapshot") or {}
     proposals = summary.get("proposals") or []
     applied = summary.get("applied")
@@ -105,17 +110,62 @@ def _finish_run(led, run_id: str, status: str, summary: dict, error: str | None 
             1 for proposal in proposals
             if (proposal.get("validation") or {}).get("status") == "REJECTED"
         )
+    telemetry = summary.get("telemetry") or {}
+    tier_used = telemetry.get("tier_used") or {}
+    fast = tier_used.get("fast") or {}
+    smart = tier_used.get("smart") or {}
+    if cfg is None:
+        row = led.con.execute(
+            "SELECT fast_model,smart_model FROM dream_runs WHERE run_id=?", (run_id,),
+        ).fetchone()
+        fast_model, smart_model = row if row else ("", "")
+    else:
+        fast_model = str((getattr(cfg, "llm", {}) or {}).get("model") or "")
+        smart_model = str((getattr(cfg, "llm_smart", {}) or {}).get("model") or fast_model)
     led.con.execute(
         "UPDATE dream_runs SET status=?,completed_at=?,summary_json=?,error_detail=?,"
-        "scanned_count=?,clusters_evaluated=?,proposals_created=?,proposals_applied=?,proposals_rejected=? "
-        "WHERE run_id=?",
+        "scanned_count=?,clusters_evaluated=?,proposals_created=?,proposals_applied=?,proposals_rejected=?,"
+        "fast_input_tokens=?,fast_output_tokens=?,smart_input_tokens=?,smart_output_tokens=?,"
+        "fast_model=?,smart_model=?,clusters_cached=? WHERE run_id=?",
         (
             status, _now_iso(), json.dumps(summary, default=str), error,
             int(snapshot.get("scanned_count") or 0),
             len(snapshot.get("evaluated_clusters") or []),
-            len(proposals), int(applied or 0), int(rejected or 0), run_id,
+            len(proposals), int(applied or 0), int(rejected or 0),
+            int(fast.get("input") or 0), int(fast.get("output") or 0),
+            int(smart.get("input") or 0), int(smart.get("output") or 0),
+            fast_model, smart_model, int(snapshot.get("cached_cluster_count") or 0), run_id,
         ),
     )
+    led.con.commit()
+
+
+def _persist_run_memos(led, run_id: str, proposals: list[dict]) -> None:
+    grouped: dict[str, list[dict]] = {}
+    for proposal in proposals:
+        if str(proposal.get("stage")) != "4" or proposal.get("action_type") != "MEMO":
+            continue
+        key = str(proposal.get("cluster_key") or "")
+        text = str(proposal.get("text") or "")
+        if key and text:
+            grouped.setdefault(key, []).append(proposal)
+    for key, items in grouped.items():
+        for index, proposal in enumerate(items):
+            kind = str(proposal.get("memo_kind") or "pattern")
+            statement = str(proposal.get("text") or "")
+            digest = hashlib.sha256(f"{key}:{index}:{kind}:{statement}".encode("utf-8")).hexdigest()[:32]
+            led.con.execute(
+                "INSERT OR REPLACE INTO dream_cluster_memos(user_id,cluster_key,memo_index,memo_id,run_id,"
+                "kind,theme,statement,project_id,supporting_ids_json,confidence,raw_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    led.user_id, key, index, "memo:" + digest, run_id, kind,
+                    str(proposal.get("theme") or ""), statement, proposal.get("project_id"),
+                    json.dumps(proposal.get("parents") or []), float(proposal.get("confidence") or 0.0),
+                    json.dumps(proposal.get("llm_output"), default=str) if proposal.get("llm_output") is not None else None,
+                    _now_iso(),
+                ),
+            )
     led.con.commit()
 
 
@@ -170,6 +220,7 @@ def _summary_snapshot(snapshot) -> dict:
         "clean_clusters": data.get("clean_clusters") or [],
         "deferred_clusters": data.get("deferred_clusters") or [],
         "evaluated_clusters": data.get("evaluated_clusters") or [],
+        "cached_cluster_count": int(getattr(snapshot, "cached_cluster_count", 0)),
         "provenance_conflicts": data.get("provenance_conflicts") or [],
     }
 
@@ -331,7 +382,14 @@ def _proposal_cluster_keys(snapshot, proposals: list[dict]) -> set[str]:
     return result
 
 
-def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None) -> dict[str, str]:
+def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None, *, stages=None) -> dict[str, str]:
+    if stages is not None:
+        selected = {value.strip() for value in stages.split(",") if value.strip()}
+        cluster_stages = {"2", "2A", "2B", "2C", "3", "4", "5", "6"}
+        if not selected or not selected & cluster_stages:
+            return {}
+        if not cluster_stages <= selected:
+            return {}
     if applied_ids is None:
         processed = _proposal_cluster_keys(snapshot, proposals)
     else:
@@ -365,6 +423,17 @@ def _persist_cluster_cache(led, run_id: str, snapshot, statuses: dict[str, str])
             (led.user_id, key, statuses.get(key, "CLEAN"), len(members), run_id, _now_iso()),
         )
     led.con.commit()
+
+
+def _config_warnings(cfg, run_id: str, existing=None) -> list[str]:
+    from mem0_adapter import config as config_mod
+
+    warnings = list(existing or [])
+    for warning in config_mod.dream_config_warnings(cfg):
+        if warning not in warnings:
+            warnings.append(warning)
+            _write_log(cfg, "dream_config_warning", run_id=run_id, warning=warning)
+    return warnings
 
 
 def run(
@@ -401,7 +470,10 @@ def run(
                 if resource_error or busy:
                     status = "DEFERRED_RESOURCE" if resource_error else "DEFERRED_BUSY"
                     _insert_run(led, cfg, run_id, trigger, mode, status, started_at, resource_error or busy)
-                    result = {"status": status, "run_id": run_id}
+                    result = {
+                        "status": status, "run_id": run_id,
+                        "warnings": _config_warnings(cfg, run_id),
+                    }
                     if mode == "apply" or orient_only:
                         result.update({"errors": [], "llm_calls": 0, "token_usage": {}})
                     return result
@@ -417,6 +489,8 @@ def run(
                         "qdrant": qdrant, "led": led, "run_started_at": started_at,
                         "with_vector": not orient_only, "started_at": pipeline_started,
                     }
+                    if collector is None:
+                        collect_options["no_llm"] = no_llm
                     if mode == "plan" and not orient_only:
                         collect_options["plan_cache"] = True
                     if limit_clusters is not None:
@@ -430,8 +504,10 @@ def run(
                     )
                     proposals = result["proposals"]
                     _store_proposals(led, run_id, proposals)
-                    cache_statuses = {} if no_llm else _cache_statuses(snapshot, proposals)
-                    from mem0_adapter.dream import prompts
+                    if mode == "apply":
+                        _persist_run_memos(led, run_id, proposals)
+                    cache_statuses = {} if no_llm else _cache_statuses(snapshot, proposals, stages=stages)
+                    warnings = _config_warnings(cfg, run_id, result.get("warnings"))
 
                     summary = {
                         "snapshot": _summary_snapshot(snapshot),
@@ -440,18 +516,21 @@ def run(
                         "errors": _summary_errors(result.get("errors")),
                         "llm_calls": result.get("llm_calls", 0),
                         "token_usage": result.get("token_usage") or {},
+                        "telemetry": result.get("telemetry") or {},
+                        "warnings": warnings,
                         "antiborges": result.get("antiborges") or {},
                         "cluster_cache": cache_statuses,
                     }
                     if (result.get("validation") or {}).get("circuit_breaker"):
-                        _finish_run(led, run_id, "CIRCUIT_BREAKER_TRIPPED", summary)
+                        _finish_run(led, run_id, "CIRCUIT_BREAKER_TRIPPED", summary, cfg=cfg)
                         return {
                             "status": "CIRCUIT_BREAKER_TRIPPED", "run_id": run_id,
                             "proposals": proposals, "errors": summary["errors"],
                             "llm_calls": summary["llm_calls"], "token_usage": summary["token_usage"],
+                            "telemetry": summary["telemetry"], "warnings": summary["warnings"],
                         }
                     if mode == "plan" and not orient_only:
-                        _finish_run(led, run_id, "PLANNED", summary)
+                        _finish_run(led, run_id, "PLANNED", summary, cfg=cfg)
                         return {
                             "status": "PLANNED", "run_id": run_id, "proposals": proposals,
                             "operations": result.get("operations") or [],
@@ -459,6 +538,7 @@ def run(
                             "llm_calls": summary["llm_calls"],
                             "token_usage": summary["token_usage"],
                             "antiborges": result.get("antiborges") or {},
+                            "telemetry": summary["telemetry"], "warnings": summary["warnings"],
                         }
 
                     commit_result = {
@@ -468,11 +548,12 @@ def run(
                     if result.get("operations"):
                         busy = quiescence.check(cfg, trigger, force)
                         if busy:
-                            _finish_run(led, run_id, "DEFERRED_BUSY", summary, busy)
+                            _finish_run(led, run_id, "DEFERRED_BUSY", summary, busy, cfg=cfg)
                             return {
                                 "status": "DEFERRED_BUSY", "run_id": run_id,
                                 "errors": summary["errors"], "llm_calls": summary["llm_calls"],
                                 "token_usage": summary["token_usage"],
+                                "telemetry": summary["telemetry"], "warnings": summary["warnings"],
                             }
                         commit_result = (committer or committer_mod).commit_operations(
                             cfg, led, result["operations"], qdrant=qdrant,
@@ -486,7 +567,8 @@ def run(
                             status = "PARTIAL"
                         commit_result = {**commit_result, "status": status}
                         cache_statuses = {} if no_llm else _cache_statuses(
-                            snapshot, proposals, commit_result.get("applied_proposal_ids") or []
+                            snapshot, proposals, commit_result.get("applied_proposal_ids") or [],
+                            stages=stages,
                         )
                     else:
                         status = "PARTIAL" if result.get("partial") else "COMPLETED"
@@ -501,7 +583,7 @@ def run(
                                 "VALUES(?,?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET "
                                 "last_run_id=excluded.last_run_id,watermark_at=excluded.watermark_at,"
                                 "last_completed_at=excluded.last_completed_at,total_runs=dream_checkpoints.total_runs+1",
-                                (led.user_id, "3.0.0", run_id, watermark, _now_iso()),
+                                (led.user_id, DREAM_PIPELINE_VERSION, run_id, watermark, _now_iso()),
                             )
                             led.con.execute(
                                 "UPDATE dream_counters SET adds_since_last_run=0,updated_at=? WHERE user_id=?",
@@ -515,18 +597,20 @@ def run(
                     if status == "COMPLETED":
                         _persist_cluster_cache(led, run_id, snapshot, cache_statuses)
                     summary["cluster_cache"] = cache_statuses
-                    _finish_run(led, run_id, status, {**summary, **commit_result})
+                    _finish_run(led, run_id, status, {**summary, **commit_result}, cfg=cfg)
                     return {
                         "status": status, "run_id": run_id, "proposals": proposals,
                         "errors": summary["errors"], "llm_calls": summary["llm_calls"],
                         "token_usage": summary["token_usage"], **commit_result,
+                        "telemetry": summary["telemetry"], "warnings": summary["warnings"],
                     }
             except collector_mod.Stage1TimeoutError:
-                _finish_run(led, run_id, "FAILED", {}, "stage1-timeout")
+                _finish_run(led, run_id, "FAILED", {}, "stage1-timeout", cfg=cfg)
                 _write_log(cfg, "run_failed", run_id=run_id, error="stage1-timeout")
                 return {
                     "status": "FAILED", "run_id": run_id, "error": "stage1-timeout",
                     "errors": [{"error": "stage1-timeout"}], "llm_calls": 0, "token_usage": {},
+                    "warnings": _config_warnings(cfg, run_id),
                 }
             except Exception as exc:
                 message = _diagnostic(exc)
@@ -534,13 +618,14 @@ def run(
                 errors = failure_summary.get("errors") or [{"error": message}]
                 _finish_run(led, run_id, "FAILED", {
                     **failure_summary, "errors": errors, "error": message,
-                }, message)
+                }, message, cfg=cfg)
                 _write_log(cfg, "run_failed", run_id=run_id, error=message)
                 return {
                     "status": "FAILED", "run_id": run_id, "error": message,
                     "errors": errors,
                     "llm_calls": failure_summary.get("llm_calls", 0),
                     "token_usage": failure_summary.get("token_usage") or {},
+                    "warnings": _config_warnings(cfg, run_id, failure_summary.get("warnings")),
                 }
             finally:
                 if own_ledger:

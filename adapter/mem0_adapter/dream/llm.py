@@ -109,10 +109,16 @@ class TokenBudget:
             "smart_input": int(dream.get("max_smart_input_tokens_per_run", 40000)),
         }
         self.used = {"input": 0, "output": 0, "smart_input": 0}
+        self.tier_used = {
+            "fast": {"input": 0, "output": 0},
+            "smart": {"input": 0, "output": 0},
+        }
         self.stage_used: dict[str, int] = {}
         self.prompt_used: dict[str, int] = {}
         self.reserved: dict[int, tuple[str, str, str, int]] = {}
         self._next_reservation = 0
+        self.retries = 0
+        self.output_cap_violations = 0
         self.stage_shares = {
             str(key): float(value)
             for key, value in (dream.get("stage_budget_share") or {}).items()
@@ -136,7 +142,8 @@ class TokenBudget:
         return ""
 
     def allow(self, input_chars: int, *, stage: str | None = None,
-              prompt_key: str | None = None, reservation: int | None = None) -> bool:
+              prompt_key: str | None = None, reservation: int | None = None,
+              max_output_tokens: int | None = None) -> bool:
         estimated = estimate_input_tokens(input_chars, prompt_key)
         reserved = self.reserved.get(reservation)
         reserved_tokens = reserved[3] if reserved else 0
@@ -153,8 +160,11 @@ class TokenBudget:
             return False
         if used_smart + estimated > self.limits["smart_input"] * 0.9:
             return False
-        if self.used["output"] > self.limits["output"] * 0.9:
+        if self.used["output"] >= self.limits["output"] * 0.9:
             return False
+        if max_output_tokens is not None and max_output_tokens > 0:
+            if self.used["output"] + max_output_tokens > self.limits["output"]:
+                return False
         limit = self.stage_limit(stage, prompt_key)
         return limit is None or used_pool + estimated <= limit
 
@@ -171,6 +181,7 @@ class TokenBudget:
         pool = self._pool_key(stage, prompt_key)
         self.reserved[token] = (tier, stage or "", pool, estimated)
         self.used["input"] += estimated
+        self.tier_used[tier]["input"] += estimated
         if tier == "smart":
             self.used["smart_input"] += estimated
         self._charge_stage(stage, estimated)
@@ -187,6 +198,7 @@ class TokenBudget:
         delta = estimated - previous
         self.reserved[token] = (tier, stage, pool, estimated)
         self.used["input"] += delta
+        self.tier_used[tier]["input"] += delta
         if tier == "smart":
             self.used["smart_input"] += delta
         self._charge_stage(stage, delta)
@@ -204,13 +216,17 @@ class TokenBudget:
             actual = estimated if input_tokens is None else max(0, int(input_tokens))
             delta = actual - estimated
             self.used["input"] += delta
+            self.tier_used[tier]["input"] += delta
             if tier == "smart":
                 self.used["smart_input"] += delta
             self._charge_stage(stage, delta)
             self._charge_prompt(pool, delta)
-            self.used["output"] += max(0, int(output_tokens))
+            output = max(0, int(output_tokens))
+            self.used["output"] += output
+            self.tier_used[tier]["output"] += output
         else:
             self.used["input"] -= estimated
+            self.tier_used[tier]["input"] -= estimated
             if tier == "smart":
                 self.used["smart_input"] -= estimated
             self._charge_stage(stage, -estimated)
@@ -223,12 +239,16 @@ class TokenBudget:
 
     def charge_usage(self, tier: str, *, input_tokens: int, output_tokens: int,
                      stage: str | None = None, prompt_key: str | None = None) -> None:
-        self.used["input"] += max(0, int(input_tokens))
-        self.used["output"] += max(0, int(output_tokens))
+        input_tokens = max(0, int(input_tokens))
+        output_tokens = max(0, int(output_tokens))
+        self.used["input"] += input_tokens
+        self.used["output"] += output_tokens
+        self.tier_used[tier]["input"] += input_tokens
+        self.tier_used[tier]["output"] += output_tokens
         if tier == "smart":
-            self.used["smart_input"] += max(0, int(input_tokens))
-        self._charge_stage(stage, max(0, int(input_tokens)))
-        self._charge_prompt(self._pool_key(stage, prompt_key), max(0, int(input_tokens)))
+            self.used["smart_input"] += input_tokens
+        self._charge_stage(stage, input_tokens)
+        self._charge_prompt(self._pool_key(stage, prompt_key), input_tokens)
 
     def _charge_stage(self, stage: str | None, tokens: int) -> None:
         if stage:
@@ -403,6 +423,7 @@ def _openai_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
         endpoint.base_url.rstrip("/") + "/chat/completions", body,
         headers=headers, timeout=endpoint.timeout_s,
     )
+    usage = response.get("usage") or {}
     choices = response.get("choices") or []
     message = choices[0].get("message") or {} if choices else {}
     if message.get("tool_calls"):
@@ -411,12 +432,20 @@ def _openai_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
         try:
             arguments = json.loads(function.get("arguments") or "{}")
         except (TypeError, ValueError) as exc:
-            raise StructuredOutputError("invalid tool arguments") from exc
-        return arguments, response.get("usage") or {}
+            error = StructuredOutputError("invalid tool arguments")
+            error.usage = usage
+            raise error from exc
+        return arguments, usage
     content = message.get("content")
     if isinstance(content, str):
-        return _extract_json(content), response.get("usage") or {}
-    raise StructuredOutputError("LLM response contains no structured output")
+        try:
+            return _extract_json(content), usage
+        except (StructuredOutputError, ValueError) as exc:
+            exc.usage = usage
+            raise
+    error = StructuredOutputError("LLM response contains no structured output")
+    error.usage = usage
+    raise error
 
 
 def _anthropic_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
@@ -452,12 +481,19 @@ def _anthropic_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
             "x-api-key": endpoint.key, "anthropic-version": llm_provider.ANTHROPIC_VERSION,
         }, timeout=endpoint.timeout_s,
     )
+    usage = response.get("usage") or {}
     for block in response.get("content") or []:
         if block.get("type") == "tool_use":
-            return block.get("input") or {}, response.get("usage") or {}
+            return block.get("input") or {}, usage
         if block.get("type") == "text":
-            return _extract_json(block.get("text") or ""), response.get("usage") or {}
-    raise StructuredOutputError("LLM response contains no structured output")
+            try:
+                return _extract_json(block.get("text") or ""), usage
+            except (StructuredOutputError, ValueError) as exc:
+                exc.usage = usage
+                raise
+    error = StructuredOutputError("LLM response contains no structured output")
+    error.usage = usage
+    raise error
 
 
 def _converse_messages(messages: list[dict]) -> list[dict]:
@@ -559,12 +595,19 @@ def _bedrock_request(endpoint: Endpoint, request: dict) -> tuple[str, dict]:
         raise llm_provider.LLMProviderError(
             f"Bedrock {type(exc).__name__}", reason=_botocore_reason(exc)
         ) from None
+    usage = response.get("usage") or {}
     for item in response.get("output", {}).get("message", {}).get("content") or []:
         if item.get("toolUse"):
-            return item["toolUse"].get("input") or {}, response.get("usage") or {}
+            return item["toolUse"].get("input") or {}, usage
         if item.get("text"):
-            return _extract_json(item["text"]), response.get("usage") or {}
-    raise StructuredOutputError("LLM response contains no structured output")
+            try:
+                return _extract_json(item["text"]), usage
+            except (StructuredOutputError, ValueError) as exc:
+                exc.usage = usage
+                raise
+    error = StructuredOutputError("LLM response contains no structured output")
+    error.usage = usage
+    raise error
 
 
 def _message_chars(messages: list[dict]) -> int:
@@ -605,6 +648,11 @@ class StructuredLLM:
         self.current_rung = "tool_auto" if self.endpoint.reasoning else "tool_forced"
         self.send_temperature = True
         self.temperature_dropped = False
+        self.last_usage = {}
+        self.last_input_tokens = 0
+        self.last_output_tokens = 0
+        self.last_requested_max_output = None
+        self._last_usage = {}
 
     def call(self, model_cls, *, system: str, user: str, max_output_tokens: int | None = None,
              stage: str | None = None, prompt_key: str | None = None, reservation: int | None = None):
@@ -612,6 +660,11 @@ class StructuredLLM:
         name = model_cls.__name__
         self._last_stage = stage
         self._last_prompt_key = prompt_key
+        self.last_usage = {}
+        self.last_input_tokens = 0
+        self.last_output_tokens = 0
+        self.last_requested_max_output = max_output_tokens or self.endpoint.max_tokens
+        self._last_usage = {}
         self._reservation = reservation
         if self.endpoint.structured_mode != "auto":
             self.current_rung = self.endpoint.structured_mode
@@ -652,12 +705,14 @@ class StructuredLLM:
                         "\nReply with one JSON object that matches this schema: " + json.dumps(schema)
                     )
             first_attempt = False
+            requested_max_output = max_output_tokens or self.endpoint.max_tokens
+            self.last_requested_max_output = requested_max_output
             if not self.endpoint.reasoning:
                 if self.send_temperature and self.endpoint.temperature is not None:
                     request["temperature"] = self.endpoint.temperature
-                request["max_tokens"] = max_output_tokens or self.endpoint.max_tokens
+                request["max_tokens"] = requested_max_output
             else:
-                request["max_completion_tokens"] = max_output_tokens or self.endpoint.max_tokens
+                request["max_completion_tokens"] = requested_max_output
             prompt_chars = _message_chars(messages)
             if self._reservation_active:
                 self.budget.resize(
@@ -665,7 +720,7 @@ class StructuredLLM:
                 )
             if not self.budget.allow(
                 prompt_chars, stage=stage, prompt_key=prompt_key,
-                reservation=self._reservation,
+                reservation=self._reservation, max_output_tokens=requested_max_output,
             ):
                 if self._reservation_active:
                     self.budget.release(self._reservation, success=False)
@@ -674,19 +729,32 @@ class StructuredLLM:
             try:
                 self._last_usage = {}
                 raw = self.sender(self.endpoint, rung, request, schema) if self.sender else self._send(request)
+                self._record_usage()
                 parsed = model_cls.model_validate(raw)
                 self._charge_usage(raw)
                 self._reservation_active = False
                 return parsed, raw
             except Exception as exc:
+                if getattr(exc, "usage", None):
+                    self._last_usage = exc.usage
+                self._record_usage()
                 if self._reservation_active and self._reservation in self.budget.reserved:
-                    self.budget.release(self._reservation, success=False)
+                    if self.last_usage:
+                        self.budget.release(
+                            self._reservation,
+                            input_tokens=self.last_input_tokens,
+                            output_tokens=self.last_output_tokens,
+                            success=True,
+                        )
+                    else:
+                        self.budget.release(self._reservation, success=False)
                     self._reservation_active = False
                 if (
                     self.send_temperature and "temperature" in request
                     and isinstance(exc, ProviderError)
                     and exc.reason == "llm-config" and "temperature" in exc.params
                 ):
+                    self.budget.retries += 1
                     self.send_temperature = False
                     self.temperature_dropped = True
                     self._reservation = self.budget.reserve(
@@ -703,6 +771,7 @@ class StructuredLLM:
                 }:
                     raise
                 if isinstance(exc, ValidationError) and validation_attempts < 1:
+                    self.budget.retries += 1
                     validation_attempts += 1
                     messages[-1]["content"] += "\nYour previous reply was invalid: " + _validation_detail(exc)
                     self._reservation = self.budget.reserve(
@@ -720,6 +789,7 @@ class StructuredLLM:
                     if self.endpoint.provider != "openai":
                         rungs = [rung for rung in rungs if rung != "json_schema"]
                     if rung in rungs and rungs.index(rung) + 1 < len(rungs):
+                        self.budget.retries += 1
                         self.current_rung = rungs[rungs.index(rung) + 1]
                         self._reservation = self.budget.reserve(
                             self.tier,
@@ -748,6 +818,18 @@ class StructuredLLM:
         if delay > 0:
             time.sleep(delay)
         return raw
+
+    def _record_usage(self) -> None:
+        usage = getattr(self, "_last_usage", {}) or {}
+        self.last_usage = dict(usage)
+        self.last_input_tokens = int(
+            usage.get("prompt_tokens") or usage.get("input_tokens")
+            or usage.get("inputTokens") or 0
+        )
+        self.last_output_tokens = int(
+            usage.get("completion_tokens") or usage.get("output_tokens")
+            or usage.get("outputTokens") or 0
+        )
 
     def _charge_usage(self, raw: dict) -> None:
         usage = getattr(self, "_last_usage", {}) or {}

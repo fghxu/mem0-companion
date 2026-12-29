@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 
 PREAMBLE = (
     "You are one step of Mem0 Dream, an offline process that keeps a developer's "
@@ -122,7 +122,10 @@ Hard rules:
    (error:, exception, traceback, exit code 1-9, not found, failed).
 4. how_verified.kind="user_asserted" only for a parent with verbatim=true.
 5. If no slice proves success, set confidence below 0.3.
-6. domain_category is workflows or problems_and_fixes.""",
+6. domain_category is workflows or problems_and_fixes.
+7. The complete rendered procedure (title, trigger, numbered steps, traps and
+   verified line) must be between 15 and 1600 characters. Keep steps concise;
+   do not exceed 1600 characters.""",
     "7A.categories": """Task: give each memory exactly one primary category. Return a CategoryBatch with one
 assignment per input memory_id.
 Categories:

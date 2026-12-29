@@ -19,6 +19,9 @@ from typing import Any, Iterable
 from mem0_adapter import federation, payload_ops
 
 
+CLUSTER_CACHE_KEY_VERSION = "2"
+
+
 @dataclass
 class Snapshot:
     points: dict[str, dict] = field(default_factory=dict)
@@ -48,6 +51,8 @@ class Snapshot:
     clean_clusters: list[list[str]] = field(default_factory=list)
     deferred_clusters: list[list[str]] = field(default_factory=list)
     evaluated_clusters: list[list[str]] = field(default_factory=list)
+    cached_cluster_count: int = 0
+    memo_cache: dict[str, list[dict]] = field(default_factory=dict)
 
     @property
     def active_managed_count(self) -> int:
@@ -93,6 +98,7 @@ class Snapshot:
             "clean_clusters": self.clean_clusters,
             "deferred_clusters": self.deferred_clusters,
             "evaluated_clusters": self.evaluated_clusters,
+            "cached_cluster_count": self.cached_cluster_count,
             "deferred_min_at": self.deferred_min_at,
             "watermark_at": self.watermark_at,
         }
@@ -410,11 +416,58 @@ def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None,
             yield i, j
 
 
+def cluster_member_descriptor(snapshot: Snapshot, memory_id: str) -> dict:
+    point = snapshot.points[memory_id]
+    payload = point.get("payload") or point
+    metadata = payload.get("metadata") or {}
+    state = snapshot.states.get(memory_id) or {}
+    artifact = snapshot.artifacts.get(memory_id) or {}
+    provenance = snapshot.provenance.get(memory_id) or {}
+
+    def values(*sources, key):
+        for source in sources:
+            value = source.get(key)
+            if value is not None:
+                return value
+        return None
+
+    def string_list(value):
+        if isinstance(value, str):
+            value = [value]
+        return sorted(str(item) for item in (value or []) if str(item))
+
+    return {
+        "memory_id": memory_id,
+        "hash": payload.get("hash") or "",
+        "dream_state": values(payload, artifact, state, metadata, key="dream_state") or "active",
+        "encounter_count": values(payload, artifact, state, metadata, key="encounter_count") or 1,
+        "categories": string_list(values(payload, metadata, state, key="categories")),
+        "epistemic_status": values(payload, state, artifact, metadata, key="epistemic_status") or "",
+        "tags": string_list(values(payload, metadata, state, key="tags")),
+        "project_id": values(payload, metadata, state, key="project_id") or "",
+        "origin": values(payload, metadata, state, key="origin") or "",
+        "verbatim": bool(
+            payload.get("verbatim") or metadata.get("verbatim")
+            or payload.get("memory_source") == "memory_add"
+            or metadata.get("memory_source") == "memory_add"
+        ),
+        "session_id": provenance.get("session_id") or payload.get("session_id") or metadata.get("session_id") or "",
+    }
+
+
+def _effective_models(cfg) -> tuple[str, str]:
+    fast = str((getattr(cfg, "llm", {}) or {}).get("model") or "")
+    smart_section = getattr(cfg, "llm_smart", {}) or {}
+    smart = str(smart_section.get("model") or fast)
+    return fast, smart
+
+
 def cluster_key(cfg, *, pipeline_version: str, prompt_version: str,
                 fast_model: str, smart_model: str, members: list[dict]) -> str:
     """SHA-256 cache key required by DRM-8.15."""
     dream = getattr(cfg, "dream", {}) or {}
     material = {
+        "cache_key_version": CLUSTER_CACHE_KEY_VERSION,
         "pipeline_version": pipeline_version,
         "prompt_version": prompt_version,
         "fast_model": fast_model,
@@ -423,15 +476,129 @@ def cluster_key(cfg, *, pipeline_version: str, prompt_version: str,
         "tight_cosine_threshold": dream.get("tight_cosine_threshold"),
         "theme_cosine_threshold": dream.get("theme_cosine_threshold"),
         "members": sorted(
-            f"{member.get('memory_id')}:{member.get('hash')}:"
-            f"{member.get('dream_state')}:{member.get('encounter_count')}"
-            for member in members
+            [
+                {
+                    "memory_id": str(member.get("memory_id") or ""),
+                    "hash": member.get("hash") or "",
+                    "dream_state": member.get("dream_state") or "active",
+                    "encounter_count": member.get("encounter_count") or 1,
+                    "categories": sorted(member.get("categories") or []),
+                    "epistemic_status": member.get("epistemic_status") or "",
+                    "tags": sorted(member.get("tags") or []),
+                    "project_id": member.get("project_id") or "",
+                    "origin": member.get("origin") or "",
+                    "verbatim": bool(member.get("verbatim")),
+                    "session_id": member.get("session_id") or "",
+                }
+                for member in members
+            ],
+            key=lambda member: json.dumps(member, sort_keys=True, separators=(",", ":"), default=str),
         ),
     }
     return hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, started_at=None) -> list[list[str]]:
+def _cluster_key_for(snapshot: Snapshot, cfg, cluster: list[str]) -> str:
+    from mem0_adapter.dream import DREAM_PIPELINE_VERSION, prompts
+
+    fast_model, smart_model = _effective_models(cfg)
+    return cluster_key(
+        cfg, pipeline_version=DREAM_PIPELINE_VERSION, prompt_version=prompts.PROMPT_VERSION,
+        fast_model=fast_model, smart_model=smart_model,
+        members=[cluster_member_descriptor(snapshot, memory_id) for memory_id in cluster],
+    )
+
+
+def cluster_estimated_tokens(snapshot: Snapshot, cluster: list[str]) -> int:
+    record_chars = 0
+    for memory_id in cluster:
+        point = snapshot.points[memory_id]
+        payload = point.get("payload") or point
+        text = str(payload.get("data") or payload.get("memory") or payload.get("text") or "")
+        record_chars += len(text) + 350
+    return (record_chars + 2000) // 4
+
+
+def _split_large_component(snapshot: Snapshot, component: list[str], max_size: int, tight: float,
+                           on_timeout=None) -> list[list[str]]:
+    if len(component) <= max_size:
+        return [sorted(component)] if len(component) >= 2 else []
+    if max_size < 2:
+        return []
+    remaining = set(component)
+    result = []
+    while len(remaining) >= 2:
+        if on_timeout is not None:
+            on_timeout()
+        degrees = {}
+        for memory_id in remaining:
+            degrees[memory_id] = sum(
+                other != memory_id and _cosine(
+                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, memory_id),
+                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, other),
+                ) >= tight
+                for other in remaining
+            )
+        seed = min(remaining, key=lambda value: (-degrees[value], value))
+        neighbors = sorted(
+            (value for value in remaining if value != seed),
+            key=lambda value: (
+                -_cosine(
+                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, seed),
+                    _exact_vector(snapshot.vectors, snapshot.exact_vectors, value),
+                ),
+                value,
+            ),
+        )
+        chosen = neighbors[:max_size - 1]
+        if not chosen:
+            break
+        cluster = sorted([seed, *chosen])
+        result.append(cluster)
+        remaining.difference_update(cluster)
+    return result
+
+
+def _split_oversized_cluster(snapshot: Snapshot, cluster: list[str], max_tokens: int,
+                             on_timeout=None) -> list[list[str]]:
+    if on_timeout is not None:
+        on_timeout()
+    if len(cluster) < 2:
+        if cluster and cluster_estimated_tokens(snapshot, cluster) > max_tokens:
+            return [cluster]
+        return []
+    if cluster_estimated_tokens(snapshot, cluster) <= max_tokens:
+        return [cluster]
+    vectors = [
+        _exact_vector(snapshot.vectors, snapshot.exact_vectors, memory_id)
+        for memory_id in cluster
+    ]
+    dimensions = min((len(vector) for vector in vectors), default=0)
+    if not dimensions:
+        midpoint = (len(cluster) + 1) // 2
+        return [
+            *(_split_oversized_cluster(snapshot, cluster[:midpoint], max_tokens, on_timeout)),
+            *(_split_oversized_cluster(snapshot, cluster[midpoint:], max_tokens, on_timeout)),
+        ]
+    centroid = [sum(vector[index] for vector in vectors) / len(vectors) for index in range(dimensions)]
+    ordered = sorted(
+        cluster,
+        key=lambda memory_id: (
+            -_cosine(
+                _exact_vector(snapshot.vectors, snapshot.exact_vectors, memory_id), centroid,
+            ),
+            memory_id,
+        ),
+    )
+    midpoint = (len(ordered) + 1) // 2
+    return [
+        *_split_oversized_cluster(snapshot, ordered[:midpoint], max_tokens, on_timeout),
+        *_split_oversized_cluster(snapshot, ordered[midpoint:], max_tokens, on_timeout),
+    ]
+
+
+def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, started_at=None,
+             cached_keys: set[str] | None = None) -> list[list[str]]:
     dream = getattr(cfg, "dream", {}) or {}
     tight = float(dream.get("tight_cosine_threshold", 0.88))
     theme = float(dream.get("theme_cosine_threshold", 0.80))
@@ -453,12 +620,6 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
 
         runctl._write_log(cfg, "dream_numpy_missing")
 
-    encounters_by_memory = getattr(snapshot, "encounters_by_memory", None)
-    if encounters_by_memory is None:
-        encounters_by_memory = {}
-        for row in snapshot.encounters:
-            encounters_by_memory.setdefault(str(row.get("memory_id") or ""), []).append(row)
-        snapshot.encounters_by_memory = encounters_by_memory
     if limit_clusters is not None:
         if isinstance(limit_clusters, bool) or not isinstance(limit_clusters, int) or limit_clusters < 1:
             raise ValueError("limit_clusters must be a positive integer")
@@ -489,85 +650,89 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
         if left_root != right_root:
             parent[right_root] = left_root
 
+    tight_pairs = set()
+    lower_bound = min(tight, max(0.0, theme - 0.05), theme)
     for i, j in _edges(
-        snapshot.vectors, eligible, tight,
-        on_numpy_missing=numpy_missing, on_timeout=check_timeout,
-        exact_vectors=snapshot.exact_vectors,
-    ):
-        union(eligible[i], eligible[j])
-    groups: dict[str, list[str]] = {}
-    for memory_id in eligible:
-        groups.setdefault(find(memory_id), []).append(memory_id)
-    clusters = [sorted(group) for group in groups.values() if len(group) >= 2]
-    for i, j in _edges(
-        snapshot.vectors, eligible, min(theme - 0.05, tight),
+        snapshot.vectors, eligible, lower_bound,
         on_numpy_missing=numpy_missing, on_timeout=check_timeout,
         exact_vectors=snapshot.exact_vectors,
     ):
         left, right = eligible[i], eligible[j]
-        if find(left) == find(right):
+        similarity = _cosine(
+            _exact_vector(snapshot.vectors, snapshot.exact_vectors, left),
+            _exact_vector(snapshot.vectors, snapshot.exact_vectors, right),
+        )
+        if similarity >= tight:
+            union(left, right)
+            tight_pairs.add((left, right))
+            continue
+        if similarity >= theme:
+            union(left, right)
             continue
         left_payload = snapshot.points[left].get("payload") or snapshot.points[left]
         right_payload = snapshot.points[right].get("payload") or snapshot.points[right]
         same_project = (
-            left_payload.get("project_id") and left_payload.get("project_id") == right_payload.get("project_id")
+            left_payload.get("project_id")
+            and left_payload.get("project_id") == right_payload.get("project_id")
             and left_payload.get("categories") == right_payload.get("categories")
         )
-        if _cosine(
-            _exact_vector(snapshot.vectors, snapshot.exact_vectors, left),
-            _exact_vector(snapshot.vectors, snapshot.exact_vectors, right),
-        ) >= theme - (0.05 if same_project else 0):
-            left_session = str((snapshot.provenance.get(left) or {}).get("session_id") or "")
-            right_session = str((snapshot.provenance.get(right) or {}).get("session_id") or "")
-            if left_session != right_session:
-                clusters.append(sorted([left, right]))
-    clusters.sort(key=lambda group: max(
-        str((snapshot.provenance.get(memory_id) or {}).get("updated_at") or "")
+        if same_project and similarity >= theme - 0.05:
+            union(left, right)
+    groups: dict[str, list[str]] = {}
+    for memory_id in eligible:
+        groups.setdefault(find(memory_id), []).append(memory_id)
+    tight_roots = {find(left) for left, _ in tight_pairs}
+    max_size = int(dream.get("max_cluster_size", 20))
+    max_tokens = int(dream.get("max_cluster_prompt_tokens", 8000))
+    components = []
+    for root, members in groups.items():
+        sessions = {
+            str((snapshot.provenance.get(memory_id) or {}).get("session_id") or "")
+            for memory_id in members
+        }
+        sessions.discard("")
+        if len(members) < 2 or (root not in tight_roots and len(sessions) < 2):
+            continue
+        for cluster in _split_large_component(snapshot, members, max_size, tight, check_timeout):
+            components.extend(_split_oversized_cluster(snapshot, cluster, max_tokens, check_timeout))
+    components = [sorted(cluster) for cluster in components if cluster]
+    components.sort(key=lambda group: tuple(sorted(group)))
+    components.sort(key=lambda group: max(
+        str((snapshot.provenance.get(memory_id) or {}).get("updated_at")
+            or (snapshot.provenance.get(memory_id) or {}).get("created_at") or "")
         for memory_id in group
     ), reverse=True)
-    selected = clusters[:max_clusters]
-    deferred = clusters[max_clusters:]
-    selected_ids = {memory_id for cluster in selected for memory_id in cluster}
-    for cluster in deferred:
-        for memory_id in cluster:
-            if memory_id in selected_ids:
-                continue
-            timestamps = [
-                (snapshot.provenance.get(memory_id) or {}).get("created_at"),
-                (snapshot.provenance.get(memory_id) or {}).get("updated_at"),
-                (snapshot.states.get(memory_id) or {}).get("updated_at"),
-                *(row.get("seen_at") for row in encounters_by_memory.get(memory_id, [])),
-            ]
-            seed_at = min((value for value in timestamps if value), default=None)
-            if seed_at:
-                snapshot.deferred_min_at = min(snapshot.deferred_min_at or seed_at, seed_at)
+    cached_keys = cached_keys or set()
+    selected = []
+    deferred = []
+    clean = []
+    cached_count = 0
+    for cluster in components:
+        key = _cluster_key_for(snapshot, cfg, cluster)
+        snapshot.cluster_keys[tuple(cluster)] = key
+        if key in cached_keys:
+            cached_count += 1
+            if len(clean) < max_clusters:
+                clean.append(cluster)
+            continue
+        if len(selected) < max_clusters:
+            selected.append(cluster)
+        else:
+            deferred.append(cluster)
+    snapshot.clusters = selected
     snapshot.deferred_clusters = deferred
-    if deferred:
-        deferred_ids = {
-            memory_id for cluster in deferred for memory_id in cluster
-        } - selected_ids
-        snapshot.verification_queue = [
-            memory_id for memory_id in snapshot.verification_queue
-            if memory_id not in deferred_ids
-        ]
+    snapshot.clean_clusters = clean
+    snapshot.cached_cluster_count = cached_count
+    snapshot.evaluated_clusters = list(selected)
     return selected
 
 
 def _point_for_cache(snapshot: Snapshot, memory_id: str) -> dict:
-    point = snapshot.points[memory_id]
-    payload = point.get("payload") or point
-    state = snapshot.states.get(memory_id) or {}
-    artifact = snapshot.artifacts.get(memory_id) or {}
-    return {
-        "memory_id": memory_id,
-        "hash": payload.get("hash"),
-        "dream_state": payload.get("dream_state") or artifact.get("dream_state") or state.get("dream_state") or "active",
-        "encounter_count": payload.get("encounter_count") or artifact.get("encounter_count") or state.get("encounter_count") or 1,
-    }
+    return cluster_member_descriptor(snapshot, memory_id)
 
 
 def collect(
-    cfg, *, qdrant=None, led=None, registries: Iterable | None = None,
+    cfg, *, qdrant=None, led=None, registries: Iterable | None = None, no_llm: bool = False,
     run_started_at: str | None = None, with_vector: bool = True,
     plan_cache: bool = False, limit_clusters: int | None = None, started_at=None,
 ) -> Snapshot:
@@ -677,31 +842,48 @@ def collect(
         )
         snapshot.scanned_count = len(snapshot.points)
         snapshot.sessions = sessions
-        candidates: list[tuple[str, str]] = []
+        candidates_by_id: dict[str, str] = {}
+        state_needs_verify: dict[str, bool] = {}
         for memory_id, point in snapshot.points.items():
             if point["classification"] != "atomic":
                 continue
             provenance = provenance_by_id.get(memory_id) or {}
             state = states_by_id.get(memory_id)
-            timestamps = [
-                provenance.get("created_at"), provenance.get("updated_at"),
-                (state or {}).get("updated_at"),
-                *(row.get("seen_at") for row in snapshot.encounters_by_memory.get(memory_id, [])),
+            payload_hash = (point.get("payload") or {}).get("hash")
+            state_needs = (
+                state is None or not state.get("epistemic_status")
+                or state.get("last_dreamed_hash") != payload_hash
+            )
+            state_needs_verify[memory_id] = state_needs
+            provenance_times = [
+                value for value in (provenance.get("created_at"), provenance.get("updated_at")) if value
             ]
-            seed_at = max((value for value in timestamps if value), default=None)
-            if memory_id in snapshot.in_flight_ids and seed_at:
-                snapshot.deferred_min_at = min(snapshot.deferred_min_at or seed_at, seed_at)
+            provenance_at = max(provenance_times, default=None)
+            candidate_at = provenance_at or (state or {}).get("updated_at") or run_started_at
+            if memory_id in snapshot.in_flight_ids:
+                deferred_at = provenance_at or (state or {}).get("updated_at")
+                if deferred_at:
+                    snapshot.deferred_min_at = min(snapshot.deferred_min_at or deferred_at, deferred_at)
                 continue
-            if seed_at and (not watermark or seed_at >= watermark):
-                candidates.append((seed_at, memory_id))
-            if state is None or not state.get("epistemic_status") or state.get("last_dreamed_hash") != (point.get("payload") or {}).get("hash"):
-                candidates.append((provenance.get("created_at") or run_started_at, memory_id))
+            if state_needs or (
+                provenance_at and (not watermark or provenance_at >= watermark)
+            ):
+                previous = candidates_by_id.get(memory_id)
+                if previous is None or candidate_at > previous:
+                    candidates_by_id[memory_id] = candidate_at
         for session in sessions:
             session_at = session.get("updated_at") or session.get("session_updated_at")
             if session_at and (not watermark or session_at >= watermark):
                 for memory_id in session.get("memory_ids") or []:
-                    if memory_id in snapshot.points and str(memory_id) not in snapshot.in_flight_ids:
-                        candidates.append((session_at, str(memory_id)))
+                    memory_id = str(memory_id)
+                    if (
+                        memory_id in state_needs_verify and state_needs_verify[memory_id]
+                        and memory_id not in snapshot.in_flight_ids
+                    ):
+                        candidate_at = candidates_by_id.get(memory_id) or run_started_at
+                        previous = candidates_by_id.get(memory_id)
+                        if previous is None or candidate_at > previous:
+                            candidates_by_id[memory_id] = candidate_at
         for artifact in artifacts:
             if artifact.get("stale"):
                 memory_id = str(artifact["memory_id"])
@@ -722,7 +904,9 @@ def collect(
                 continue
             snapshot.recall_queue.append(retrieval)
         limit = int((getattr(cfg, "dream", {}) or {}).get("max_verifications_per_run", 40))
-        candidates = list(dict.fromkeys(candidates))
+        candidates = [
+            (timestamp, memory_id) for memory_id, timestamp in candidates_by_id.items()
+        ]
         candidates.sort(key=lambda item: (item[0] or "", item[1]), reverse=True)
         snapshot.verification_queue = list(dict.fromkeys(
             memory_id for _, memory_id in candidates[:limit]
@@ -731,20 +915,6 @@ def collect(
             for deferred_at, _ in candidates[limit:]:
                 if deferred_at:
                     snapshot.deferred_min_at = min(snapshot.deferred_min_at or deferred_at, deferred_at)
-        snapshot.clusters = _cluster(
-            snapshot, cfg, limit_clusters=limit_clusters, started_at=started_at,
-        )
-        selected_ids = {
-            memory_id for cluster in snapshot.clusters for memory_id in cluster
-        }
-        deferred_ids = {
-            memory_id for cluster in snapshot.deferred_clusters for memory_id in cluster
-        } - selected_ids
-        if deferred_ids:
-            snapshot.verification_queue = [
-                memory_id for memory_id in snapshot.verification_queue
-                if memory_id not in deferred_ids
-            ]
         cache_rows = _rows(led.con.execute(
             "SELECT cluster_key,status FROM dream_cluster_cache WHERE user_id=?", (led.user_id,)
         ))
@@ -764,22 +934,36 @@ def collect(
                         snapshot.cluster_cache.setdefault(str(key), str(status))
                 except (TypeError, ValueError, json.JSONDecodeError):
                     pass
-        for cluster in [*snapshot.clusters, *snapshot.deferred_clusters]:
-            members = [_point_for_cache(snapshot, memory_id) for memory_id in cluster]
-            key = cluster_key(
-                cfg, pipeline_version="3.0.0", prompt_version="1",
-                fast_model=str((getattr(cfg, "llm", {}) or {}).get("model") or ""),
-                smart_model=str((getattr(cfg, "llm_smart", {}) or {}).get("model") or ""),
-                members=members,
-            )
-            snapshot.cluster_keys[tuple(cluster)] = key
-            if cluster in snapshot.clusters and snapshot.cluster_cache.get(key) == "CLEAN":
-                snapshot.clean_clusters.append(cluster)
-        snapshot.clusters = [cluster for cluster in snapshot.clusters if cluster not in snapshot.clean_clusters]
-        snapshot.evaluated_clusters = [
-            cluster for cluster in snapshot.clusters + snapshot.clean_clusters
-            if cluster not in snapshot.deferred_clusters
-        ]
+        snapshot.clusters = _cluster(
+            snapshot, cfg, limit_clusters=limit_clusters, started_at=started_at,
+            cached_keys=set() if no_llm else set(snapshot.cluster_cache),
+        )
+        if snapshot.clusters:
+            placeholders = ",".join("?" for _ in snapshot.clusters)
+            keys = [snapshot.cluster_keys[tuple(cluster)] for cluster in snapshot.clusters]
+            memo_rows = _rows(led.con.execute(
+                "SELECT cluster_key,memo_index,memo_id,kind,theme,statement,project_id,"
+                "supporting_ids_json,confidence,raw_json FROM dream_cluster_memos "
+                f"WHERE user_id=? AND cluster_key IN ({placeholders}) ORDER BY cluster_key,memo_index",
+                (led.user_id, *keys),
+            )) if hasattr(led.con, "execute") and _table_columns(led.con, "dream_cluster_memos") else []
+            for row in memo_rows:
+                try:
+                    parents = json.loads(row["supporting_ids_json"] or "[]")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    parents = []
+                snapshot.memo_cache.setdefault(row["cluster_key"], []).append({
+                    "proposal_id": row["memo_id"],
+                    "parents": parents,
+                    "text": row["statement"],
+                    "memo_kind": row["kind"],
+                    "theme": row["theme"] or "",
+                    "project_id": row["project_id"],
+                    "confidence": row["confidence"],
+                    "cluster_key": row["cluster_key"],
+                    "fresh": False,
+                    "cached": True,
+                })
         return snapshot
     finally:
         if own_ledger:

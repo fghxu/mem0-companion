@@ -374,7 +374,7 @@ def _llm_key_source(cfg) -> str:
 
 LEDGER_TABLES = (
     "memory_state", "memory_encounters", "memory_edges", "dream_counters",
-    "dream_runs", "dream_checkpoints", "dream_cluster_cache", "dream_artifacts",
+    "dream_runs", "dream_checkpoints", "dream_cluster_cache", "dream_cluster_memos", "dream_artifacts",
     "dream_lineage", "dream_proposals", "dream_journal", "dream_open_questions",
     "dream_topic_pages",
 )

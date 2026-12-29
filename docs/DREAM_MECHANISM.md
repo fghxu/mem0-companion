@@ -151,7 +151,7 @@ The steps are:
 7. Run `committer.reconcile_runs` before Stage 1. This recovers stale `COMMITTING` runs (heartbeat older than 300 seconds) and marks abandoned `RUNNING` runs `FAILED` with `error_detail="killed-or-crashed"`.
 8. Insert the current run row with status `RUNNING`; start `Heartbeat`, which updates `dream_runs.heartbeat_at` every 15 seconds on its own short-lived SQLite connection.
 9. Call `collector.collect` to build a read-only Stage 1 snapshot, then `runtime.execute` to generate and validate proposals.
-10. Store all proposals in `dream_proposals`.
+10. Store all proposals in `dream_proposals`. In apply mode, also persist fresh Stage 4 memos to `dream_cluster_memos`, including on `PARTIAL` runs.
 11. If plan mode (without `--orient-only`): finish as `PLANNED` and return proposals/operations without commit or Qdrant writes. No cache is persisted and no checkpoint is advanced.
 12. If apply: recheck quiescence immediately before commit. If busy, finish `DEFERRED_BUSY` without writing operations. Otherwise call `committer.commit_operations` for non-empty operations.
 13. If there are no operations, finish `COMPLETED` or `PARTIAL` based on runtime `partial`; a `COMPLETED` no-operation run advances `dream_checkpoints` and resets `dream_counters.adds_since_last_run`.
@@ -198,7 +198,8 @@ The shared ledger is opened from `<shared_dir>/memory-ledger.db`. `collector._le
 | `memory_encounters` for `user_id`, newest 1000 by `seen_at` | Counted encounter aggregation and origin evidence. |
 | `dream_checkpoints` for `user_id` | Watermark (`watermark_at`) and `last_completed_at`. |
 | `dream_runs` (plan mode only) | Latest `mode='plan'`, `status='PLANNED'` summary is read for cache hints; this is a read of bookkeeping, not a write to `dream_cluster_cache`. |
-| `dream_cluster_cache` for `user_id` | `CLEAN` cluster keys to skip. |
+| `dream_cluster_cache` for `user_id` | `CLEAN` and `PROCESSED` cluster keys to skip before selection. |
+| `dream_cluster_memos` for selected cluster keys | Cached Stage 4 memos loaded in `memo_index` order with `fresh=False`. |
 
 Dream also reads `dream_counters.adds_since_last_run` in the capture hook and `dream_runs` / `dream_proposals` / `dream_journal` in status, inspect, rollback, and recovery commands.
 
@@ -275,12 +276,12 @@ Before stage logic runs, the collector and runtime apply these filters:
 
 ### 4.2 Verification queue
 
-For every `atomic` point, the collector computes a seed timestamp from the latest of provenance `created_at`/`updated_at`, `memory_state.updated_at`, and encounter `seen_at` values. It adds a verification candidate when:
+For every `atomic` point, the collector uses provenance `created_at`/`updated_at` as the candidate timestamp, falling back to `memory_state.updated_at` and then `run_started_at`. `memory_state.updated_at` and `memory_encounters.seen_at` do not independently create verification candidates. A candidate is added when:
 
-- the seed timestamp is at or after the watermark, or
-- the memory has no state or no epistemic status or its `last_dreamed_hash` differs from the Qdrant payload `hash`.
+- the memory has no state, has no `epistemic_status`, or has `memory_state.last_dreamed_hash` different from the Qdrant payload `hash`; or
+- provenance `created_at`/`updated_at` is at or after the watermark.
 
-Session rows updated at or after the watermark add their non-in-flight memory IDs. Candidates are de-duplicated, sorted newest first, and capped at `dream.max_verifications_per_run` (default 40). Any excess keeps `deferred_min_at` back at the earliest deferred timestamp. Members of deferred clusters are removed from the verification queue.
+Session rows updated at or after the watermark add only member memories that satisfy the state/hash rule. An already verified memory with an unchanged payload hash is not re-added merely because its session row changed. Candidates are de-duplicated, sorted newest first, and capped at `dream.max_verifications_per_run` (default 40). Any excess keeps `deferred_min_at` back at the earliest deferred timestamp. Members of deferred clusters remain eligible for the verification queue.
 
 ### 4.3 Recall queue and refresh queue
 
@@ -291,18 +292,19 @@ Session rows updated at or after the watermark add their non-in-flight memory ID
 
 `collector._cluster` builds clusters from eligible points: classification `atomic` or `dream`, not archived, not in-flight, and with a non-empty vector.
 
-1. **Tight edges** at `tight_cosine_threshold` (default 0.88) are unioned with a disjoint-set structure. Groups of at least two members become clusters.
-2. **Secondary edges** at `min(theme_cosine_threshold - 0.05, tight_cosine_threshold)` (default `min(0.75, 0.88) = 0.75`) connect points in different tight components when their exact cosine similarity is at least:
-   - `theme_cosine_threshold - 0.05` when both points share a non-empty `project_id` and have identical `categories`, or
-   - `theme_cosine_threshold` otherwise.
-   Such edges create two-member clusters only when the two points come from different sessions.
-3. Point pairs are screened with a normalized `float32` NumPy matrix; similarity values within `1e-4` of the threshold are rechecked against the exact vectors. If NumPy is unavailable, pure-Python cosine is used and `dream_numpy_missing` is logged once per Stage 1.
-4. Clusters are sorted by the newest provenance `updated_at` in the cluster, newest first.
-5. The first `dream.max_clusters_per_run` (default 25) clusters (further capped by `--limit-clusters`) are selected. Remaining clusters are recorded as `deferred_clusters`; their seed timestamps lower `deferred_min_at` and their members are removed from the verification queue.
+1. **Tight edges** at `tight_cosine_threshold` (default 0.88) are unioned and mark their connected component as tight.
+2. **Theme edges** are unioned when cosine is at least `theme_cosine_threshold`, or when the points share a non-empty `project_id`, have identical `categories`, and have cosine at least `theme_cosine_threshold - 0.05`.
+3. A single union-find partition is built over eligible points. A component becomes a cluster only when it has at least two members and either contains a tight edge or spans at least two distinct non-empty session IDs. Separate two-member clusters are not emitted for each qualifying theme pair.
+4. Point pairs are screened with a normalized `float32` NumPy matrix; similarity values within `1e-4` of the threshold are rechecked against the exact vectors. If NumPy is unavailable, pure-Python cosine is used and `dream_numpy_missing` is logged once per Stage 1. The Stage 1 timeout remains active during edge building and splitting.
+5. Candidates are ordered by newest provenance `updated_at` (or `created_at`, then empty string), newest first, with the sorted member tuple as a deterministic tie-break.
+6. `dream.max_cluster_size` (default 20) bounds every emitted cluster. Oversized components are split greedily and deterministically without duplicating members; remaining singletons are dropped. `dream.max_cluster_prompt_tokens` (default 8000) bounds the estimate `(sum(len(memory_text) + 350 for members) + 2000) // 4`. Oversized multi-member clusters are recursively split into cosine-to-centroid halves until they fit; a single member that alone exceeds the cap is retained as a one-member split.
+7. Cache checks happen before selection. A candidate whose key has `CLEAN` or `PROCESSED` status in `dream_cluster_cache` is skipped and does not consume the selection budget. `snapshot.clusters` contains selected uncached clusters, `snapshot.deferred_clusters` contains uncached candidates beyond the limit, and `snapshot.clean_clusters` contains cached candidates encountered while filling the window (bounded by the selection limit). `snapshot.cached_cluster_count` counts all cached candidates skipped, including plan hints. `snapshot.cluster_keys` covers every candidate, while `snapshot.evaluated_clusters` equals the selected uncached clusters.
 
-Cluster cache keys are SHA-256 over `pipeline_version` (`3.0.0`), `prompt_version` (`1`), fast model name, smart model name, instructions SHA-256, tight/theme thresholds, and sorted member descriptors (`memory_id`, `hash`, `dream_state`, `encounter_count`). A selected cluster whose key is `CLEAN` in `dream_cluster_cache` is put in `clean_clusters` and removed from `snapshot.clusters`, so LLM triage/consolidation do not re-evaluate it.
+Cluster cache keys are SHA-256 over `cache_key_version` (`CLUSTER_CACHE_KEY_VERSION = "2"`), `pipeline_version` (`DREAM_PIPELINE_VERSION = "3.1.0"`), `prompt_version` (`PROMPT_VERSION = "2"`), effective fast and smart model names, instructions SHA-256, both cosine thresholds, and sorted member descriptors. Descriptors include `memory_id`, `hash`, `dream_state`, `encounter_count`, sorted `categories`, `epistemic_status`, sorted `tags`, `project_id`, `origin`, `verbatim`, and `session_id`. Old keys are treated as misses without destructive migration.
 
-Plan mode may read cache hints from the latest `PLANNED` run summary; plan mode does not write `dream_cluster_cache`. Apply mode does not consume plan-only hints. `--no-llm` runs do not persist cache statuses, and rolled-back runs delete their cache rows.
+Deferred clusters do not contribute to `deferred_min_at`, do not pin the checkpoint watermark, and do not remove verification candidates. In-flight atomic/retrieval seeds and verification candidates beyond the per-run cap still lower `deferred_min_at`; the checkpoint rule remains `min(run_started_at, deferred_min_at)`.
+
+Plan mode may read cache hints from the latest `PLANNED` run summary; plan mode does not write `dream_cluster_cache` or `dream_cluster_memos`. Apply mode does not consume plan-only hints. `--no-llm` runs do not persist cache statuses, and rolled-back runs delete their cache and memo rows.
 
 ### 4.5 Stage selection and execution order
 
@@ -442,7 +444,9 @@ The cluster cache key for triage uses the full cluster membership. Findings are 
 
 `_reflection` requires stage `4`. For each selected cluster with at least two active, non-ambiguous members from at least two distinct sessions, the smart tier receives prompt `4.reflect` and returns a `ReflectionBatch` (maximum 5 memos). Each memo has a kind (`pattern`, `preference`, `recurring_problem`, `trap`, `project_trajectory`), statement, supporting IDs, theme, and optional project ID. Supporting IDs must belong to the cluster.
 
-Memos are emitted as `MEMO` proposals with no operations. They are stored in `dream_proposals` and the run summary and kept in memory (`run.memos`) for Stages 5 and 6; they are **not** inserted into Qdrant or `dream_artifacts`.
+For an eligible selected cluster with rows in `snapshot.memo_cache`, `_reflection` reuses those cached memos, extends `run.memos`, increments `memo_cache_hits`, makes no LLM call, and adds no duplicate `MEMO` proposals. Cached rows have `fresh=False` and `cached=True`. Otherwise the smart tier creates memos marked `fresh=True`.
+
+Fresh `MEMO` proposals have no Qdrant or `dream_artifacts` operations. In apply mode, including `PARTIAL` runs, `runctl` persists them to `dream_cluster_memos` after `runtime.execute`; plan mode does not write this table. Rows are grouped by non-empty `cluster_key`, assigned `memo_index` in proposal order, and use deterministic memo IDs. Malformed or legacy proposals without a cluster key or text are skipped. Cached memos may remain in `run.memos` for Stage 7B orientation, but Stages 5 and 6 process only fresh memos.
 
 ### Stage 5 — stale refresh and synthesis
 
@@ -453,13 +457,13 @@ Memos are emitted as `MEMO` proposals with no operations. They are stored in `dr
 - If the parents do not satisfy `reflector.synthesis_eligible` (`synthesis_min_sources`, `synthesis_min_sessions`), emit `ARCHIVE` with `archived=true`, `dream_state="superseded"` and update the ledger artifact to `dream_state="superseded"`, `stale=0`.
 - Otherwise call smart tier prompt `5.refresh` with the active parents. A valid response creates a `SYNTHESIS` proposal targeting the existing artifact ID (`update_artifact_id`), with operations replacing that artifact from the current parents.
 
-**Synthesis (`_synthesis`)** requires stage `5` and processes `run.memos` whose kind is `pattern`, `recurring_problem`, or `preference`. Parents must be non-ambiguous and satisfy `reflector.synthesis_eligible` (default at least 3 sources across at least 2 sessions using provenance session IDs). The smart tier receives prompt `5.synthesis` and returns `SynthesisProposal` with text 15-1200 characters. Valid supporting IDs become a `SYNTHESIS` artifact with `dream_kind="synthesis"`, epistemic `inferred`, category prefix `synthesized_knowledge`.
+**Synthesis (`_synthesis`)** requires stage `5` and processes only fresh `run.memos` whose kind is `pattern`, `recurring_problem`, or `preference`. Parents must be non-ambiguous and satisfy `reflector.synthesis_eligible` (default at least 3 sources across at least 2 sessions using provenance session IDs). The smart tier receives prompt `5.synthesis` and returns `SynthesisProposal` with text 15-1200 characters. Valid supporting IDs become a `SYNTHESIS` artifact with `dream_kind="synthesis"`, epistemic `inferred`, category prefix `synthesized_knowledge`. At most `dream.max_synthesis_calls_per_run` (default 10) calls are attempted; reaching the cap logs `stage_cap_reached` without setting `run.partial`.
 
 The active synthesis artifact list is computed once before the memo loop. For each valid proposal, the runtime embeds its text once, finds artifacts with cosine similarity >= 0.85, and sorts matches by `(-cosine, artifact_id)`. It selects the first match not already claimed during this Stage 5 pass and records that claim before processing the next memo. If every match is already claimed, no proposal is added and `synthesis-target-claimed` is logged with the memo proposal ID and matched artifact ID. With no match, a new artifact is created. If embedding fails, the Stage 5 error is recorded and the new-artifact proposal is kept.
 
 ### Stage 6 — verified procedures
 
-`_procedures` requires stage `6` and processes `run.memos` whose kind is `trap` or `recurring_problem`. It takes up to the first three parents, collects their transcript slices, calls smart tier prompt `6.procedure`, and builds Markdown using `reflector.procedure_artifact` (title, trigger, numbered steps, traps, verified line). Supporting IDs must belong to the memo's parents.
+`_procedures` requires stage `6` and processes only fresh `run.memos` whose kind is `trap` or `recurring_problem`. It takes up to the first three parents, collects their transcript slices, calls smart tier prompt `6.procedure`, and builds Markdown using `reflector.procedure_artifact` (title, trigger, numbered steps, traps, verified line). Supporting IDs must belong to the memo's parents. The complete rendered procedure must be between 15 and 1600 characters; `ProcedureProposal` validates this rendered length and the Stage 9 schema backstop accepts valid rendered procedures. At most `dream.max_procedure_calls_per_run` (default 10) calls are attempted; reaching the cap logs `stage_cap_reached` without setting `run.partial`.
 
 A procedure is considered verified only when:
 
@@ -586,7 +590,7 @@ Messages are redacted before egress (`llm_provider.redact_before_egress`) and `r
 
 [`prompts.py`](../adapter/mem0_adapter/dream/prompts.py) defines:
 
-- `PROMPT_VERSION = "1"`;
+- `PROMPT_VERSION = "2"`;
 - `system_prompt(key) = PREAMBLE + blank line + TEMPLATES[key] + blank line + INERT_RULE`;
 - `build_user_message(records, guidance)` wrapping:
 
@@ -612,7 +616,7 @@ Prompt templates and schemas:
 | `4.reflect` | smart / 4 | `ReflectionBatch` (max 5) | Kinds pattern/preference/recurring_problem/trap/project_trajectory; each memo cites >= 2 supporting IDs across >= 2 sessions; statement <= 600 chars, actionable, not a restatement. |
 | `5.synthesis` | smart / 5 | `SynthesisProposal` | Supporting IDs from input; text 15–1200 chars, self-contained, preserves commands/paths/values; no fact outside supporting memories; domain category from the fixed list. |
 | `5.refresh` | smart / 5 | `SynthesisProposal` | Same as synthesis plus: replaces an existing synthesis whose sources changed; drop unsupported claims. |
-| `6.procedure` | smart / 6 | `ProcedureProposal` | Steps are what worked; traps list failed approaches; `how_verified.kind="transcript"` with matching memory/session and exact quote containing success and no failure words; `user_asserted` only for `verbatim=true`; confidence < 0.3 if no proof; domain category workflows or problems_and_fixes. |
+| `6.procedure` | smart / 6 | `ProcedureProposal` | Steps are what worked; traps list failed approaches; complete rendered procedure (title, trigger, numbered steps, traps, verified line) is 15..1600 characters; `how_verified.kind="transcript"` with matching memory/session and exact quote containing success and no failure words; `user_asserted` only for `verbatim=true`; confidence < 0.3 if no proof; domain category workflows or problems_and_fixes. |
 | `7A.categories` | fast / 7A | `CategoryBatch` (max 20) | One assignment per input memory; categories: project_knowledge, decisions_and_constraints, workflows, problems_and_fixes, results, personal_profile; only input IDs. |
 | `7B.orientation` | smart / 7B | `OrientationProposal` | Every bullet cites 1–5 memory IDs; never cite a memo; do not repeat pins; <= 300 chars, <= 5 per list; project summaries use known project IDs and <= 200 chars; topic labels map known tags. |
 
@@ -632,7 +636,7 @@ Per-call behavior:
 
 - **Schema validation retry:** one retry (`validation_attempts < 1`) with the Pydantic validation message appended; after that the call fails.
 - **Temperature rejection:** if a provider returns `llm-config` with `temperature` in rejected parameters, `send_temperature` is disabled, `temperature_dropped` is set, the reservation is released and re-reserved, and the call retries without temperature. The runtime logs one `llm_temperature_dropped` per tier.
-- **Budget:** each call reserves an input-token estimate, resizes after prompt augmentation, and checks `TokenBudget.allow` before sending. On success it settles actual usage from provider usage fields or an output estimate; on failure it releases the reservation.
+- **Budget and output caps:** each call reserves an input-token estimate, resizes after prompt augmentation, and checks `TokenBudget.allow` before sending. The `dream.stage_output_tokens[prompt_key]` value is passed as `max_output_tokens` to both budget checks and the client. On success it settles actual usage from provider usage fields or an output estimate. Provider usage from failed validation, rung, temperature, or other retries is charged before the retry; when no usage is available, the reservation is released with `success=False`.
 - **Provider errors:** `llm-auth`, `llm-throttled`, `llm-timeout`, and `llm-provider-missing` are re-raised to the runtime. SDK validation names `ParamValidationError`/`ValidationException` become `StructuredOutputError`. Other provider errors become `StructuredOutputError` with a sanitized diagnostic.
 - **Network retries:** OpenAI and Anthropic HTTP calls have no generic automatic network retry in this layer; Bedrock uses botocore adaptive retries (`max_retries + 1`). The 3-attempt loop in Stage 10 is for lock timeouts, not LLM calls.
 - **Inter-call delay:** after each successful `_send`, sleeps `dream.inter_call_delay_ms` (default 250 ms).
@@ -648,7 +652,27 @@ Per-call behavior:
 | `max_smart_input_tokens_per_run` | 40000 |
 | `stage_budget_share` | `{"2B.transcript": 0.30, "2B.recall": 0.10, "7A": 0.10}` |
 
-Input estimates use 4 characters/token normally and 1.6 characters/token for `2B.transcript`. The gates stop at 90% of input, output, and smart-input limits. Prompt keys or stages listed in `stage_budget_share` get their own pool; unkeyed stages draw from the remaining pool (`1 - sum(shares)`), which must leave at least 10% because config validation requires shares to sum to at most 0.9.
+Input estimates use 4 characters/token normally and 1.6 characters/token for `2B.transcript`. The gates stop at 90% of input, output, and smart-input limits. A positive per-call output cap also rejects when `used.output + max_output_tokens` would exceed the output limit. Prompt keys or stages listed in `stage_budget_share` get their own pool; unkeyed stages draw from the remaining pool (`1 - sum(shares)`), which must leave at least 10% because config validation requires shares to sum to at most 0.9.
+
+`dream.stage_output_tokens` supplies these per-call caps:
+
+| Prompt key | Default output tokens |
+| --- | --- |
+| `2B.transcript` | 800 |
+| `2B.recall` | 400 |
+| `2B.triage` | 800 |
+| `2C.reask` | 800 |
+| `3.consolidate` | 1000 |
+| `4.reflect` | 1600 |
+| `5.synthesis` | 1000 |
+| `5.refresh` | 1000 |
+| `6.procedure` | 1400 |
+| `7A.categories` | 800 |
+| `7B.orientation` | 1200 |
+
+Telemetry includes total `used`, independent `tier_used` fast/smart input and output counters, `stage_used`, `prompt_used`, `stage_calls`, `prompt_calls`, `retries`, `output_cap_violations`, and `memo_cache_hits`. Run rows persist fast/smart token totals, effective model names, and `clusters_cached`. Output above a cap plus `max(100, int(cap * 0.25))` is counted and logged; three consecutive violations for a tier disable that tier for the run and mark the run partial.
+
+Each successful call emits a bounded `llm_usage` event with stage, prompt key, tier, unit, input/output tokens, requested cap, and estimated input tokens when available. Prompt and memory text are not logged.
 
 ### 6.5 Runtime LLM gating
 
@@ -687,7 +711,7 @@ Dream uses these counts for decay protection, category/orientation eligibility, 
 
 ### 7.3 Procedure closure and reflection
 
-Reflection is the only stage that looks across a cluster for patterns and traps. Its memos are not durable memories unless a later synthesis or procedure is produced. A `trap` or `recurring_problem` memo can produce a procedure only when a transcript success quote or an asserted verbatim parent proves the procedure worked. This is the implementation of the "closed-loop procedure" design: a failed approach mentioned in a memo does not become a verified runbook by itself.
+Reflection is the only stage that looks across a cluster for patterns and traps. In apply mode, fresh memos are persisted in `dream_cluster_memos` for reuse by later runs; they are not inserted into Qdrant or `dream_artifacts` unless a later synthesis or procedure is produced. A `trap` or `recurring_problem` memo can produce a procedure only when a transcript success quote or an asserted verbatim parent proves the procedure worked. This is the implementation of the "closed-loop procedure" design: a failed approach mentioned in a memo does not become a verified runbook by itself.
 
 ### 7.4 Lineage and derivation depth
 
@@ -731,7 +755,7 @@ Both prompt rules and deterministic checks reduce unsafe merges:
 
 ### 8.3 Cache suppression
 
-A cluster whose cache key is `CLEAN` from a prior completed run is skipped before LLM triage/consolidation. The cache key includes member hashes, state, encounter count, thresholds, prompt/pipeline versions, models, and instruction hash, so any material change or rollback invalidates the skip. Rollback deletes cache rows for the rolled-back run and the cluster is re-evaluated on the next run.
+A cluster whose cache key has `CLEAN` or `PROCESSED` status is skipped before selection and LLM triage/consolidation. The versioned cache key includes complete member descriptors, thresholds, prompt/pipeline/cache-key versions, effective models, and instruction hash. Rollback deletes cache rows written by the rolled-back run; remaining rows are matched only by their exact input key.
 
 ## 9. Conflict and contradiction handling
 
@@ -804,7 +828,7 @@ The commit path uses the Mem0 vector store insert path, embedding the artifact t
 
 ### 10.3 Modification
 
-Dream patches existing points for verification, scope, categories, decay, and archive/supersede states. It also updates ledger `memory_state`, `dream_artifacts`, `memory_encounters`, and `memory_edges`. It does not rewrite atomic memory text (`data`/`memory`/`hash`) on an existing point; corrections and merges create a new derived point and archive/supersede the old one. Rule 6 also rejects text rewrites on user-asserted memories if a proposal tries.
+Dream patches existing points for verification, scope, categories, decay, and archive/supersede states. It also updates ledger `memory_state`, `dream_artifacts`, `memory_encounters`, and `memory_edges`. After an applied Dream patch, `memory_state.last_dreamed_hash` records the target payload hash at preparation time and `last_dream_run_id` records the run ID. Merged patches preserve these values when their fields do not include a hash. An unchanged payload is not re-verified; a changed payload hash makes it eligible again. Dream does not rewrite atomic memory text (`data`/`memory`/`hash`) on an existing point; corrections and merges create a new derived point and archive/supersede the old one. Rule 6 also rejects text rewrites on user-asserted memories if a proposal tries.
 
 ### 10.4 Deletion and archival
 
@@ -819,10 +843,10 @@ Dream patches existing points for verification, scope, categories, decay, and ar
 
 | Output | Location | Format / contents |
 | --- | --- | --- |
-| Run row | `memory-ledger.db` → `dream_runs` | `run_id`, `trigger`, `mode`, `pipeline_version=3.0.0`, `prompt_version=1`, `status`, `data_dir`, timestamps, `heartbeat_at`, `error_detail`, summary JSON, counters, snapshot name, backup path. |
+| Run row | `memory-ledger.db` -> `dream_runs` | `run_id`, `trigger`, `mode`, `pipeline_version=3.1.0`, `prompt_version=2`, `status`, `data_dir`, timestamps, `heartbeat_at`, `error_detail`, summary JSON, counters, snapshot name, backup path, effective `fast_model`/`smart_model`, `fast_input_tokens`, `fast_output_tokens`, `smart_input_tokens`, `smart_output_tokens`, and `clusters_cached`. |
 | Proposals | `memory-ledger.db` → `dream_proposals` | One row per proposal: stage, action, status (`PROPOSED`, `VALIDATED`, `REJECTED`, `APPLIED`, `ABORTED_CAS`, `ROLLED_BACK`), reject rule/reason, cluster key, source IDs, target, full proposal JSON. |
 | Journal | `memory-ledger.db` → `dream_journal` | Ordered operations with op type, expected token, field before/after image, insert payload, ledger before/after image, status (`PREPARED`, `APPLIED`, `ABORTED_CAS`, `ROLLED_BACK`, `ROLLBACK_CONFLICT`, `SKIPPED`), applied token, conflicts, timestamps. |
-| Ledger state | `memory_state`, `dream_artifacts`, `dream_lineage`, `memory_encounters`, `memory_edges`, `dream_checkpoints`, `dream_counters`, `dream_cluster_cache` | Normalized state, artifacts, lineage, counted encounters, relation edges, watermark/counters, cache statuses. |
+| Ledger state | `memory_state`, `dream_artifacts`, `dream_lineage`, `memory_encounters`, `memory_edges`, `dream_checkpoints`, `dream_counters`, `dream_cluster_cache`, `dream_cluster_memos` | Normalized state, artifacts, lineage, counted encounters, relation edges, watermark/counters, cache statuses, and durable Stage 4 cluster memos. |
 | Qdrant points | Qdrant collection | Patch fields or inserted artifact payload with embedding vector and revision. |
 | Qdrant snapshot | Qdrant snapshot API; name stored in `dream_runs.qdrant_snapshot_name` | Taken at the start of an apply commit with non-index operations. |
 | Ledger backup | `<shared_dir>/dream/backups/memory-ledger-<run_id>.db` | SQLite backup before commit; retained according to `snapshot_retention_count`. |
@@ -857,7 +881,7 @@ Each wiki page contains:
 
 ### 11.4 Run summary
 
-`dream_runs.summary_json` records the snapshot summary (`active_managed_count`, `scanned_count`, `unmanaged_count`, clusters, queues, deferred/watermark values, cache/clusters, provenance conflicts), proposal summaries (IDs, stage, action, target, parents, sources, confidence, validation status/rule), prompt version, errors, LLM calls, token usage, anti-Borges metrics, cluster cache statuses, and commit results (applied, aborted, write failures, mismatches, conflicts, pruned snapshots). `dream inspect <run_id>` prints the run, proposals, and journal as rows.
+`dream_runs.summary_json` records the snapshot summary (`active_managed_count`, `scanned_count`, `unmanaged_count`, clusters, queues, deferred/watermark values, cache/clusters, provenance conflicts), proposal summaries (IDs, stage, action, target, parents, sources, confidence, validation status/rule), prompt version, errors, LLM calls, token usage, `telemetry`, non-fatal `warnings`, anti-Borges metrics, cluster cache statuses, and commit results (applied, aborted, write failures, mismatches, conflicts, pruned snapshots). Telemetry includes total and per-tier usage, stage/prompt usage and call counts, retries, output-cap violations, and memo cache hits. `dream inspect <run_id>` prints the run, proposals, and journal as rows.
 
 ## 12. Error handling and retry mechanisms
 
@@ -896,7 +920,7 @@ Each wiki page contains:
 
 There is no automatic pipeline-level retry inside `runctl.run`. A failed or partial run is left in the ledger with its proposals, journal, and summary for inspection. The next manual, scheduled, or idle trigger is the retry mechanism. The OS scheduler provides `StartWhenAvailable` on Windows and `Persistent=true` on systemd, which catch up missed calendar runs, but they do not retry a failed process. `MultipleInstancesPolicy=IgnoreNew` and the Dream lock prevent overlapping runs.
 
-Partial runs do not advance the checkpoint or reset the add counter, and they preserve prior cluster cache rows. Successful changes remain applied; unresolved proposals can be re-evaluated on the next run.
+Partial runs do not advance the checkpoint or reset the add counter, and they preserve prior cluster cache rows. Apply runs, including partial runs, persist fresh Stage 4 memos. Successful changes remain applied; unresolved proposals can be re-evaluated on the next run.
 
 ### 12.3 Crash recovery details
 
@@ -917,7 +941,7 @@ Partial runs do not advance the checkpoint or reset the add counter, and they pr
 - Finds later `COMPLETED` runs that touched the same target IDs. Without `--cascade`, returns `{"status": "REFUSED", "reason": "later-completed-run", "later_runs": [...]}`.
 - With `--cascade`, recursively rolls back later runs newest first.
 - With `--dry-run`, returns `DRY_RUN` with `would_restore`, `would_conflict`, and `later_runs` without modifying Qdrant, ledger, or cache.
-- Otherwise reverses `APPLIED` journal rows in reverse `seq` order under the write lock, marks journal rows `ROLLED_BACK`/`ROLLBACK_CONFLICT`/`SKIPPED`, sets run and proposal status `ROLLED_BACK`, and deletes `dream_cluster_cache` rows for that run so clusters are evaluated again.
+- Otherwise reverses `APPLIED` journal rows in reverse `seq` order under the write lock, marks journal rows `ROLLED_BACK`/`ROLLBACK_CONFLICT`/`SKIPPED`, sets run and proposal status `ROLLED_BACK`, and deletes `dream_cluster_cache` and `dream_cluster_memos` rows for that run.
 - New inserts are soft-archived with `dream_state="rolled_back"` if their hash still matches; changed inserts become `inserted-hash-changed` conflicts. Index files are restored only if their current content still equals the after-image.
 
 `dream restore <memory_id>` is a targeted operator undo for an archived memory: under the write lock it sets `archived=false`, `dream_state="active"`, `superseded_by=null`, and increments `rev`, then updates `memory_state`. If the ledger update fails, it logs to stderr and returns `{"status": "error", "memory_id": ..., "qdrant_change_kept": true, "error": ...}`. If the memory ID is absent, CLI exits 1.
@@ -931,7 +955,7 @@ The main durable observability surface is `memory-ledger.db`:
 - `dream_runs`: every run except `skipped: disabled`/`skipped: already-running`; status, trigger, mode, timestamps, heartbeat, error, summary JSON, counters, snapshot/backup pointers.
 - `dream_proposals`: every proposal with stage, action, validation status/rule/reason, cluster key, source IDs, target, and full JSON.
 - `dream_journal`: every physical operation with before/after images and status, including conflicts.
-- `dream_artifacts`, `dream_lineage`, `memory_encounters`, `memory_edges`, `dream_cluster_cache`, `dream_checkpoints`, `dream_counters`: current state and provenance of Dream's effects.
+- `dream_artifacts`, `dream_lineage`, `memory_encounters`, `memory_edges`, `dream_cluster_cache`, `dream_cluster_memos`, `dream_checkpoints`, `dream_counters`: current state and provenance of Dream's effects.
 
 Inspection commands:
 
@@ -991,12 +1015,14 @@ Every field in `_write_log` passes through `_redact_log_value`: strings are reda
 | CPU threads | `cpu_threads=2` | Sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `ORT_NUM_THREADS` via `setdefault`; process priority lowered (Windows idle class, POSIX nice 10). |
 | Wall time | `max_wall_seconds=600` | Cluster checks and `_Runner.call` stop when elapsed exceeds it; `partial=true` or Stage 1 timeout. OS task also limits Windows execution to 15 minutes. |
 | Token input | `max_input_tokens_per_run=60000` | Pre-call gate stops at 90% of limit; `partial=true`. |
-| Token output | `max_output_tokens_per_run=15000` | Output usage gate at 90%. |
+| Token output | `max_output_tokens_per_run=15000` | Output usage gate at 90%, plus per-call output-cap reservation checks. |
 | Smart input | `max_smart_input_tokens_per_run=40000` | Smart-tier input gate at 90%. |
 | Stage share | `stage_budget_share` sum <= 0.9 | Each keyed prompt/stage pool capped; remaining stages share the remainder. |
 | LLM pacing | `inter_call_delay_ms=250` | Sleep after each send. |
 | Verification calls | `max_verifications_per_run=40` queue cap; `max_recall_verifications_per_run=20` LLM cap | Excess seeds deferred via watermark. |
-| Clusters | `max_clusters_per_run=25` and `--limit-clusters` | Extra clusters deferred; their seed time lowers watermark. |
+| Clusters | `max_clusters_per_run=25` and `--limit-clusters` | Cache checks precede selection; extra uncached clusters are deferred without lowering the watermark or removing verification candidates. |
+| Cluster membership | `max_cluster_size=20`, `max_cluster_prompt_tokens=8000` | Deterministic component splitting bounds members and estimated prompt tokens. |
+| Synthesis/procedure calls | `max_synthesis_calls_per_run=10`, `max_procedure_calls_per_run=10` | Fresh-only Stage 5/6 call caps; cap logging does not itself mark the run partial. |
 | Categories | first 100 uncategorized candidates, batches of 20 | Older/remaining memories wait for later runs (no explicit deferral watermark from this stage). |
 | Transcript slice | `slice_claim_max_chars=6000`, `slice_tail_chars=3000` | Bounded claim slice plus tail; omitted lines are marked; post-injection recall context uses `slice_tail_chars`. |
 | Commit batches | at most 10 physical operations per batch | Atomic components cannot exceed 10; patch operations to the same target merge physically. |
@@ -1012,11 +1038,12 @@ Clustering is the heaviest deterministic step. It computes pairwise cosine scree
 
 ### 14.3 LLM cost control
 
-- Only selected clusters, verification queue entries, recall entries (cap 20), reflection memos, synthesis memos, procedure memos, first 100 uncategorized memories, and orientation candidates call LLMs.
+- Uncached selected clusters, verification queue entries, recall entries (cap 20), fresh reflection memos, fresh synthesis memos, fresh procedure memos, first 100 uncategorized memories, and orientation candidates call LLMs.
 - Stage 2A duplicate detection and Stage 2B unverifiable/asserted paths avoid LLM calls entirely.
 - `--no-llm` disables all calls; deterministic duplicates, screen, decay, orientation fallback, and Stage 9/commit still run.
 - Prompt size is bounded by records + capped transcript slices. `2B.transcript` uses a denser token estimate (1.6 chars/token) to avoid undercounting JSON/transcript prompts.
-- The cache prevents repeated cluster triage/consolidation for unchanged `CLEAN` clusters.
+- Cache checks precede cluster selection, and both `CLEAN` and `PROCESSED` statuses skip unchanged cluster-stage calls. Cached Stage 4 memos avoid reflection calls and do not trigger Stage 5/6 calls for those memos.
+- `dream.stage_output_tokens` caps each prompt's requested output; tier counters, stage/prompt usage, retries, and output-cap violations are exposed in run telemetry.
 - Apply commits create a Qdrant snapshot and SQLite ledger backup. On large collections, snapshot storage and time should be considered an operational cost; snapshots are retained for the five most recent Dream runs that took one.
 
 ### 14.4 Concurrency and locking
@@ -1028,7 +1055,7 @@ Clustering is the heaviest deterministic step. It computes pairwise cosine scree
 
 ### 14.5 Resource planning notes
 
-- `max_cluster_size` is present in configuration and validation but has **no consumer** in the current Dream runtime; `max_clusters_per_run` is the cap that is enforced. Do not rely on `max_cluster_size` to bound cluster membership.
+- `max_cluster_size` bounds emitted cluster membership, and `max_cluster_prompt_tokens` bounds estimated cluster prompt size. `max_clusters_per_run` separately bounds selected uncached clusters after cache checks.
 - Default `min_free_ram_mb=4096` is intentionally conservative for embedding inserts during commit and NumPy clustering. Reduce it only if the host is known to handle the workload.
 - Windows Task Scheduler `ExecutionTimeLimit=PT15M` can terminate a scheduled run that exceeds 15 minutes even if `dream.max_wall_seconds` is raised above 900; adjust both consistently if a longer scheduled run is required.
 
@@ -1069,9 +1096,10 @@ All Dream configuration sits under the `dream` object in the adapter config JSON
 | `max_verifications_per_run` | `40` | Verification queue cap per run. |
 | `max_recall_verifications_per_run` | `20` | Recall verification LLM call cap per run. |
 | `tight_cosine_threshold` | `0.88` | Tight clustering threshold and triage escalation threshold. |
-| `theme_cosine_threshold` | `0.80` | Secondary two-member cluster threshold; same project+categories gets a 0.05 relaxation. |
-| `max_cluster_size` | `20` | Validated, persisted, **not consumed** by runtime. |
-| `max_clusters_per_run` | `25` | Selected cluster cap (further capped by `--limit-clusters`). |
+| `theme_cosine_threshold` | `0.80` | Theme-edge threshold; same project+categories gets a 0.05 relaxation. |
+| `max_cluster_size` | `20` | Maximum members per emitted cluster; oversized components are split deterministically. |
+| `max_cluster_prompt_tokens` | `8000` | Positive integer cap on estimated cluster prompt tokens. |
+| `max_clusters_per_run` | `25` | Selected uncached cluster cap after cache checks (further capped by `--limit-clusters`). |
 | `synthesis_min_sources` | `3` | Minimum sources for synthesis and refresh eligibility. |
 | `synthesis_min_sessions` | `2` | Minimum sessions for synthesis and refresh eligibility. |
 
@@ -1083,6 +1111,9 @@ All Dream configuration sits under the `dream` object in the adapter config JSON
 | `max_input_tokens_per_run` | `60000` | Global input token limit; gate at 90%. |
 | `max_output_tokens_per_run` | `15000` | Global output token limit; gate at 90%. |
 | `max_smart_input_tokens_per_run` | `40000` | Smart-tier input limit; gate at 90%. |
+| `stage_output_tokens` | See section 6.4 | Positive per-prompt output caps passed to budget checks and clients. |
+| `max_synthesis_calls_per_run` | `10` | Fresh-only Stage 5 attempted-call cap. |
+| `max_procedure_calls_per_run` | `10` | Fresh-only Stage 6 attempted-call cap. |
 | `max_wall_seconds` | `600` | Wall-time stop for clustering and LLM calls. |
 | `inter_call_delay_ms` | `250` | Delay after each LLM send. |
 
@@ -1113,7 +1144,7 @@ Provider-specific settings (`llm`, `llm_smart`: provider, model, `base_url`, `al
 | `orientation_max_age_days` | `30` | Orientation staleness threshold (used by `orientation.py`). |
 | `active_project_window_days` | `30` | Project window for orientation active projects. |
 
-Config validation enforces: `mode` and `commit_mode` enum values; boolean flags; `instructions` string <= 2000; pins shape/limits; positive integer limits; unit-interval thresholds; `schedule_local_time` string (scheduler validates `HH:MM`); `stage_budget_share` keys non-empty strings and values in `(0, 1]` summing to <= 0.9.
+Config validation enforces: `mode` and `commit_mode` enum values; boolean flags; `instructions` string <= 2000; pins shape/limits; positive integer limits; unit-interval thresholds; `schedule_local_time` string (scheduler validates `HH:MM`); `stage_budget_share` keys non-empty strings and values in `(0, 1]` summing to <= 0.9; and `stage_output_tokens` as a mapping of non-empty prompt keys to positive integers. `dream_config_warnings` returns non-fatal warnings above 10x the input/output/smart-input design defaults, more than 100 clusters, more than 200 verifications, or slices above 12000/24000 characters. Run results include these warnings and log `dream_config_warning` without blocking the run.
 
 ### 15.6 Customization patterns
 
@@ -1138,11 +1169,9 @@ Use `staged_journal` for production apply. Treat `shadow_alias` as an operator-o
 
 ### 16.2 Other partial or unwired features
 
-- **`dream.max_cluster_size`** is validated and persisted but has no runtime consumer.
 - **Legacy `analyzer.py`** (`verdict_to_proposals`, `deterministic_findings`) is imported by unit tests only; `runtime.py` implements its own verdict/triage/screen logic and does not call the analyzer module.
 - **Legacy wiki helpers** (`write_pages`, `publish_pages`, `compile_pages`, `rename_page`) remain available for direct callers/tests but are separate from the Stage 7C journaled `page_operations` path. Their direct writes bypass Dream's journal/rollback.
 - **`dream_cluster_cache`** is only persisted on `COMPLETED` runs with an LLM path and not for `no_llm`; a partial apply leaves prior cache rows in place, and plan-mode cache hints are not written to the table.
-- **Reflection memos** are stored only as proposals/summary and used in the same run for synthesis/procedures; they are not persisted as a durable memo store.
 - **Wiki live validation** (links, citations, and operator review on a real wiki directory) has unit coverage but has not been performed on a live corpus by the coding agent.
 - **Stage 7A category coverage:** only the first 100 uncategorized candidates per run are processed; there is no explicit category stage deferral watermark. Remaining memories are picked up in later runs as the first 100 become categorized.
 
@@ -1158,7 +1187,7 @@ Use `staged_journal` for production apply. Treat `shadow_alias` as an operator-o
 - No standalone in-adapter timer; scheduling relies on OS scheduler or capture hook.
 - No automatic threshold calibration or built-in evaluation corpus in this repository path. Thresholds are configuration values with defaults.
 - No generic network retry around OpenAI/Anthropic HTTP requests. Bedrock uses botocore adaptive retries.
-- No preservation of reflection memos as Qdrant memories, and no direct user UI for Dream results.
+- No preservation of reflection memos as Qdrant memories or `dream_artifacts`, and no direct user UI for Dream results. Durable cluster memo rows are stored separately in `dream_cluster_memos`.
 
 ## 17. Implementation status matrix
 
@@ -1169,13 +1198,13 @@ Use `staged_journal` for production apply. Treat `shadow_alias` as an operator-o
 | Dream disabled by default and standard guards | **Implemented** | `enabled=false`; lock, RAM, quiescence, heartbeat, deferrals. |
 | OS scheduler templates and install/status/uninstall adapters | **Implemented; live install not verified** | [`dream/scheduler.py`](../adapter/mem0_adapter/dream/scheduler.py): Windows task XML, systemd/cron, launchd. |
 | Capture-hook idle/volume trigger | **Implemented** | `capture._dream_after_capture` → `runctl.maybe_spawn_idle_run`; volume count 40, min interval 6h, delayed spawn 900s. |
-| Stage 1 read-only collection and clustering | **Implemented** | [`dream/collector.py`](../adapter/mem0_adapter/dream/collector.py); federated provenance/evidence, Qdrant scroll, tight/theme clusters, cache, caps, timeout. |
+| Stage 1 read-only collection and clustering | **Implemented** | [`dream/collector.py`](../adapter/mem0_adapter/dream/collector.py); federated provenance/evidence, Qdrant scroll, union-find components, size/token splitting, cache-before-selection, caps, timeout. |
 | Stage 2A deterministic screen and duplicate detection | **Implemented** | `runtime._screen_deterministic`, `_duplicates`; same hash or cosine >= 0.95 with no conflicts/new entities. |
 | Stage 2B transcript verification | **Implemented** | `runtime._verification`; fast tier `2B.transcript`; slices from `transcripts.py`; asserted/unverifiable/correction/quarantine paths; truncation grounding. |
 | Stage 2A prefilter and 2B recall verification | **Implemented** | `runtime._recall_verification`; `2B.recall`; cap 20 LLM calls; entity prefilter emits `RECALL_IGNORED`. |
 | Stage 2C smart re-ask | **Implemented** | Inside `runtime._triage`; low-confidence contradiction/temporal with exactly two valid members and slices. |
 | Stage 3 triage and consolidation | **Implemented** | `_triage` findings; `_consolidation` only for `SEMANTIC_DUP`/`FRAGMENTS` clusters; WINNER/MERGE/NONE; merge validation and archive eligibility. |
-| Stage 4 reflection | **Implemented; memos not durable memories** | `_reflection`; smart `4.reflect`; max 5 memos; proposals only, used by Stages 5/6. |
+| Stage 4 reflection | **Implemented; durable cluster memos** | `_reflection`; smart `4.reflect`; max 5 fresh memos; cached memo reuse; `dream_cluster_memos` persistence; fresh-only Stages 5/6. |
 | Stage 5 stale refresh and synthesis | **Implemented** | `_refresh_stale` and `_synthesis`; smart `5.refresh`/`5.synthesis`; synthesis eligibility and optional 0.85-similarity update. |
 | Stage 6 verified procedures | **Implemented** | `_procedures`; smart `6.procedure`; transcript success quote or asserted verbatim parent; otherwise `unverified-procedure`. |
 | Stage 7A categories | **Implemented (bounded per run)** | `_categories`; first 100 uncategorized managed atomic candidates, batches of 20, fast `7A.categories`. |
@@ -1186,14 +1215,14 @@ Use `staged_journal` for production apply. Treat `shadow_alias` as an operator-o
 | Stage 10 commit (`staged_journal`) | **Implemented** | [`dream/committer.py`](../adapter/mem0_adapter/dream/committer.py), [`commit_core.py`](../adapter/mem0_adapter/dream/commit_core.py): snapshot, backup, journal, batches, CAS, readback, checkpoint. |
 | `shadow_alias` commit mode | **Partial** | Helper `committer.shadow_alias_swap` exists; CLI apply has no explicit Qdrant client and raises; no production caller. |
 | Crash reconciliation | **Implemented** | `committer.reconcile_runs` before Stage 1; stale COMMITTING > 300s reversed; stale RUNNING marked FAILED. |
-| Rollback and cascade | **Implemented** | `committer.rollback_run`; refuses later completed writers unless `--cascade`; `--dry-run`; deletes cluster cache rows. |
+| Rollback and cascade | **Implemented** | `committer.rollback_run`; refuses later completed writers unless `--cascade`; `--dry-run`; deletes cluster cache and memo rows. |
 | Targeted restore | **Implemented** | `committer.restore_point`; updates Qdrant fields and ledger state; reports `qdrant_change_kept` on ledger failure. |
 | Hard-delete GC | **Implemented; operator-gated** | `gc.run_gc`; requires `allow_hard_delete=true`; cold archive `.jsonl.gz`; token/lineage recheck under lock. |
 | LLM dual tier, structured output, budgets, redaction | **Implemented** | [`dream/llm.py`](../adapter/mem0_adapter/dream/llm.py), [`prompts.py`](../adapter/mem0_adapter/dream/prompts.py); see [LLM involvement and prompts](#6-llm-involvement-and-prompts). |
 | Telemetry disabled before Mem0 imports | **Implemented** | Dream CLI and runtime call `platforms.disable_mem0_telemetry`; verified by PATCH-DREAM-007 tests. |
-| `dream.max_cluster_size` enforcement | **Partial** | Validated/persisted but no runtime consumer; `max_clusters_per_run` is enforced. |
+| `dream.max_cluster_size` and `max_cluster_prompt_tokens` enforcement | **Implemented** | Deterministic union-find component splitting enforces member and estimated prompt-token caps. |
 | Legacy `analyzer.py` verdict helpers | **Partial / unused by runtime** | Imported by unit tests only; runtime performs its own checks. |
-| Durable reflection memo store | **Not supported** | Memos are proposal/summary records for the run, not Qdrant memories or a durable memo table. |
+| Durable reflection memo store | **Implemented** | `dream_cluster_memos` stores Stage 4 memos by cluster key; cached memos avoid Stage 4 calls and do not trigger Stage 5/6 calls for those memos. |
 | Dream control through MCP | **Not supported** | No MCP tool to trigger/inspect/rollback/GC; CLI only. |
 | Whole-run automatic retry | **Not supported** | Failures/partials rely on next trigger and ledger/proposal state. |
 | Generic network retry for OpenAI/Anthropic HTTP | **Not supported** | Only structured-output validation/rung/temperature retries; Bedrock uses botocore adaptive retries. |
@@ -1324,7 +1353,7 @@ sequenceDiagram
             Com->>DB: restore ledger images, recompute encounters
             Com->>DB: mark ROLLED_BACK / ROLLBACK_CONFLICT / SKIPPED
         end
-        Com->>DB: mark run and proposals ROLLED_BACK, delete run cache rows
+        Com->>DB: mark run and proposals ROLLED_BACK, delete run cache and memo rows
         Com-->>Op: ROLLED_BACK with conflicts
     end
 
@@ -1379,8 +1408,8 @@ sequenceDiagram
 |  | `_registry_rows` | Federated read-only provenance/session reads; tombstone filtering. |
 |  | `_evidence_rows`, `_access_counts` | Federated retrieval and latest event reads; recent access counts. |
 |  | `_qdrant_points` | User-filtered point scroll plus ownership recheck. |
-|  | `_cluster`, `_edges`, `_cosine`, `_exact_vector`, `_float32_vectors` | Tight/theme clustering, NumPy screening with exact boundary recheck, pure-Python fallback, wall timeout. |
-|  | `cluster_key`, `_point_for_cache`, `deferred_watermark` | Cache key construction, member descriptors, deferred watermark calculation. |
+|  | `_cluster`, `_edges`, `_cosine`, `_exact_vector`, `_float32_vectors` | Union-find tight/theme components, deterministic size/token splitting, NumPy screening with exact boundary recheck, pure-Python fallback, wall timeout. |
+|  | `cluster_member_descriptor`, `cluster_key`, `_point_for_cache`, `deferred_watermark` | Complete cache descriptors, versioned cache keys, cache-before-selection, deferred watermark calculation. |
 |  | `Snapshot` | Dataclass carrying all Stage 1 and classification state. |
 | [`adapter/mem0_adapter/dream/transcripts.py`](../adapter/mem0_adapter/dream/transcripts.py) | `slice_for_memory`, `after_injection`, `_render_capped` | Capture-span transcript slices, post-injection recall context, `Unverifiable` reasons, truncation markers. |
 
@@ -1397,9 +1426,9 @@ sequenceDiagram
 |  | `_duplicates` | Stage 2A deterministic duplicate detection. |
 |  | `_triage`, `_triage` 2C loop | Stage 2B findings, 2C smart re-ask, temporal/scope/conflict emission. |
 |  | `_consolidation` | Stage 3 WINNER/MERGE/NONE and archive eligibility. |
-|  | `_reflection` | Stage 4 memo proposals. |
-|  | `_synthesis` | Stage 5 synthesis artifacts, deterministic similarity selection, and per-run artifact claims. |
-|  | `_procedures` | Stage 6 procedure artifact and verification gate. |
+|  | `_reflection` | Stage 4 cached memo reuse or fresh memo proposals. |
+|  | `_synthesis` | Fresh-only Stage 5 synthesis with per-run call cap, deterministic similarity selection, and artifact claims. |
+|  | `_procedures` | Fresh-only Stage 6 procedure artifact, 15..1600 rendered-character contract, verification gate, and call cap. |
 |  | `_categories` | Stage 7A category batches. |
 |  | `_orientation`, `_filter_orientation_proposal`, `_filter_cited_items` | Stage 7B orientation proposal and active-citation filtering. |
 |  | `_decay` | Stage 8 decay and stale archive rules. |
@@ -1426,7 +1455,7 @@ sequenceDiagram
 | [`adapter/mem0_adapter/dream/models.py`](../adapter/mem0_adapter/dream/models.py) | `TranscriptVerdict`, `RecallVerdict`, `ClusterTriage`, `ConsolidationProposal`, `ReflectionBatch`, `SynthesisProposal`, `ProcedureProposal`, `CategoryBatch`, `OrientationProposal` and supporting classes | Pydantic schemas for structured LLM output and Stage 9 schema checks. |
 | [`adapter/mem0_adapter/dream/llm.py`](../adapter/mem0_adapter/dream/llm.py) | `resolve_endpoint`, `tier_for_stage`, `Endpoint` | Tier mapping and provider/egress/model/key resolution. |
 |  | `StructuredLLM.call`, `_send`, `_charge_usage` | Rung ladder, validation/temperature retries, redaction, usage charging, inter-call delay. |
-|  | `TokenBudget`, `estimate_input_tokens` | Per-run limits, stage pools, reserves/resizes/releases, dense transcript estimate. |
+|  | `TokenBudget`, `estimate_input_tokens` | Per-run limits, per-call output caps, tier/stage/prompt usage, reserves/resizes/releases, dense transcript estimate. |
 |  | `_openai_request`, `_anthropic_request`, `_bedrock_request`, `_http_json`, `_extract_json` | Provider transports and structured response parsing. |
 
 ### 19.5 Stage 10, recovery, rollback, and GC
@@ -1435,7 +1464,7 @@ sequenceDiagram
 | --- | --- | --- |
 | [`adapter/mem0_adapter/dream/committer.py`](../adapter/mem0_adapter/dream/committer.py) | `commit_operations` | Enforces `shadow_alias` prerequisite checks and delegates to `commit_core.commit`. |
 |  | `reconcile_runs`, `_recover_record` | Stale COMMITTING recovery; inverted journal recovery; stale RUNNING failure marking. |
-|  | `rollback_run`, `_dry_run_rollback` | Later-writer guard, cascade recursion, dry-run plan, reverse journal recovery, cache deletion. |
+|  | `rollback_run`, `_dry_run_rollback` | Later-writer guard, cascade recursion, dry-run plan, reverse journal recovery, cache and memo deletion. |
 |  | `restore_point` | Targeted unarchive/reactivate under write lock with ledger update. |
 |  | `shadow_alias_swap` | Opt-in copy/barrier/replay/alias switch helper; no production caller. |
 | [`adapter/mem0_adapter/dream/commit_core.py`](../adapter/mem0_adapter/dream/commit_core.py) | `commit` | Coalesce, snapshot, backup, prepare, journal, transition COMMITTING, batch apply/retry, ledger/proposal updates, readback, checkpoint, summary. |
@@ -1596,7 +1625,7 @@ Final illustrative state:
 | `m4` | Archived with `dream_state="superseded"`, `superseded_by="m5"`, `valid_until` = S2 session start (2026-01-15); edge `m5 --supersedes--> m4`. |
 | `m5` | Active; category patch applied if returned; may be cited in orientation index. |
 | Orientation | `<shared_dir>/dream/dream-index.alice.json` updated atomically; citations filtered to active non-dream memories; `generator="dream"` (or `"orient-no-llm"` when no-LLM). |
-| Run record | `dream_runs` status `COMPLETED`; proposals applied/rejected; summary JSON contains snapshot counts, validation rules/reasons, LLM calls, token usage, anti-Borges metrics, cache statuses, and commit counts. |
+| Run record | `dream_runs` status `COMPLETED`; proposals applied/rejected; summary JSON contains snapshot counts, validation rules/reasons, LLM calls, token usage, telemetry, warnings, anti-Borges metrics, cache statuses, and commit counts. |
 
 This example shows the intended distinction: raw memories remain evidence-bearing, Dream artifacts are separately labelled and bounded, conflicts produce explicit supersession or conflict-group state, and every write is journaled with before/after images for recovery.
 

@@ -15,12 +15,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from mem0_adapter import config as config_mod
 from mem0_adapter import entities
 from mem0_adapter import platforms
 
 platforms.disable_mem0_telemetry()
 
-from mem0_adapter.dream import DREAM_NAMESPACE
+from mem0_adapter.dream import DREAM_NAMESPACE, DREAM_PIPELINE_VERSION
 from mem0_adapter.dream import collector, committer, consolidator, encounters, llm, models
 from mem0_adapter.dream import orienter, prompts, reflector, transcripts, validator
 
@@ -301,6 +302,23 @@ class _Runner:
         self.wiki_pages: list[dict] = []
         self.ambiguous: set[str] = set()
         self.counter = 0
+        self.stage_calls: dict[str, int] = {}
+        self.prompt_calls: dict[str, int] = {}
+        self.memo_cache_hits = 0
+        self.output_cap_streak: dict[str, int] = {}
+
+    def telemetry(self) -> dict:
+        return {
+            "used": dict(self.budget.used),
+            "tier_used": {tier: dict(values) for tier, values in self.budget.tier_used.items()},
+            "stage_used": dict(self.budget.stage_used),
+            "prompt_used": dict(self.budget.prompt_used),
+            "stage_calls": dict(self.stage_calls),
+            "prompt_calls": dict(self.prompt_calls),
+            "retries": int(self.budget.retries),
+            "output_cap_violations": int(self.budget.output_cap_violations),
+            "memo_cache_hits": int(self.memo_cache_hits),
+        }
 
     def enabled(self, stage: str) -> bool:
         if self.stages is None:
@@ -339,14 +357,17 @@ class _Runner:
             self.partial = True
             return None
         reservation = None
+        cap = int((getattr(self.cfg, "dream", {}) or {}).get("stage_output_tokens", {}).get(prompt_key, 0) or 0)
+        estimated_input = 0
         try:
             system = prompts.system_prompt(prompt_key)
             user = prompts.build_user_message(
                 records, str((getattr(self.cfg, "dream", {}) or {}).get("instructions") or ""),
             )
             prompt_chars = len(system) + len(user)
+            estimated_input = llm.estimate_input_tokens(prompt_chars, prompt_key)
             if self.budget.exhausted or not self.budget.allow(
-                prompt_chars, stage=stage, prompt_key=prompt_key,
+                prompt_chars, stage=stage, prompt_key=prompt_key, max_output_tokens=cap or None,
             ):
                 self.partial = True
                 self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
@@ -362,8 +383,9 @@ class _Runner:
                 prompt_chars = llm._message_chars(llm._initial_messages(
                     model, system, user, client.endpoint, rung,
                 ))
+                estimated_input = llm.estimate_input_tokens(prompt_chars, prompt_key)
             if not self.budget.allow(
-                prompt_chars, stage=stage, prompt_key=prompt_key,
+                prompt_chars, stage=stage, prompt_key=prompt_key, max_output_tokens=cap or None,
             ):
                 self.partial = True
                 self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
@@ -373,20 +395,45 @@ class _Runner:
                 tier, input_chars=prompt_chars, stage=stage, prompt_key=prompt_key,
             )
             parsed, raw = client.call(
-                model, system=system, user=user,
+                model, system=system, user=user, max_output_tokens=cap or None,
                 stage=stage, prompt_key=prompt_key, reservation=reservation,
             )
             self.llm_calls += 1
+            self.stage_calls[stage] = self.stage_calls.get(stage, 0) + 1
+            self.prompt_calls[prompt_key] = self.prompt_calls.get(prompt_key, 0) + 1
             self.consecutive_failures[tier] = 0
             self._note_client(tier)
-            self.log("llm_call", stage=stage, tier=tier, unit=unit)
+            input_tokens = int(getattr(client, "last_input_tokens", None) or estimated_input)
+            output_tokens = int(getattr(client, "last_output_tokens", None) or 0)
+            self.log(
+                "llm_usage", stage=stage, prompt_key=prompt_key, tier=tier, unit=unit,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                requested_cap=cap or None, estimated_input_tokens=estimated_input,
+            )
+            if cap and output_tokens > cap + max(100, int(cap * 0.25)):
+                self.budget.output_cap_violations += 1
+                self.output_cap_streak[tier] = self.output_cap_streak.get(tier, 0) + 1
+                self.log(
+                    "llm_output_over_cap", stage=stage, prompt_key=prompt_key,
+                    requested_cap=cap, actual_output_tokens=output_tokens,
+                )
+                if self.output_cap_streak[tier] >= 3:
+                    self._disable_tier(tier, stage, reason="output-cap")
+                    self.partial = True
+            else:
+                self.output_cap_streak[tier] = 0
             if reservation in self.budget.reserved:
-                self.budget.release(reservation)
+                self.budget.release(
+                    reservation,
+                    input_tokens=getattr(client, "last_input_tokens", None),
+                    output_tokens=output_tokens,
+                )
             return parsed, raw
         except Exception as exc:
             if reservation is not None and reservation in self.budget.reserved:
                 self.budget.release(reservation, success=False)
             self._note_client(tier)
+            client = self.clients.get(tier)
             self.partial = True
             if (
                 isinstance(exc, llm.StructuredOutputError)
@@ -395,6 +442,12 @@ class _Runner:
                 self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
                 self.log("token-budget", stage=stage, tier=tier, unit=unit)
                 return None
+            self.log(
+                "llm_usage", stage=stage, prompt_key=prompt_key, tier=tier, unit=unit,
+                input_tokens=int(getattr(client, "last_input_tokens", None) or estimated_input),
+                output_tokens=int(getattr(client, "last_output_tokens", None) or 0),
+                requested_cap=cap or None, estimated_input_tokens=estimated_input,
+            )
             reason = getattr(exc, "reason", None)
             message = llm._diagnostic(exc)
             self.errors.append({"stage": stage, "unit": unit, "error": message})
@@ -413,11 +466,11 @@ class _Runner:
             self.temperature_logged.add(tier)
             self.log("llm_temperature_dropped", tier=tier)
 
-    def _disable_tier(self, tier: str, stage: str) -> None:
+    def _disable_tier(self, tier: str, stage: str, reason: str = "") -> None:
         if tier in self.disabled_tiers:
             return
         self.disabled_tiers.add(tier)
-        self.log("llm_tier_disabled", stage=stage, tier=tier)
+        self.log("llm_tier_disabled", stage=stage, tier=tier, reason=reason)
 
     def memory(self):
         if self.memory_factory:
@@ -741,13 +794,28 @@ def _duplicates(run: _Runner) -> set[str]:
 
 
 def _cluster_key(run: _Runner, members: list[dict]) -> str:
+    descriptors = []
+    for point in members:
+        memory_id = _id(point)
+        if memory_id in run.snapshot.points:
+            descriptors.append(collector.cluster_member_descriptor(run.snapshot, memory_id))
+        else:
+            descriptors.append({
+                "memory_id": memory_id, "hash": _payload(point).get("hash") or "",
+                "dream_state": _meta(point).get("dream_state") or "active",
+                "encounter_count": _meta(point).get("encounter_count") or 1,
+                "categories": sorted(_meta(point).get("categories") or []),
+                "epistemic_status": _meta(point).get("epistemic_status") or "",
+                "tags": sorted(_meta(point).get("tags") or []),
+                "project_id": _meta(point).get("project_id") or "",
+                "origin": _meta(point).get("origin") or "",
+                "verbatim": _asserted(point), "session_id": _session(point, run.snapshot),
+            })
+    fast_model = str((run.cfg.llm or {}).get("model") or "")
+    smart_model = str((getattr(run.cfg, "llm_smart", {}) or {}).get("model") or fast_model)
     return collector.cluster_key(
-        run.cfg, pipeline_version="3.0.0", prompt_version="1",
-        fast_model=str((run.cfg.llm or {}).get("model") or ""),
-        smart_model=str((getattr(run.cfg, "llm_smart", {}) or {}).get("model") or ""),
-        members=[{"memory_id": _id(point), "hash": _payload(point).get("hash"),
-                  "dream_state": _meta(point).get("dream_state") or "active",
-                  "encounter_count": _meta(point).get("encounter_count") or 1} for point in members],
+        run.cfg, pipeline_version=DREAM_PIPELINE_VERSION, prompt_version=prompts.PROMPT_VERSION,
+        fast_model=fast_model, smart_model=smart_model, members=descriptors,
     )
 
 
@@ -982,6 +1050,10 @@ def _reflection(run: _Runner) -> None:
         if (len(members) < 2 or len(sessions) < 2
                 or any(not _active(point) or _id(point) in run.ambiguous for point in members)):
             continue
+        if key in run.snapshot.memo_cache:
+            run.memos.extend(run.snapshot.memo_cache[key])
+            run.memo_cache_hits += 1
+            continue
         result = run.call("smart", models.ReflectionBatch, [
             _record(point, snapshot=run.snapshot) for point in members
         ], "4", str(index), prompt_key="4.reflect")
@@ -993,7 +1065,7 @@ def _reflection(run: _Runner) -> None:
                 continue
             item = run.add("MEMO", stage="4", parents=memo.supporting_ids, text=memo.statement, cluster_key=key,
                            memo_kind=memo.kind, theme=memo.theme, project_id=memo.project_id,
-                           confidence=memo.confidence, llm_output=raw)
+                           confidence=memo.confidence, llm_output=raw, fresh=True)
             run.memos.append(item)
 
 
@@ -1003,16 +1075,25 @@ def _synthesis(run: _Runner) -> None:
     existing = [point for point in run.snapshot.points.values()
                 if _payload(point).get("origin") == "dream" and _payload(point).get("dream_kind") == "synthesis" and not _payload(point).get("archived")]
     claimed_artifacts: set[str] = set()
+    calls = 0
+    cap = int((getattr(run.cfg, "dream", {}) or {}).get("max_synthesis_calls_per_run", 10))
+    cap_reached = False
     for memo in run.memos:
-        if memo.get("memo_kind") not in ("pattern", "recurring_problem", "preference"):
+        if cap_reached:
+            break
+        if not memo.get("fresh", True) or memo.get("memo_kind") not in ("pattern", "recurring_problem", "preference"):
             continue
         parents = [_point(run.snapshot, value) for value in memo.get("parents") or []]
         if (any(_id(point) in run.ambiguous for point in parents)
                 or not reflector.synthesis_eligible(parents, run.cfg, provenance=run.snapshot.provenance)):
             continue
+        calls += 1
         result = run.call("smart", models.SynthesisProposal,
                           [_record(point, snapshot=run.snapshot) for point in parents] + [{"memo": memo.get("text")}], "5", memo["proposal_id"],
                           prompt_key="5.synthesis")
+        if calls >= cap and not cap_reached:
+            cap_reached = True
+            run.log("stage_cap_reached", stage="5", count=calls)
         if result is None:
             continue
         parsed, raw = result
@@ -1063,16 +1144,25 @@ def _synthesis(run: _Runner) -> None:
 def _procedures(run: _Runner) -> None:
     if not run.enabled("6"):
         return
+    calls = 0
+    cap = int((getattr(run.cfg, "dream", {}) or {}).get("max_procedure_calls_per_run", 10))
+    cap_reached = False
     for memo in run.memos:
-        if memo.get("memo_kind") not in ("trap", "recurring_problem"):
+        if cap_reached:
+            break
+        if not memo.get("fresh", True) or memo.get("memo_kind") not in ("trap", "recurring_problem"):
             continue
         parents = [_point(run.snapshot, value) for value in memo.get("parents") or []]
         if not parents:
             continue
         slices = [_slice(run, _id(point)) for point in parents[:3]]
+        calls += 1
         result = run.call("smart", models.ProcedureProposal,
                           [_record(point, info.get("text", ""), run.snapshot) for point, info in zip(parents[:3], slices)], "6", memo["proposal_id"],
                           prompt_key="6.procedure")
+        if calls >= cap and not cap_reached:
+            cap_reached = True
+            run.log("stage_cap_reached", stage="6", count=calls)
         if result is None:
             continue
         parsed, raw = result
@@ -1431,6 +1521,8 @@ def execute(cfg, snapshot, *, run_id: str, no_llm: bool = False, stages: str | N
         if any(item.get("validation", {}).get("status") != "VALIDATED" for item in group):
             for item in group:
                 previous = item.get("validation") or {}
+                if len(group) == 1 and previous.get("status") in ("REJECTED", "ABORTED_CAS"):
+                    continue
                 item["validation"] = {
                     "status": "REJECTED", "reject_rule": 3,
                     "reject_reason": "atomic-group-rejected",
@@ -1484,7 +1576,9 @@ def execute(cfg, snapshot, *, run_id: str, no_llm: bool = False, stages: str | N
         "cluster_keys": dict(run.snapshot.cluster_keys), "clean_clusters": run.snapshot.clean_clusters,
         "errors": run.errors, "llm_calls": run.llm_calls,
         "partial": run.partial or bool(run.errors) or validation.get("circuit_breaker") is not None,
-        "token_usage": run.budget.used, "wiki_pages": run.wiki_pages,
+        "token_usage": run.budget.used, "telemetry": run.telemetry(),
+        "warnings": config_mod.dream_config_warnings(cfg),
+        "wiki_pages": run.wiki_pages,
         "antiborges": {"active_atomic_chars": active_atomic, "active_artifact_chars": active_artifacts,
                        "wiki_bytes": existing_wiki_bytes + new_wiki_bytes, "projected_ratio": validator.projected_antiborges_ratio(
                            active_atomic_chars=active_atomic, active_artifact_chars=active_artifacts,

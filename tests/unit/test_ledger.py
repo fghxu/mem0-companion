@@ -22,7 +22,7 @@ for _p in (ROOT / "adapter", ROOT / "adapter" / "core"):
 LEDGER_TABLES = (
     "schema_meta", "memory_state", "memory_encounters", "memory_edges",
     "dream_counters", "dream_runs", "dream_checkpoints", "dream_cluster_cache",
-    "dream_artifacts", "dream_lineage", "dream_proposals", "dream_journal",
+    "dream_cluster_memos", "dream_artifacts", "dream_lineage", "dream_proposals", "dream_journal",
     "dream_open_questions", "dream_topic_pages",
 )
 USER_TABLES = tuple(t for t in LEDGER_TABLES if t != "schema_meta")
@@ -59,6 +59,22 @@ EXPECTED_DREAM_DEFAULTS = {
     "synthesis_min_sessions": 2,
     "max_cluster_size": 20,
     "max_clusters_per_run": 25,
+    "max_cluster_prompt_tokens": 8000,
+    "stage_output_tokens": {
+        "2B.transcript": 800,
+        "2B.recall": 400,
+        "2B.triage": 800,
+        "2C.reask": 800,
+        "3.consolidate": 1000,
+        "4.reflect": 1600,
+        "5.synthesis": 1000,
+        "5.refresh": 1000,
+        "6.procedure": 1400,
+        "7A.categories": 800,
+        "7B.orientation": 1200,
+    },
+    "max_synthesis_calls_per_run": 10,
+    "max_procedure_calls_per_run": 10,
     "max_mutations_per_run": 50,
     "max_decay_mutations_per_run": 500,
     "max_label_mutations_per_run": 200,
@@ -170,6 +186,41 @@ def test_drm_0_2_reopen_existing_ledger_keeps_rows_and_single_version(make_cfg):
         _close(led2)
 
 
+def test_drm_cost_24_cluster_memos_schema(make_cfg):
+    """DRM-COST-24: durable memos have the specified key and run index."""
+    from mem0_adapter import ledger
+
+    led = _open(make_cfg())
+    try:
+        con = ledger_con(led)
+        assert ledger.SCHEMA_VERSION == "2"
+        assert con.execute(
+            "SELECT value FROM schema_meta WHERE key='schema_version'"
+        ).fetchone()[0] == "2"
+        columns = [row[1] for row in con.execute(
+            "PRAGMA table_info(dream_cluster_memos)"
+        )]
+        assert columns == [
+            "user_id", "cluster_key", "memo_index", "memo_id", "run_id", "kind",
+            "theme", "statement", "project_id", "supporting_ids_json", "confidence",
+            "raw_json", "created_at",
+        ]
+        primary_key = [row[1] for row in con.execute(
+            "PRAGMA table_info(dream_cluster_memos)"
+        ) if row[5]]
+        assert primary_key == ["user_id", "cluster_key", "memo_index"]
+        indexes = {
+            row[0]: [info[2] for info in con.execute(f"PRAGMA index_info({row[0]})")]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND tbl_name='dream_cluster_memos'"
+            )
+        }
+        assert indexes["idx_memos_run"] == ["user_id", "run_id"]
+    finally:
+        _close(led)
+
+
 def test_drm_0_2_every_memory_table_has_user_id(make_cfg):
     """DRM-0.3: every table that holds memory data carries user_id."""
     cfg = make_cfg()
@@ -251,6 +302,24 @@ def test_drm_0_3_state_row_is_user_scoped(make_cfg):
     finally:
         _close(led_a)
         _close(led_b)
+
+
+def test_upsert_state_preserves_omitted_dream_fields(make_cfg):
+    cfg = make_cfg()
+    led = _open(cfg)
+    try:
+        led.upsert_state(
+            "m1", kind="atomic", epistemic_status="transcript_verified",
+            last_dreamed_hash="h1", last_dream_run_id="run-1",
+        )
+        led.upsert_state("m1", encounter_count=2)
+        state = led.get_state("m1")
+        assert state["encounter_count"] == 2
+        assert state["epistemic_status"] == "transcript_verified"
+        assert state["last_dreamed_hash"] == "h1"
+        assert state["last_dream_run_id"] == "run-1"
+    finally:
+        _close(led)
 
 
 def test_drm_0_3_edges_primary_key_includes_user_id(make_cfg):
