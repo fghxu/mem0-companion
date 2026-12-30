@@ -397,7 +397,7 @@ Three separate deterministic paths carry the `2A` label:
   - `CONTRADICTED_NO_FIX` → `QUARANTINE`, fields `archived=true`, `dream_state="quarantined"`, `epistemic_status="quarantined"`;
   - `CONTRADICTED_CORRECTABLE` with non-empty `corrected_text` → two proposals in one atomic group: a `CORRECTION` insert (`dream_kind="correction"`, category `problems_and_fixes`, epistemic `corrected`) and a `SUPERSEDE` patch on the original (`archived=true`, `dream_state="superseded"`, `superseded_by=<new artifact id>`) plus ledger edge `corrects`. If `corrected_text` is missing, the verdict is skipped.
 
-Every transcript verdict with `evidence_quote` must later pass Stage 9 grounding; quotes from lines rendered as truncated are rejected.
+Every transcript verdict with `evidence_quote` must later pass Stage 9 grounding; quotes from lines rendered as truncated are rejected. After three rejected Stage 2B proposals with rule 3 or 5 newer than the payload `updated_at`, the collector skips the memory for verification until payload `updated_at` changes.
 
 **Recall verification (`_recall_verification`)** runs next, even though its LLM stage label is `2B`:
 

@@ -861,10 +861,24 @@ def collect(
         snapshot.sessions = sessions
         candidates_by_id: dict[str, str] = {}
         state_needs_verify: dict[str, bool] = {}
+        # A rejected verdict saves nothing, so without a limit the same memory is judged on every run.
+        rejected_at: dict[str, list[str]] = {}
+        for memory_id, created_at in led.con.execute(
+            "SELECT target_memory_id,created_at FROM dream_proposals "
+            "WHERE user_id=? AND stage='2B' AND status='REJECTED' AND reject_rule IN (3,5)",
+            (led.user_id,),
+        ):
+            rejected_at.setdefault(str(memory_id), []).append(created_at)
         for memory_id, point in snapshot.points.items():
             if point["classification"] != "atomic":
                 continue
             if (point.get("payload") or {}).get("archived"):
+                continue
+            changed_at = _parse_time((point.get("payload") or {}).get("updated_at"))
+            if sum(
+                changed_at is None or _parse_time(at) > changed_at
+                for at in rejected_at.get(memory_id, ())
+            ) >= 3:
                 continue
             provenance = provenance_by_id.get(memory_id) or {}
             state = states_by_id.get(memory_id)

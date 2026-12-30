@@ -1,6 +1,7 @@
 """Offline TDD coverage for Dream partial-resume collector behavior."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from conftest import FakeQdrantRest, seed_session_row
@@ -11,6 +12,24 @@ def _insert_run(led, run_id, status, *, started_at="2026-01-01", completed_at=No
         "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,"
         "data_dir,started_at,heartbeat_at,completed_at) VALUES(?,?,'cli','apply','3.2.0','2',?,?,?,?,?)",
         (run_id, led.user_id, status, "data", started_at, started_at, completed_at),
+    )
+
+
+def _insert_rejected_verification(led, run_id, memory_id, *, proposal_id,
+                                  reject_rule=5, stage="2B", created_at="2026-01-01"):
+    proposal = {
+        "proposal_id": proposal_id,
+        "stage": stage,
+        "action_type": "VERIFY",
+        "target_memory_id": memory_id,
+    }
+    led.con.execute(
+        "INSERT INTO dream_proposals(proposal_id,user_id,run_id,stage,action_type,status,"
+        "reject_rule,reject_reason,cluster_key,source_memory_ids_json,target_memory_id,"
+        "proposal_json,created_at) VALUES(?,?,?,?,'VERIFY','REJECTED',?,'quote-not-in-slice',"
+        "'','[]',?,?,?)",
+        (proposal_id, led.user_id, run_id, stage, reject_rule,
+         memory_id, json.dumps(proposal), created_at),
     )
 
 
@@ -328,6 +347,107 @@ def test_archived_atomic_memory_is_not_queued_for_verification(make_cfg):
         )
         assert snapshot.verification_queue == ["active-older"]
         assert "archived-newest" not in snapshot.verification_queue
+    finally:
+        led.close()
+        registry.close()
+
+
+def _seed_unverified_memory(cfg, *, data="A sufficiently long technical fact about port 6333."):
+    from mem0_adapter.provenance import Registry
+
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("m1", {
+        "user_id": cfg.user_id, "data": data, "hash": "h1",
+        "updated_at": "2026-01-01T00:00:00Z", "rev": 1,
+    }, [1.0, 0.0])
+    registry = Registry(Path(cfg.data_dir) / "provenance.db")
+    seed_session_row(registry, cfg.machine_id, "s1")
+    registry.link_memory("m1", cfg.machine_id, "s1", text_hash="h1")
+    registry.con.execute("UPDATE sessions SET updated_at='2025-01-01' WHERE session_id='s1'")
+    registry.con.execute(
+        "UPDATE memories SET created_at='2026-01-01',updated_at='2026-01-01' WHERE memory_id='m1'"
+    )
+    registry.con.commit()
+    return qdrant, registry
+
+
+def test_three_rejected_verification_proposals_skip_until_payload_updated_at_changes(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector
+
+    cfg = make_cfg()
+    qdrant, registry = _seed_unverified_memory(cfg)
+    led = ledger.open_ledger(cfg)
+    try:
+        _insert_run(led, "old-run", "COMPLETED")
+        for index, rule in enumerate((5, 3, 5)):
+            _insert_rejected_verification(
+                led, "old-run", "m1", proposal_id=f"rejected-{index}",
+                reject_rule=rule, created_at=f"2026-02-0{index + 1}T00:00:00Z",
+            )
+        led.con.commit()
+
+        skipped = collector.collect(
+            cfg, qdrant=qdrant, led=led, registries=[registry],
+            run_started_at="2026-04-01T00:00:00Z",
+        )
+        assert "m1" not in skipped.verification_queue
+
+        qdrant.points["m1"]["updated_at"] = "2026-03-01T00:00:00Z"
+        retried = collector.collect(
+            cfg, qdrant=qdrant, led=led, registries=[registry],
+            run_started_at="2026-04-01T00:00:00Z",
+        )
+        assert "m1" in retried.verification_queue
+    finally:
+        led.close()
+        registry.close()
+
+
+def test_verification_retry_limit_ignores_old_and_out_of_scope_rejections(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector
+
+    cfg = make_cfg()
+    qdrant, registry = _seed_unverified_memory(cfg)
+    led = ledger.open_ledger(cfg)
+    try:
+        _insert_run(led, "old-run", "COMPLETED")
+        for index in range(3):
+            _insert_rejected_verification(
+                led, "old-run", "m1", proposal_id=f"old-{index}",
+                created_at=f"2025-12-0{index + 1}T00:00:00Z",
+            )
+        _insert_rejected_verification(
+            led, "old-run", "m1", proposal_id="other-stage",
+            stage="2A", created_at="2026-02-01T00:00:00Z",
+        )
+        _insert_rejected_verification(
+            led, "old-run", "m1", proposal_id="other-rule",
+            reject_rule=9, created_at="2026-02-02T00:00:00Z",
+        )
+        led.con.commit()
+        snapshot = collector.collect(
+            cfg, qdrant=qdrant, led=led, registries=[registry],
+            run_started_at="2026-04-01T00:00:00Z",
+        )
+        assert "m1" in snapshot.verification_queue
+
+        for index, rule in enumerate((5, 3)):
+            _insert_rejected_verification(
+                led, "old-run", "m1", proposal_id=f"fresh-{index}",
+                reject_rule=rule, created_at=f"2026-02-1{index + 1}T00:00:00Z",
+            )
+        _insert_rejected_verification(
+            led, "old-run", "m1", proposal_id="fresh-2",
+            created_at="2026-02-13T00:00:00Z",
+        )
+        led.con.commit()
+        exhausted = collector.collect(
+            cfg, qdrant=qdrant, led=led, registries=[registry],
+            run_started_at="2026-04-01T00:00:00Z",
+        )
+        assert "m1" not in exhausted.verification_queue
     finally:
         led.close()
         registry.close()
