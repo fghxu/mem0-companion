@@ -864,6 +864,8 @@ def collect(
         for memory_id, point in snapshot.points.items():
             if point["classification"] != "atomic":
                 continue
+            if (point.get("payload") or {}).get("archived"):
+                continue
             provenance = provenance_by_id.get(memory_id) or {}
             state = states_by_id.get(memory_id)
             payload_hash = (point.get("payload") or {}).get("hash")

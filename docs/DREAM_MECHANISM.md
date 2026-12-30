@@ -276,7 +276,7 @@ Before stage logic runs, the collector and runtime apply these filters:
 
 ### 4.2 Verification queue
 
-For every `atomic` point, the collector uses provenance `created_at`/`updated_at` as the candidate timestamp, falling back to `memory_state.updated_at` and then `run_started_at`. `memory_state.updated_at` and `memory_encounters.seen_at` do not independently create verification candidates. A candidate is added when:
+For every active `atomic` point, the collector uses provenance `created_at`/`updated_at` as the candidate timestamp, falling back to `memory_state.updated_at` and then `run_started_at`. `memory_state.updated_at` and `memory_encounters.seen_at` do not independently create verification candidates. Archived atomic points are excluded before candidate tracking so they cannot be re-added by session seeding. A candidate is added when:
 
 - the memory has no state, has no `epistemic_status`, or has `memory_state.last_dreamed_hash` different from the Qdrant payload `hash`.
 

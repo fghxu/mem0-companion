@@ -285,3 +285,49 @@ def test_changed_payload_hash_requeues_verified_memory(make_cfg):
     finally:
         led.close()
         registry.close()
+
+
+def test_archived_atomic_memory_is_not_queued_for_verification(make_cfg):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector
+    from mem0_adapter.provenance import Registry
+
+    cfg = make_cfg(config_json={"dream": {"max_verifications_per_run": 1}})
+    qdrant = FakeQdrantRest()
+    registry = Registry(Path(cfg.data_dir) / "provenance.db")
+    for memory_id, archived, stamp in (
+        ("archived-newest", True, "2026-03-01T00:00:00Z"),
+        ("active-older", False, "2026-02-01T00:00:00Z"),
+    ):
+        qdrant.add_point(memory_id, {
+            "user_id": cfg.user_id, "data": memory_id, "hash": f"h-{memory_id}",
+            "archived": archived, "updated_at": stamp, "rev": 1,
+        }, [1.0, 0.0])
+        session_id = f"session-{memory_id}"
+        seed_session_row(registry, cfg.machine_id, session_id)
+        registry.link_memory(memory_id, cfg.machine_id, session_id, text_hash=f"h-{memory_id}")
+        registry.con.execute(
+            "UPDATE sessions SET updated_at='2026-03-01T00:00:00Z' WHERE session_id=?",
+            (session_id,),
+        )
+        registry.con.execute(
+            "UPDATE memories SET created_at=?,updated_at=? WHERE memory_id=?",
+            (stamp, stamp, memory_id),
+        )
+    registry.con.commit()
+    led = ledger.open_ledger(cfg)
+    try:
+        led.con.execute(
+            "INSERT INTO dream_checkpoints(user_id,pipeline_version,watermark_at,total_runs) "
+            "VALUES(?,?,?,1)", (cfg.user_id, "3.2.0", "2026-01-01T00:00:00Z"),
+        )
+        led.con.commit()
+        snapshot = collector.collect(
+            cfg, qdrant=qdrant, led=led, registries=[registry],
+            run_started_at="2026-04-01T00:00:00Z",
+        )
+        assert snapshot.verification_queue == ["active-older"]
+        assert "archived-newest" not in snapshot.verification_queue
+    finally:
+        led.close()
+        registry.close()
