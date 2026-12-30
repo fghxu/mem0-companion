@@ -6,11 +6,11 @@ from pathlib import Path
 from conftest import FakeQdrantRest, seed_session_row
 
 
-def _insert_run(led, run_id, status):
+def _insert_run(led, run_id, status, *, started_at="2026-01-01", completed_at=None):
     led.con.execute(
         "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,"
-        "data_dir,started_at,heartbeat_at) VALUES(?,?,'cli','apply','3.2.0','2',?,?,?,?)",
-        (run_id, led.user_id, status, "data", "2026-01-01", "2026-01-01"),
+        "data_dir,started_at,heartbeat_at,completed_at) VALUES(?,?,'cli','apply','3.2.0','2',?,?,?,?,?)",
+        (run_id, led.user_id, status, "data", started_at, started_at, completed_at),
     )
 
 
@@ -112,6 +112,35 @@ def test_mixed_run_memo_rows_ignore_partial_rows_and_use_latest_completed(make_c
         monkeypatch.setattr(collector, "_cluster", fake_cluster)
         snapshot = collector.collect(cfg, qdrant=qdrant, led=led, registries=[])
         assert [memo["text"] for memo in snapshot.memo_cache["k1"]] == ["latest completed memo"]
+    finally:
+        led.close()
+
+
+def test_latest_completed_memo_run_uses_run_timestamps_not_run_id(make_cfg, monkeypatch):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import collector
+
+    cfg = make_cfg()
+    qdrant = FakeQdrantRest()
+    qdrant.add_point("a", {"user_id": cfg.user_id, "data": "fact", "hash": "h"}, [1.0])
+    led = ledger.open_ledger(cfg)
+    try:
+        _insert_run(led, "run-z-older", "COMPLETED",
+                    started_at="2026-01-01", completed_at="2026-01-02")
+        _insert_run(led, "run-a-newer", "COMPLETED",
+                    started_at="2026-02-01", completed_at="2026-02-02")
+        _insert_memo(led, "run-z-older", "k1", "older completed memo", memo_index=0)
+        _insert_memo(led, "run-a-newer", "k1", "newer completed memo", memo_index=1)
+        led.con.commit()
+
+        def fake_cluster(snapshot, cfg, **kwargs):
+            snapshot.clusters = [["a", "b"]]
+            snapshot.cluster_keys = {("a", "b"): "k1"}
+            return snapshot.clusters
+
+        monkeypatch.setattr(collector, "_cluster", fake_cluster)
+        snapshot = collector.collect(cfg, qdrant=qdrant, led=led, registries=[])
+        assert [memo["text"] for memo in snapshot.memo_cache["k1"]] == ["newer completed memo"]
     finally:
         led.close()
 

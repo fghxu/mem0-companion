@@ -557,6 +557,45 @@ and `test_cache_key_covers_all_member_descriptor_fields`:**
 - Add an assertion with provenance timestamp after the watermark to cover the
   pinned-watermark bug: verified hash-matching memory stays out of the queue.
 
+### TR-RESUME-27 — Completed-run memo ordering uses run timestamps
+
+**Requirements:** DRM-RESUME-86
+
+- Two completed runs with opposite run-ID vs timestamp ordering (`run-z-older`
+  earlier, `run-a-newer` later) must load only the newer run's memo rows.
+- NULL/empty `completed_at` falls back to `started_at`; ties break by
+  `started_at`, `run_id`, `memo_index`.
+
+### TR-RESUME-28 — Completed run with zero memos clears prior memo rows
+
+**Requirements:** DRM-RESUME-87, 88
+
+- Insert completed-run memo rows for `k1`; run a completed pipeline that
+  evaluates `k1` and produces no memo proposals.
+- Assert no `dream_cluster_memos` rows remain for `k1`.
+
+### TR-RESUME-29 — Mismatch and PROCESSED clarifications
+
+**Requirements:** DRM-RESUME-90, 91
+
+- A dict mismatch with an unknown proposal ID and a target mapped to a
+  submitted cluster operation blocks that cluster.
+- A target shared by two complete clusters plus a global operation blocks both
+  clusters on readback mismatch.
+- A global applied proposal with no explicit `cluster_key` never marks a
+  complete cluster `PROCESSED` in the resumable path.
+
+### TR-RESUME-30 — Finalization failure leaves no new cache/memo rows
+
+**Requirements:** DRM-RESUME-94
+
+- Monkeypatch `_finish_run` to raise before/after its commit and monkeypatch
+  `_persist_run_memos` to raise after writing: the run returns `FAILED`, no
+  new cache or memo rows exist for that run, and the persisted FAILED summary
+  has `cluster_cache == {}`.
+- Existing commit/journal/recovery tests remain the coverage for already-
+  committed Qdrant/journal side effects.
+
 ---
 
 ## F. Non-regression suite

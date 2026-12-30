@@ -140,7 +140,15 @@ def _finish_run(led, run_id: str, status: str, summary: dict, error: str | None 
     led.con.commit()
 
 
-def _persist_run_memos(led, run_id: str, proposals: list[dict]) -> None:
+def _persist_run_memos(led, run_id: str, proposals: list[dict], *,
+                       cluster_keys: set[str] | None = None, commit: bool = True) -> None:
+    keys = sorted({str(key) for key in (cluster_keys or set()) if key})
+    if keys:
+        placeholders = ",".join("?" for _ in keys)
+        led.con.execute(
+            f"DELETE FROM dream_cluster_memos WHERE user_id=? AND cluster_key IN ({placeholders})",
+            (led.user_id, *keys),
+        )
     grouped: dict[str, list[dict]] = {}
     for proposal in proposals:
         if str(proposal.get("stage")) != "4" or proposal.get("action_type") != "MEMO":
@@ -166,7 +174,8 @@ def _persist_run_memos(led, run_id: str, proposals: list[dict]) -> None:
                     _now_iso(),
                 ),
             )
-    led.con.commit()
+    if commit:
+        led.con.commit()
 
 
 def _store_proposals(led, run_id: str, proposals: list[dict]) -> None:
@@ -395,9 +404,13 @@ def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None, *, stages
         processed = _proposal_cluster_keys(snapshot, proposals)
     else:
         applied = {str(value) for value in applied_ids or []}
-        processed = _proposal_cluster_keys(
-            snapshot, [item for item in proposals if str(item.get("proposal_id")) in applied]
-        )
+        selected = [item for item in proposals if str(item.get("proposal_id")) in applied]
+        if complete_keys is not None:
+            processed = {
+                str(item.get("cluster_key")) for item in selected if item.get("cluster_key")
+            }
+        else:
+            processed = _proposal_cluster_keys(snapshot, selected)
     evaluated_clusters = getattr(snapshot, "evaluated_clusters", None)
     if evaluated_clusters is None:
         evaluated_clusters = [
@@ -416,7 +429,7 @@ def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None, *, stages
     }
 
 
-def _persist_cluster_cache(led, run_id: str, snapshot, statuses: dict[str, str]) -> None:
+def _persist_cluster_cache(led, run_id: str, snapshot, statuses: dict[str, str], *, commit: bool = True) -> None:
     for members, key in getattr(snapshot, "cluster_keys", {}).items():
         if key not in statuses:
             continue
@@ -425,6 +438,20 @@ def _persist_cluster_cache(led, run_id: str, snapshot, statuses: dict[str, str])
             "(user_id,cluster_key,status,member_count,run_id,evaluated_at) VALUES(?,?,?,?,?,?)",
             (led.user_id, key, statuses.get(key, "CLEAN"), len(members), run_id, _now_iso()),
         )
+    if commit:
+        led.con.commit()
+
+
+def _discard_final_persistence(led, run_id: str) -> None:
+    led.con.rollback()
+    led.con.execute(
+        "DELETE FROM dream_cluster_cache WHERE run_id=? AND user_id=?",
+        (run_id, led.user_id),
+    )
+    led.con.execute(
+        "DELETE FROM dream_cluster_memos WHERE run_id=? AND user_id=?",
+        (run_id, led.user_id),
+    )
     led.con.commit()
 
 
@@ -484,39 +511,45 @@ def _commit_blocked_clusters(proposals: list[dict], operations: list[dict],
         for proposal in proposals if proposal.get("proposal_id") is not None
     }
     applied = {str(value) for value in applied_ids or set()}
-
-    def cluster_key_for(proposal_id: str) -> str:
-        proposal = proposals_by_id.get(proposal_id) or {}
-        key = str(proposal.get("cluster_key") or "")
-        return key if key in complete_keys else ""
-
+    submitted_cluster_keys: dict[str, str] = {}
+    target_keys: dict[str, set[str]] = {}
     blocked: set[str] = set()
+
     for operation in operations:
         proposal_id = str(operation.get("proposal_id") or "")
-        if proposal_id and proposal_id not in applied:
-            key = cluster_key_for(proposal_id)
-            if key:
-                blocked.add(key)
+        proposal = proposals_by_id.get(proposal_id) or {}
+        key = str(proposal.get("cluster_key") or "")
+        if not proposal_id or key not in complete_keys:
+            continue
+        submitted_cluster_keys[proposal_id] = key
+        if proposal_id not in applied:
+            blocked.add(key)
+        target = str(operation.get("target_memory_id") or "")
+        if target:
+            target_keys.setdefault(target, set()).add(key)
 
-    mismatch_targets: set[str] = set()
     for failure in commit_result.get("mismatches") or []:
+        proposal_id = ""
+        target = ""
         if isinstance(failure, dict):
             proposal_id = str(failure.get("proposal_id") or "")
-            if proposal_id and proposal_id not in applied:
-                key = cluster_key_for(proposal_id)
-                if key:
-                    blocked.add(key)
             target = str(failure.get("target_memory_id") or failure.get("memory_id") or "")
         else:
-            target = str(failure or "")
+            value = str(failure or "")
+            if value in submitted_cluster_keys:
+                blocked.add(submitted_cluster_keys[value])
+                continue
+            if value in proposals_by_id:
+                # A known global or unsubmitted proposal ID is not a target.
+                continue
+            target = value
+        if proposal_id and proposal_id in submitted_cluster_keys:
+            blocked.add(submitted_cluster_keys[proposal_id])
         if target:
-            mismatch_targets.add(target)
-    if mismatch_targets:
-        for operation in operations:
-            if str(operation.get("target_memory_id") or "") in mismatch_targets:
-                key = cluster_key_for(str(operation.get("proposal_id") or ""))
-                if key:
-                    blocked.add(key)
+            # A readback mismatch is target-level truth: every complete cluster
+            # that submitted an operation to that target is unsafe to cache,
+            # even when a global or shared operation also touched it.
+            blocked.update(target_keys.get(target, set()))
     return blocked
 
 
@@ -558,6 +591,7 @@ def run(
             led = led or ledger_mod.open_ledger(cfg)
             run_id = new_run_id()
             started_at = _now_iso()
+            final_persistence_started = False
             mode = "orient" if orient_only else str(mode or dream.get("mode") or "plan")
             try:
                 resource_error = resources.check(cfg)
@@ -732,13 +766,23 @@ def run(
                     persist_cache = bool(cache_statuses) and not orient_only and (
                         (mode == "apply" and complete_keys is not None
                          and status in {"COMPLETED", "PARTIAL"})
-                        or (status == "COMPLETED" and complete_keys is None)
+                        or (mode == "apply" and status == "COMPLETED" and complete_keys is None)
                     )
+                    final_persistence_started = True
                     if persist_cache:
-                        _persist_cluster_cache(led, run_id, snapshot, cache_statuses)
+                        _persist_cluster_cache(led, run_id, snapshot, cache_statuses, commit=False)
                     if (mode == "apply" and not no_llm and not orient_only
                             and status == "COMPLETED"):
-                        _persist_run_memos(led, run_id, proposals)
+                        memo_keys = set(cache_statuses) | {
+                            str(proposal.get("cluster_key"))
+                            for proposal in proposals
+                            if str(proposal.get("stage")) == "4"
+                            and proposal.get("action_type") == "MEMO"
+                            and proposal.get("cluster_key")
+                        }
+                        _persist_run_memos(
+                            led, run_id, proposals, cluster_keys=memo_keys, commit=False,
+                        )
                     summary["cluster_cache"] = cache_statuses
                     public_commit_result = {
                         key: value for key, value in commit_result.items()
@@ -753,6 +797,8 @@ def run(
                         "telemetry": summary["telemetry"], "warnings": summary["warnings"],
                     }
             except collector_mod.Stage1TimeoutError:
+                if final_persistence_started:
+                    _discard_final_persistence(led, run_id)
                 _finish_run(led, run_id, "FAILED", {}, "stage1-timeout", cfg=cfg)
                 _write_log(cfg, "run_failed", run_id=run_id, error="stage1-timeout")
                 return {
@@ -762,7 +808,11 @@ def run(
                 }
             except Exception as exc:
                 message = _diagnostic(exc)
-                failure_summary = locals().get("summary") or {}
+                failure_summary = dict(locals().get("summary") or {})
+                if final_persistence_started:
+                    _discard_final_persistence(led, run_id)
+                    if failure_summary:
+                        failure_summary["cluster_cache"] = {}
                 errors = failure_summary.get("errors") or [{"error": message}]
                 _finish_run(led, run_id, "FAILED", {
                     **failure_summary, "errors": errors, "error": message,

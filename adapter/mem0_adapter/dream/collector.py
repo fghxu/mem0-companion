@@ -962,7 +962,8 @@ def collect(
                 "FROM dream_cluster_memos m "
                 "JOIN dream_runs r ON r.run_id=m.run_id AND r.user_id=m.user_id "
                 f"WHERE m.user_id=? AND r.status='COMPLETED' AND m.cluster_key IN ({placeholders}) "
-                "ORDER BY m.cluster_key,m.run_id DESC,m.memo_index",
+                "ORDER BY m.cluster_key,COALESCE(r.completed_at,r.started_at) DESC,"
+                "r.started_at DESC,r.run_id DESC,m.memo_index",
                 (led.user_id, *keys),
             )) if hasattr(led.con, "execute") and _table_columns(led.con, "dream_cluster_memos") else []
             rows_by_cluster: dict[str, list[dict]] = {}

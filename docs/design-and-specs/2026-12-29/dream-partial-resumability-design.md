@@ -469,9 +469,12 @@ resolved as follows and are authoritative:
 
 1. **Commit filtering is proposal-scoped, not a commit/journal state machine.**
    Only submitted operations from proposals with an explicit `cluster_key` can
-   block a cluster. No mapping by shared targets, parents, wiki sources, legacy
-   journal rows, or raw failure strings. Unmapped failures never clear all
-   cacheable statuses. See revised Section 5.2 and `DRM-RESUME-34`/`35`.
+   block a cluster. Unapplied proposals are not mapped by targets, parents,
+   wiki sources, legacy journal rows, or raw failure strings. A readback
+   mismatch is target-level truth and blocks every complete cluster that
+   submitted an operation to that target (see Section 13). Unmapped non-mismatch
+   failures never clear all cacheable statuses. See revised Section 5.2 and
+   `DRM-RESUME-34`/`35`.
 2. **Partial runs write no Stage 4 memos.** Memos are persisted only when the
    final run status is `COMPLETED`. This removes the completed-row replacement
    hazard and failure-path memo ambiguity. Collector loads only completed-run
@@ -486,3 +489,22 @@ resolved as follows and are authoritative:
    applied set as empty, producing `CLEAN` for eligible complete keys.
 6. **Legacy pipelines without `cluster_progress`** keep the pre-patch
    completed-only cache persistence with no new filtering.
+
+## 13. Second-round ambiguity resolutions (validation review)
+
+These answers are authoritative for the implementation and tests.
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Cache key excludes categories while clustering uses them | Keep cache key v3 without categories. Categories only affect cluster membership; member IDs are part of the key, so any membership change produces a new key. Cluster-stage prompts do not read categories, so the same member set with different category metadata is safe to reuse. Add a spec note; do not include categories in the key and do not change clustering. |
+| 2 | "Latest completed run" ordering | Order by `COALESCE(completed_at, started_at) DESC`, then `started_at DESC`, then `run_id DESC`, then `memo_index`. ISO timestamps compare lexicographically; NULL/empty `completed_at` falls back to `started_at`. |
+| 3 | Completed-run memo replacement and rollback | A `COMPLETED` run replaces the entire memo set for each cluster key it evaluated (delete prior rows for those keys, insert its memos). No per-run history; schema stays unchanged. Rollback removes the rolled-back run's rows and does not restore the previous memo set; losing memo cache only causes safe Stage 4 re-reflection next time. |
+| 4 | Newest completed run has no memos | That run still replaces the memo set for evaluated cluster keys, clearing older rows. Collector additionally picks only the latest completed run's rows. Older completed memos are never used when a newer completed run evaluated the key. |
+| 5 | Write failures, aborts, conflicts | No direct inspection of diagnostic result fields. The applied-ID union (commit result `applied_proposal_ids` + `dream_journal` `APPLIED` + `dream_proposals` `APPLIED`) is authoritative because `commit_core` records per-proposal `REJECTED`/`ABORTED_CAS`/`SKIPPED` outcomes for write failures, CAS aborts, and coalesce conflicts. Submitted cluster-scoped proposals absent from the union block their cluster. |
+| 6 | Mismatch precedence | Block by submitted `proposal_id` when present and known; additionally block by `target_memory_id` when present. A known proposal ID is not treated as a target. An unknown proposal ID does not prevent target-level blocking if the target maps to submitted cluster-scoped operations. |
+| 7 | Shared targets and global failures | Target readback mismatch blocks every complete cluster that submitted an operation to that target, even if a global or shared operation also touched it. Global stage failures without a mismatch do not block anything. Shared-target ambiguity suppresses only non-mismatch mapping, never mismatch blocking. |
+| 8 | `PROCESSED` status mapping | In the resumable path (`complete_keys` supplied), only applied proposals with an explicit `cluster_key` count toward `PROCESSED`. Legacy path (`complete_keys=None`) keeps `_proposal_cluster_keys` target/parent/source mapping. Status is diagnostic; both statuses skip. |
+| 9 | Stage 5/6 per-run caps | Cap-limited clusters remain complete and cacheable. Caps are intentional per-run best-effort limits and do not set `run.partial`. Pending memos are not tracked as deferred work in this patch; marking the cluster incomplete would not help because cached completed-run memos are `fresh=False` and Stage 5/6 skip them. |
+| 10 | Malformed `cluster_progress` | Fail closed for cache writes (persist no new cache rows) without failing the run; ignore unknown cluster keys by intersecting with snapshot evaluated/complete keys. |
+| 11 | Failure after commit/finalization | Cache and memo writes share the final run-status transaction (`commit=False` until `_finish_run`). On finalization exception, roll back uncommitted writes, delete any rows for that run, clear `summary.cluster_cache`, and mark `FAILED`. Do not roll back already-committed Qdrant/journal/checkpoint side effects; existing journal/rollback/reconcile remains the recovery path. |
+| 12 | `SKIPPED` commit result | Preserve the existing normalization: `SKIPPED` becomes `PARTIAL` when the pipeline is partial, otherwise `COMPLETED`. In real `commit_core`, non-empty operation batches that reject everything return `PARTIAL`; `SKIPPED` is for empty-operation/legacy embedded committers. Completed cache/memo rules still apply, and any submitted unapplied cluster-scoped proposal still blocks its cluster. |

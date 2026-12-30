@@ -107,8 +107,10 @@ version/material, and partial-run cache persistence).
 - **DRM-RESUME-32** When `complete_keys` is provided:
   - only evaluated cluster keys that are also in `complete_keys` may appear in
     the returned mapping;
-  - a returned key is `PROCESSED` when at least one applied proposal maps to
-    it, otherwise `CLEAN`;
+  - a returned key is `PROCESSED` when at least one applied proposal **with an
+    explicit `cluster_key` equal to that key** maps to it, otherwise `CLEAN`;
+    global proposals mapped only by target/parents MUST NOT mark a cluster
+    `PROCESSED` in this path;
   - keys not in `complete_keys` are omitted (never returned as `CLEAN`);
   - when `applied_ids` is `None`, the applied set is empty and every eligible
     complete key is `CLEAN`.
@@ -117,28 +119,37 @@ version/material, and partial-run cache persistence).
   writes no cache statuses.
 - **DRM-RESUME-34** After commit, for the new resumable path
   (`complete_keys is not None`), a complete cluster key MUST be excluded from
-  cacheable statuses only when:
+  cacheable statuses when:
   - a proposal with a non-empty `cluster_key` equal to that key, whose
     operation was submitted in the pipeline's `result["operations"]`, has a
     `proposal_id` not present in the applied set (the applied set combines the
     commit result's `applied_proposal_ids`, `dream_journal` rows with
-    `status='APPLIED'`, and `dream_proposals` rows with `status='APPLIED'`); or
-  - a commit readback mismatch names a target used by one of that cluster's
-    submitted operations (or the mismatch entry names its proposal id).
+    `status='APPLIED'`, and `dream_proposals` rows with `status='APPLIED'`);
+    or
+  - a commit readback mismatch names one of that cluster's submitted
+    `proposal_id` values or one of its submitted operation targets.
+
+  For readback mismatches, target-level truth wins: every complete cluster that
+  submitted an operation to the mismatched target is blocked, even when a
+  shared or global operation also touched that target. A dict mismatch entry
+  blocks by `proposal_id` when it names a submitted cluster-scoped proposal
+  and additionally blocks by `target_memory_id` when that target maps to
+  submitted cluster-scoped operations. A string mismatch is treated as a
+  submitted/completed proposal ID if it matches one, otherwise as a target.
 
   The following MUST NOT block a cluster:
   - proposals rejected during validation whose operations were not submitted;
   - global-stage proposals or operations lacking an explicit `cluster_key`
-    (for example `2B.transcript`, `2B.recall`, `5.refresh`, `7A.categories`,
-    `7B.orientation`, `7C` wiki), even when they target a cluster member;
+    when they fail without a target readback mismatch;
   - legacy operations without a `proposal_id`;
   - write-failure strings or journal rows that do not map to a submitted
-    cluster-scoped proposal.
-- **DRM-RESUME-35** A failure that cannot be mapped to a submitted
+    cluster-scoped proposal through the applied set.
+- **DRM-RESUME-35** A non-mismatch failure that cannot be mapped to a submitted
   cluster-scoped proposal MUST NOT clear the run's cacheable statuses and MUST
-  NOT make the run fail closed for caching. Mapping MUST NOT infer cluster
-  membership from shared targets, parent citations, wiki sources, or legacy
-  journal rows.
+  NOT make the run fail closed for caching. Mapping of unapplied proposals
+  MUST NOT infer cluster membership from shared targets, parent citations,
+  wiki sources, or legacy journal rows. Readback mismatches are mapped by
+  target as stated in DRM-RESUME-34.
 - **DRM-RESUME-36** In apply mode, with a real `cluster_progress` present from
   the pipeline and `orient_only` false, complete-cluster cache statuses MUST be
   persisted whenever they are non-empty, even when run status is `PARTIAL`.
@@ -272,3 +283,56 @@ The patch is acceptable when:
    queue solely because the watermark is pinned.
 8. Existing completed-run, plan-mode, `no_llm`, rollback, commit-recovery, and
    `adapter/core` tests remain green.
+
+## 11. Validation-review clarifications
+
+- **DRM-RESUME-85 (categories in clustering vs cache key)** Categories MAY
+  affect cluster membership through the collector's theme-edge rule, but MUST
+  remain excluded from cache-key material. Member IDs are part of the key, so
+  a membership change produces a different key; cluster prompts do not read
+  categories, so reusing a cached evaluation for the same member set after a
+  category-only change is safe.
+- **DRM-RESUME-86 ("latest completed run" ordering)** Completed-run memo
+  ordering MUST use `COALESCE(completed_at, started_at) DESC`, then
+  `started_at DESC`, then `run_id DESC`, then `memo_index`. NULL/empty
+  `completed_at` falls back to `started_at`.
+- **DRM-RESUME-87 (completed-run memo replacement)** A `COMPLETED` apply run
+  MUST replace the entire memo set for every cluster key it evaluated: delete
+  prior `dream_cluster_memos` rows for those keys before inserting its new
+  rows. A completed run that produced zero memos for an evaluated key therefore
+  clears older memo rows for that key. No per-run memo history is kept.
+- **DRM-RESUME-88 (memo rollback)** Rolling back a completed run deletes that
+  run's memo rows and does not restore a previous memo set. Losing memo cache
+  is safe because it only causes Stage 4 re-reflection later.
+- **DRM-RESUME-89 (write failures/aborts/conflicts)** Cluster commit filtering
+  MUST rely on the applied-ID union, not on parsing `write_failures`,
+  `aborted`, or `conflicts` diagnostic fields. `commit_core` records per-
+  proposal `REJECTED`/`ABORTED_CAS`/`SKIPPED` outcomes for those failures, so a
+  submitted cluster-scoped proposal absent from the applied union blocks its
+  cluster.
+- **DRM-RESUME-90 (mismatch precedence and shared targets)** A readback
+  mismatch MUST block by submitted `proposal_id` when known and by
+  `target_memory_id` when that target maps to submitted cluster-scoped
+  operations. Target-level mismatch blocks every mapped complete cluster even
+  when the target is shared with another cluster or a global operation. An
+  unknown proposal ID MUST NOT prevent target-level blocking.
+- **DRM-RESUME-91 (PROCESSED status)** In the resumable path, only applied
+  proposals with an explicit `cluster_key` count toward `PROCESSED`. The legacy
+  `complete_keys=None` path keeps `_proposal_cluster_keys` mapping.
+- **DRM-RESUME-92 (Stage 5/6 caps)** Stage 5/6 per-run cap-limited clusters
+  remain complete and cacheable; caps do not mark the run partial and pending
+  memos are not deferred by this patch.
+- **DRM-RESUME-93 (malformed progress)** Malformed `cluster_progress` MUST fail
+  closed for cache writes (no new cache rows) without failing the run. Unknown
+  cluster keys in otherwise valid progress are ignored by intersecting with
+  snapshot evaluated/complete keys.
+- **DRM-RESUME-94 (finalization failure)** Cache and memo writes MUST share the
+  final run-status transaction (`commit=False` until `_finish_run`). If
+  finalization raises, delete any cache/memo rows for that run, clear
+  `summary.cluster_cache`, mark the run `FAILED`, and leave already-committed
+  Qdrant/journal/checkpoint side effects in place for existing recovery paths.
+- **DRM-RESUME-95 (SKIPPED commit result)** A `SKIPPED` commit result keeps the
+  existing normalization (`PARTIAL` when the pipeline is partial, otherwise
+  `COMPLETED`). Normal completed cache/memo rules apply; submitted unapplied
+  cluster-scoped proposals still block their cluster. Real `commit_core`
+  returns `PARTIAL` when a non-empty operation batch rejects everything.

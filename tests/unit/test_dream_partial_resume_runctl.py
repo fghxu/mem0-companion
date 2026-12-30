@@ -237,6 +237,88 @@ def test_cluster_scoped_commit_failure_excludes_affected_cluster(make_cfg, monke
         led.close()
 
 
+def test_commit_filter_ignores_mismatch_for_unsubmitted_proposal():
+    from mem0_adapter.dream import runctl
+
+    submitted = _proposal("p1", "k1", operations=[_operation("p1", "a")])
+    rejected = _proposal("p2", "k2", operations=[_operation("p2", "c")])
+    rejected["validation"] = {"status": "REJECTED"}
+    blocked = runctl._commit_blocked_clusters(
+        [submitted, rejected], [submitted["operations"][0]],
+        {"mismatches": [{"proposal_id": "p2"}]},
+        complete_keys={"k1", "k2"}, applied_ids={"p1"},
+    )
+    assert blocked == set()
+
+
+def test_string_mismatch_for_unsubmitted_proposal_is_not_a_target():
+    from mem0_adapter.dream import runctl
+
+    submitted = _proposal("p1", "k1", operations=[_operation("p1", "p2")])
+    rejected = _proposal("p2", "k2")
+    blocked = runctl._commit_blocked_clusters(
+        [submitted, rejected], [submitted["operations"][0]],
+        {"mismatches": ["p2"]},
+        complete_keys={"k1", "k2"}, applied_ids={"p1"},
+    )
+    assert blocked == set()
+
+
+def test_mismatch_with_unknown_proposal_id_blocks_by_target():
+    from mem0_adapter.dream import runctl
+
+    submitted = _proposal("p1", "k1", operations=[_operation("p1", "a")])
+    blocked = runctl._commit_blocked_clusters(
+        [submitted], [submitted["operations"][0]],
+        {"mismatches": [{"proposal_id": "unknown", "target_memory_id": "a"}]},
+        complete_keys={"k1"}, applied_ids={"p1"},
+    )
+    assert blocked == {"k1"}
+
+
+def test_shared_target_mismatch_blocks_every_mapped_cluster():
+    from mem0_adapter.dream import runctl
+
+    first = _proposal("p1", "k1", operations=[_operation("p1", "shared")])
+    second = _proposal("p2", "k2", operations=[_operation("p2", "shared")])
+    global_operation = {**_operation("global", "shared"), "stage": "7A"}
+    blocked = runctl._commit_blocked_clusters(
+        [first, second], [first["operations"][0], second["operations"][0], global_operation],
+        {"mismatches": ["shared"]},
+        complete_keys={"k1", "k2"}, applied_ids={"p1", "p2"},
+    )
+    assert blocked == {"k1", "k2"}
+
+
+def test_processed_status_ignores_global_proposals_in_resumable_path():
+    from mem0_adapter.dream import runctl
+
+    snapshot = _snapshot()
+    cluster_proposal = {"proposal_id": "p1", "cluster_key": "k1"}
+    global_proposal = {"proposal_id": "g1", "target_memory_id": "c", "parents": []}
+    assert runctl._cache_statuses(
+        snapshot, [cluster_proposal, global_proposal],
+        applied_ids=["g1"], complete_keys={"k1", "k2"},
+    ) == {"k1": "CLEAN", "k2": "CLEAN"}
+    assert runctl._cache_statuses(
+        snapshot, [cluster_proposal, global_proposal],
+        applied_ids=["p1", "g1"], complete_keys={"k1", "k2"},
+    ) == {"k1": "PROCESSED", "k2": "CLEAN"}
+
+
+def test_readback_mismatch_by_proposal_id_blocks_submitted_cluster():
+    from mem0_adapter.dream import runctl
+
+    first = _proposal("p1", "k1", operations=[_operation("p1", "a")])
+    second = _proposal("p2", "k2", operations=[_operation("p2", "c")])
+    blocked = runctl._commit_blocked_clusters(
+        [first, second], [first["operations"][0], second["operations"][0]],
+        {"mismatches": [{"proposal_id": "p1"}]},
+        complete_keys={"k1", "k2"}, applied_ids={"p1", "p2"},
+    )
+    assert blocked == {"k1"}
+
+
 def test_validation_rejected_proposal_does_not_block_cluster(make_cfg, monkeypatch):
     first = _proposal("p1", "k1")
     second = _proposal("p2", "k2", operations=[_operation("p2", "c")])
@@ -424,6 +506,43 @@ def test_partial_run_writes_no_memos_completed_run_writes_memos(make_cfg, monkey
         led.close()
 
 
+def test_completed_run_with_no_memos_clears_prior_memo_cache(make_cfg, monkeypatch):
+    from mem0_adapter import ledger
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    led = ledger.open_ledger(cfg)
+    try:
+        led.con.execute(
+            "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,"
+            "data_dir,started_at,heartbeat_at,completed_at) "
+            "VALUES('older',?,'cli','apply','3.2.0','2','COMPLETED',?,?,?,?)",
+            (cfg.user_id, str(cfg.data_dir), "2026-01-01", "2026-01-01", "2026-01-02"),
+        )
+        led.con.execute(
+            "INSERT INTO dream_cluster_memos(user_id,cluster_key,memo_index,memo_id,run_id,kind,"
+            "statement,supporting_ids_json,confidence,created_at) "
+            "VALUES(?,'k1',0,'old-memo','older','pattern','old memo','[]',0.5,'old')",
+            (cfg.user_id,),
+        )
+        led.con.commit()
+    finally:
+        led.close()
+
+    pipeline_result = {
+        "proposals": [], "operations": [], "errors": [], "partial": False,
+        "cluster_progress": _progress(("k1", "k2")),
+        "token_usage": {}, "validation": {}, "telemetry": {}, "warnings": [],
+    }
+    _cfg, led, result = _run_fake(make_cfg, monkeypatch, pipeline_result=pipeline_result)
+    try:
+        assert result["status"] == "COMPLETED"
+        assert led.con.execute(
+            "SELECT COUNT(*) FROM dream_cluster_memos WHERE cluster_key='k1'"
+        ).fetchone()[0] == 0
+    finally:
+        led.close()
+
+
 def test_cluster_synthesis_artifact_mismatch_blocks_source_cluster(make_cfg, monkeypatch):
     proposal = _proposal("p1", "k1", operations=[_operation("p1", "artifact-p1")])
     pipeline_result = {
@@ -576,6 +695,113 @@ def test_two_run_partial_resume_skips_complete_and_retries_failed_cluster(make_c
     finally:
         led.close()
         registry.close()
+
+
+def test_failed_run_does_not_leave_cache_or_memo_rows(make_cfg, monkeypatch):
+    from mem0_adapter import ledger
+    from mem0_adapter.dream import committer, quiescence, resources, runctl
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    snapshot = _snapshot()
+    memo = _proposal("memo-1", "k1", stage="4", action="MEMO")
+    memo.update({"text": "A durable memo", "memo_kind": "pattern", "confidence": 0.8})
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return snapshot
+
+    class Pipeline:
+        @staticmethod
+        def execute(*args, **kwargs):
+            return {
+                "proposals": [memo], "operations": [], "errors": [], "partial": False,
+                "cluster_progress": _progress(("k1", "k2")),
+                "token_usage": {}, "validation": {}, "telemetry": {}, "warnings": [],
+            }
+
+    original_finish = runctl._finish_run
+
+    def fail_after_persistence(led, run_id, status, summary, error=None, cfg=None):
+        if status == "COMPLETED":
+            raise RuntimeError("finalization failed")
+        return original_finish(led, run_id, status, summary, error, cfg)
+
+    monkeypatch.setattr(runctl, "_finish_run", fail_after_persistence)
+    led = ledger.open_ledger(cfg)
+    try:
+        result = runctl.run(
+            cfg, force=True, mode="apply", qdrant=FakeQdrantRest(), led=led,
+            collector=Collector, pipeline=Pipeline,
+        )
+        assert result["status"] == "FAILED"
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_cache").fetchone()[0] == 0
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_memos").fetchone()[0] == 0
+    finally:
+        led.close()
+
+
+def test_failed_run_after_final_commit_removes_new_cache_and_memo_rows(make_cfg, monkeypatch):
+    from mem0_adapter.dream import runctl
+
+    original_finish = runctl._finish_run
+
+    def fail_after_commit(led, run_id, status, summary, error=None, cfg=None):
+        original_finish(led, run_id, status, summary, error, cfg)
+        if status == "COMPLETED":
+            raise RuntimeError("failure after final commit")
+
+    monkeypatch.setattr(runctl, "_finish_run", fail_after_commit)
+    memo = _proposal("memo-1", "k1", stage="4", action="MEMO")
+    memo.update({"text": "A durable memo", "memo_kind": "pattern", "confidence": 0.8})
+    pipeline_result = {
+        "proposals": [memo], "operations": [], "errors": [], "partial": False,
+        "cluster_progress": _progress(("k1", "k2")),
+        "token_usage": {}, "validation": {}, "telemetry": {}, "warnings": [],
+    }
+    _cfg, led, result = _run_fake(
+        make_cfg, monkeypatch, pipeline_result=pipeline_result,
+    )
+    try:
+        assert result["status"] == "FAILED"
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_cache").fetchone()[0] == 0
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_memos").fetchone()[0] == 0
+        summary = _summary(led, result["run_id"])
+        assert summary["cluster_cache"] == {}
+    finally:
+        led.close()
+
+
+def test_failed_run_rolls_back_cache_and_memos_when_persistence_fails(make_cfg, monkeypatch):
+    from mem0_adapter.dream import runctl
+
+    original = runctl._persist_run_memos
+
+    def fail_after_memo_write(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("memo persistence failed")
+
+    monkeypatch.setattr(runctl, "_persist_run_memos", fail_after_memo_write)
+    memo = _proposal("memo-1", "k1", stage="4", action="MEMO")
+    memo.update({"text": "A durable memo", "memo_kind": "pattern", "confidence": 0.8})
+    pipeline_result = {
+        "proposals": [memo], "operations": [], "errors": [], "partial": False,
+        "cluster_progress": _progress(("k1", "k2")),
+        "token_usage": {}, "validation": {}, "telemetry": {}, "warnings": [],
+    }
+    _cfg, led, result = _run_fake(
+        make_cfg, monkeypatch, pipeline_result=pipeline_result,
+    )
+    try:
+        assert result["status"] == "FAILED"
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_cache").fetchone()[0] == 0
+        assert led.con.execute("SELECT COUNT(*) FROM dream_cluster_memos").fetchone()[0] == 0
+    finally:
+        led.close()
 
 
 def test_partial_run_rollback_removes_only_its_cache_rows(make_cfg, monkeypatch):
