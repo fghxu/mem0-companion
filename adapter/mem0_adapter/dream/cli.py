@@ -25,11 +25,11 @@ def _config(data_dir: str | None):
 
 def _print(value, as_json: bool = False) -> None:
     if as_json:
-        print(json.dumps(value, ensure_ascii=False, default=str))
+        print(json.dumps(value, ensure_ascii=True, default=str))
     elif isinstance(value, str):
         print(value)
     else:
-        print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
+        print(json.dumps(value, ensure_ascii=True, indent=2, default=str))
 
 
 def main(argv: list[str] | None = None) -> int:
