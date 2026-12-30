@@ -446,7 +446,7 @@ def test_dream_state_and_encounter_updates_do_not_self_seed_verification(make_cf
             "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,"
             "last_completed_at,total_runs) VALUES(?,?,?,?,?,1) "
             "ON CONFLICT(user_id) DO UPDATE SET watermark_at=excluded.watermark_at",
-            (cfg.user_id, "3.1.0", RUN_ID, "2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
+            (cfg.user_id, "3.2.0", RUN_ID, "2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
         )
         led.con.commit()
         snapshot = collector.collect(

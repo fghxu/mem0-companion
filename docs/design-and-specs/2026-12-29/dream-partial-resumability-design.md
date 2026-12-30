@@ -241,42 +241,60 @@ def _cache_statuses(snapshot, proposals, applied_ids=None, *, stages=None,
 - Status remains:
   - `PROCESSED` if at least one applied proposal maps to the cluster key;
   - `CLEAN` otherwise.
+- When `complete_keys` is provided and `applied_ids` is `None`, the applied set
+  is empty and every eligible complete key is `CLEAN`.
 
 Incomplete/untracked keys are omitted entirely (never written as `CLEAN`).
 
-### 5.2 Commit-result filtering
+### 5.2 Commit-result filtering (simple, proposal-scoped rule)
 
-After commit, remove any cluster from the cacheable statuses when:
+After commit, the only question is: did a **cluster-scoped proposal that was
+submitted to commit** fail to apply cleanly? Do not map arbitrary journal,
+legacy, target, shared-artifact, or global-operation evidence back to clusters.
 
-- a proposal with non-empty `operations` maps to that cluster key and its
-  `proposal_id` is not in `applied_proposal_ids`;
-- a `write_failure` or `mismatch` target belongs to that cluster's member set;
-- the commit result reports an aborted operation whose proposal/target maps to
-  that cluster.
+Rule:
 
-Clusters with only rejected proposals that have no operations are not blocked
-by this filter (a rejected proposal is a completed evaluation, not a lost
-write).
+- Consider only operations in the pipeline's `result["operations"]` list that
+  carry a `proposal_id`, and only when that proposal has a non-empty
+  `cluster_key` belonging to a complete selected cluster.
+- Block that cluster key when any such submitted proposal's `proposal_id` is
+  not in the applied set (the applied set combines the commit result's
+  `applied_proposal_ids`, `dream_journal` rows with `status='APPLIED'`, and
+  `dream_proposals` rows with `status='APPLIED'`).
+- Block a cluster key when a commit readback mismatch names a target used by
+  one of its submitted operations (or when the mismatch entry carries the
+  proposal id directly).
+- Do **not** block a cluster for:
+  - a proposal rejected during validation (its operations are not submitted);
+  - a global-stage proposal or operation (no explicit `cluster_key`, e.g.
+    2B transcript/recall, 5 refresh, 7A categories, 7B orientation, 7C wiki),
+    even if it targets a cluster member;
+  - a legacy operation without a proposal id (legacy path has no
+    `cluster_progress` and keeps the old completed-only rule);
+  - a write-failure string with no proposal/target mapping.
 
-If a commit failure cannot be mapped to a specific cluster, be conservative:
-do not persist new cache rows for this run.
+Do not fail the whole run's cache closed because a failure cannot be mapped to
+a cluster. Unmapped failures belong to legacy/global behavior; they may leave
+the overall run `PARTIAL` but must not erase complete-cluster progress.
 
 ### 5.3 Persistence condition
 
 Replace the current `if status == "COMPLETED":` cache write with:
 
-- If `mode == "apply"` and `no_llm` is false and a verified
-  `cluster_progress` structure is present:
+- If `mode == "apply"`, `orient_only` is false, `no_llm` is false, and a
+  verified `cluster_progress` structure is present:
   - persist `_persist_cluster_cache(led, run_id, snapshot, cache_statuses)`
     whenever `cache_statuses` is non-empty, regardless of whether the overall
     status is `COMPLETED` or `PARTIAL`.
 - If the pipeline result has no `cluster_progress` (legacy/embedded test
   pipelines): fall back to the old rule (persist only when `status ==
-  "COMPLETED"`).
+  "COMPLETED"`), with no new filtering.
 - Plan mode keeps returning before any cache write; `PLANNED` summaries may
   carry only complete-cluster cache hints via `_cache_statuses(...,
   complete_keys=...)`, but still must never write `dream_cluster_cache` or
   `dream_cluster_memos`.
+- Orient-only runs (completed or partial) never write cluster cache or memo
+  rows.
 - Failed/circuit-breaker/deferred runs retain existing no-cache behavior.
 
 Existing rows for incomplete clusters are never deleted or overwritten by the
@@ -316,13 +334,18 @@ per-cluster resume incomplete.
 
 Requirement:
 
+- `runctl` must persist `dream_cluster_memos` **only when the final run status
+  is `COMPLETED`** (apply mode, not `no_llm`, not `orient_only`). Partial,
+  deferred, circuit-breaker, failed, and orient-only runs write no memo rows.
+  This removes both the partial-memo replacement hazard and any ambiguity
+  about failure-path memo writes.
 - `collector.collect` must load Stage 4 memo rows only from runs whose
-  `dream_runs.status == "COMPLETED"` (joined by `run_id` and `user_id`).
-- Memo rows written by a `PARTIAL` run remain stored for audit/rollback but are
-  not reused as cached inputs.
+  `dream_runs.status == "COMPLETED"` (joined by `run_id` and `user_id`). If
+  multiple completed runs have rows for the same cluster key, load only the
+  latest completed run's rows.
 - An incomplete cluster loaded on the next run therefore runs Stage 4 again
-  (unless a completed-run memo exists for the same key), and Stage 5/6 process
-  fresh memos normally.
+  and Stage 5/6 process fresh memos normally. A cluster that completed in a
+  `PARTIAL` run is already cached, so its memos are not needed.
 - Existing rollback behavior deleting memo rows by `run_id` is unchanged.
 
 ## 7. Design — Part B: Cache key version 3
@@ -399,9 +422,9 @@ Recall verification (`2B.recall`) is explicitly out of scope for this patch.
 | `PROMPT_VERSION` | `"2"` (unchanged) |
 | Ledger schema | unchanged (`schema_version = "2"`) |
 | `dream_cluster_cache` table | unchanged columns; new rows from complete clusters may be written on `PARTIAL` |
-| `dream_cluster_memos` table | unchanged columns; partial-run rows not reused |
+| `dream_cluster_memos` table | unchanged columns; written only by `COMPLETED` runs and loaded only from `COMPLETED` runs |
 | Old v2 cache rows | treated as misses; no migration |
-| Plan / `no_llm` | no cache or memo writes; preserve existing behavior |
+| Plan / `no_llm` / orient-only | no cache or memo writes; preserve existing behavior |
 
 Update existing tests that assert pipeline `3.1.0` or cache key version `2` as
 part of this change. Do not silently delete conflicting old tests; update them
@@ -432,9 +455,34 @@ No changes to `adapter/core/`.
 | Risk | Mitigation |
 |---|---|
 | Marking an unevaluated cluster `CLEAN` | Only keys in `cluster_progress.complete` are eligible; `_cache_statuses` omits all other keys. |
-| Caching a cluster whose proposal aborted/write-failed | Commit-result filter excludes any cluster with unapplied operations, write failures, or mismatches; conservative fallback if unmappable. |
+| Caching a cluster whose submitted cluster-scoped proposal failed | Proposal-scoped commit filter excludes only clusters with unapplied submitted cluster-scoped proposals or mismatched submitted targets; global and unmapped failures do not block. |
 | Config/stage-subset changes accidentally caching | Preserve `stages` and `no_llm` gates; fallback to old completed-only rule when progress data is absent. |
-| Partial memo reuse skipping Stage 5/6 | Load memo cache only from `COMPLETED` runs; incomplete clusters rerun Stage 4 fresh. |
+| Partial memo reuse skipping Stage 5/6 | `PARTIAL` runs write no memos, and memo cache loads only from `COMPLETED` runs; incomplete clusters rerun Stage 4 fresh. |
 | Cache key churn from 7A/2B metadata updates | Cache key v3 excludes Dream-owned mutable fields that cluster prompts do not use. |
 | Verification infinite requeue | Remove provenance-only requeue for matching verified state hashes. |
 | Observability loss | Keep `PARTIAL` status; add `cluster_progress` summary and sanctioned `cluster_incomplete` log events with non-sensitive fields. |
+
+## 12. Post-implementation review resolutions
+
+The first implementation attempt exposed ambiguities in this design. They were
+resolved as follows and are authoritative:
+
+1. **Commit filtering is proposal-scoped, not a commit/journal state machine.**
+   Only submitted operations from proposals with an explicit `cluster_key` can
+   block a cluster. No mapping by shared targets, parents, wiki sources, legacy
+   journal rows, or raw failure strings. Unmapped failures never clear all
+   cacheable statuses. See revised Section 5.2 and `DRM-RESUME-34`/`35`.
+2. **Partial runs write no Stage 4 memos.** Memos are persisted only when the
+   final run status is `COMPLETED`. This removes the completed-row replacement
+   hazard and failure-path memo ambiguity. Collector loads only completed-run
+   memo rows, using the latest completed run if several exist.
+3. **Global-stage failures never block cluster cache rows.** A `7A`/`7B`/
+   `2B.transcript`/`2B.recall`/`5.refresh` failure or failed operation on a
+   cluster member leaves complete cluster rows intact; the run remains
+   `PARTIAL` and the global stage retries next run.
+4. **Orient-only runs never write cluster cache or memo rows**, completed or
+   partial.
+5. **`_cache_statuses(complete_keys=..., applied_ids=None)`** treats the
+   applied set as empty, producing `CLEAN` for eligible complete keys.
+6. **Legacy pipelines without `cluster_progress`** keep the pre-patch
+   completed-only cache persistence with no new filtering.

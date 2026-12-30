@@ -306,6 +306,42 @@ class _Runner:
         self.prompt_calls: dict[str, int] = {}
         self.memo_cache_hits = 0
         self.output_cap_streak: dict[str, int] = {}
+        self.cluster_order: list[str] = []
+        self.cluster_incomplete: dict[str, str] = {}
+
+    def begin_cluster_tracking(self) -> None:
+        self.cluster_order = []
+        for cluster in self.snapshot.clusters:
+            key = self.snapshot.cluster_keys.get(tuple(cluster))
+            if not key:
+                members = [_point(self.snapshot, value) for value in cluster]
+                key = _cluster_key(self, members)
+                self.snapshot.cluster_keys[tuple(cluster)] = key
+            if key and key not in self.cluster_order:
+                self.cluster_order.append(key)
+
+    def mark_cluster_incomplete(self, cluster_key: str | None, reason: str) -> None:
+        if not cluster_key:
+            return
+        self.partial = True
+        if cluster_key in self.cluster_incomplete:
+            return
+        self.cluster_incomplete[cluster_key] = str(reason)[:80]
+        self.log(
+            "cluster_incomplete", cluster_key=cluster_key,
+            reason=self.cluster_incomplete[cluster_key],
+        )
+
+    def cluster_progress(self) -> dict:
+        return {
+            "complete": [
+                key for key in self.cluster_order if key not in self.cluster_incomplete
+            ],
+            "incomplete": {
+                key: self.cluster_incomplete[key]
+                for key in self.cluster_order if key in self.cluster_incomplete
+            },
+        }
 
     def telemetry(self) -> dict:
         return {
@@ -350,12 +386,29 @@ class _Runner:
         self.proposals.append(proposal)
         return proposal
 
-    def call(self, tier: str, model, records: list[dict], stage: str, unit: str, *, prompt_key: str):
-        if self.no_llm or not self.enabled(stage) or not records or tier in self.disabled_tiers:
+    def call(self, tier: str, model, records: list[dict], stage: str, unit: str, *,
+             prompt_key: str, cluster_key: str | None = None):
+        if self.no_llm or not self.enabled(stage) or not records:
+            return None
+        if tier in self.disabled_tiers:
+            self.mark_cluster_incomplete(cluster_key, "tier-disabled")
             return None
         if time.monotonic() - self.started >= float((getattr(self.cfg, "dream", {}) or {}).get("max_wall_seconds", 600)):
             self.partial = True
+            self.mark_cluster_incomplete(cluster_key, "wall-time")
             return None
+
+        def error_entry(error: str) -> dict:
+            entry = {"stage": stage, "unit": unit, "error": error}
+            if cluster_key:
+                entry["cluster_key"] = cluster_key
+            return entry
+
+        def error_log(event: str, **fields) -> None:
+            if cluster_key:
+                fields["cluster_key"] = cluster_key
+            self.log(event, **fields)
+
         reservation = None
         cap = int((getattr(self.cfg, "dream", {}) or {}).get("stage_output_tokens", {}).get(prompt_key, 0) or 0)
         estimated_input = 0
@@ -370,8 +423,9 @@ class _Runner:
                 prompt_chars, stage=stage, prompt_key=prompt_key, max_output_tokens=cap or None,
             ):
                 self.partial = True
-                self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
-                self.log("token-budget", stage=stage, tier=tier, unit=unit)
+                self.errors.append(error_entry("token-budget"))
+                error_log("token-budget", stage=stage, tier=tier, unit=unit)
+                self.mark_cluster_incomplete(cluster_key, "token-budget")
                 return None
             if tier not in self.clients:
                 self.clients[tier] = self.llm_factory(tier) if self.llm_factory else llm.StructuredLLM(self.cfg, tier, self.budget)
@@ -388,12 +442,23 @@ class _Runner:
                 prompt_chars, stage=stage, prompt_key=prompt_key, max_output_tokens=cap or None,
             ):
                 self.partial = True
-                self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
-                self.log("token-budget", stage=stage, tier=tier, unit=unit)
+                self.errors.append(error_entry("token-budget"))
+                error_log("token-budget", stage=stage, tier=tier, unit=unit)
+                self.mark_cluster_incomplete(cluster_key, "token-budget")
                 return None
             reservation = self.budget.reserve(
                 tier, input_chars=prompt_chars, stage=stage, prompt_key=prompt_key,
             )
+            if not self.budget.allow(
+                prompt_chars, stage=stage, prompt_key=prompt_key,
+                reservation=reservation, max_output_tokens=cap or None,
+            ):
+                self.budget.release(reservation, success=False)
+                self.partial = True
+                self.errors.append(error_entry("token-budget"))
+                error_log("token-budget", stage=stage, tier=tier, unit=unit)
+                self.mark_cluster_incomplete(cluster_key, "token-budget")
+                return None
             parsed, raw = client.call(
                 model, system=system, user=user, max_output_tokens=cap or None,
                 stage=stage, prompt_key=prompt_key, reservation=reservation,
@@ -439,8 +504,9 @@ class _Runner:
                 isinstance(exc, llm.StructuredOutputError)
                 and str(exc) == "Dream token budget exhausted"
             ):
-                self.errors.append({"stage": stage, "unit": unit, "error": "token-budget"})
-                self.log("token-budget", stage=stage, tier=tier, unit=unit)
+                self.errors.append(error_entry("token-budget"))
+                error_log("token-budget", stage=stage, tier=tier, unit=unit)
+                self.mark_cluster_incomplete(cluster_key, "token-budget")
                 return None
             self.log(
                 "llm_usage", stage=stage, prompt_key=prompt_key, tier=tier, unit=unit,
@@ -450,8 +516,15 @@ class _Runner:
             )
             reason = getattr(exc, "reason", None)
             message = llm._diagnostic(exc)
-            self.errors.append({"stage": stage, "unit": unit, "error": message})
-            self.log("llm_error", stage=stage, tier=tier, unit=unit, error=message)
+            self.errors.append(error_entry(message))
+            error_log("llm_error", stage=stage, tier=tier, unit=unit, error=message)
+            if reason in ("llm-auth", "llm-unreachable", "llm-unavailable", "llm-timeout"):
+                cluster_reason = reason
+            elif isinstance(exc, llm.StructuredOutputError):
+                cluster_reason = "structured-output"
+            else:
+                cluster_reason = "llm-error"
+            self.mark_cluster_incomplete(cluster_key, cluster_reason)
             if reason in ("llm-auth", "llm-unreachable"):
                 self._disable_tier(tier, stage)
             elif reason in ("llm-unavailable", "llm-timeout"):
@@ -797,20 +870,10 @@ def _cluster_key(run: _Runner, members: list[dict]) -> str:
     descriptors = []
     for point in members:
         memory_id = _id(point)
-        if memory_id in run.snapshot.points:
-            descriptors.append(collector.cluster_member_descriptor(run.snapshot, memory_id))
-        else:
-            descriptors.append({
-                "memory_id": memory_id, "hash": _payload(point).get("hash") or "",
-                "dream_state": _meta(point).get("dream_state") or "active",
-                "encounter_count": _meta(point).get("encounter_count") or 1,
-                "categories": sorted(_meta(point).get("categories") or []),
-                "epistemic_status": _meta(point).get("epistemic_status") or "",
-                "tags": sorted(_meta(point).get("tags") or []),
-                "project_id": _meta(point).get("project_id") or "",
-                "origin": _meta(point).get("origin") or "",
-                "verbatim": _asserted(point), "session_id": _session(point, run.snapshot),
-            })
+        descriptor_point = point if memory_id not in run.snapshot.points else None
+        descriptors.append(collector.cluster_member_descriptor(
+            run.snapshot, memory_id, point=descriptor_point,
+        ))
     fast_model = str((run.cfg.llm or {}).get("model") or "")
     smart_model = str((getattr(run.cfg, "llm_smart", {}) or {}).get("model") or fast_model)
     return collector.cluster_key(
@@ -857,7 +920,7 @@ def _triage(run: _Runner, handled: set[str]) -> set[tuple[str, ...]] | None:
         result = run.call("fast", models.ClusterTriage, [
             _record(point, _slice(run, _id(point)).get("text", ""), run.snapshot)
             for point in members
-        ], "2B", key, prompt_key="2B.triage")
+        ], "2B", key, prompt_key="2B.triage", cluster_key=key)
         if result is None:
             continue
         parsed, raw = result
@@ -883,7 +946,7 @@ def _triage(run: _Runner, handled: set[str]) -> set[tuple[str, ...]] | None:
                     "fast_finding": finding.model_dump(),
                 }
                 for memory_id, item in zip(ids, slices)
-            ], "2C", f"{key}:{index}", prompt_key="2C.reask")
+            ], "2C", f"{key}:{index}", prompt_key="2C.reask", cluster_key=key)
             if smart is None:
                 suppressed.add(index)
                 continue
@@ -999,7 +1062,7 @@ def _consolidation(
         key = run.snapshot.cluster_keys.get(tuple(cluster)) or _cluster_key(run, members)
         result = run.call("smart", models.ConsolidationProposal, [
             _record(point, snapshot=run.snapshot) for point in members
-        ], "3", key, prompt_key="3.consolidate")
+        ], "3", key, prompt_key="3.consolidate", cluster_key=key)
         if result is None:
             continue
         parsed, raw = result
@@ -1056,7 +1119,7 @@ def _reflection(run: _Runner) -> None:
             continue
         result = run.call("smart", models.ReflectionBatch, [
             _record(point, snapshot=run.snapshot) for point in members
-        ], "4", str(index), prompt_key="4.reflect")
+        ], "4", str(index), prompt_key="4.reflect", cluster_key=key)
         if result is None:
             continue
         parsed, raw = result
@@ -1090,7 +1153,7 @@ def _synthesis(run: _Runner) -> None:
         calls += 1
         result = run.call("smart", models.SynthesisProposal,
                           [_record(point, snapshot=run.snapshot) for point in parents] + [{"memo": memo.get("text")}], "5", memo["proposal_id"],
-                          prompt_key="5.synthesis")
+                          prompt_key="5.synthesis", cluster_key=memo.get("cluster_key"))
         if calls >= cap and not cap_reached:
             cap_reached = True
             run.log("stage_cap_reached", stage="5", count=calls)
@@ -1113,13 +1176,20 @@ def _synthesis(run: _Runner) -> None:
                         matches.append((cosine, _id(point)))
                 matches.sort(key=lambda item: (-item[0], item[1]))
         except Exception as exc:
+            cluster_key = memo.get("cluster_key") or ""
             proposal = run.add("SYNTHESIS", stage="5", parents=parsed.supporting_ids, text=parsed.text,
                                categories=[parsed.domain_category], tags=parsed.tags,
-                               confidence=min(0.95, parsed.confidence), llm_output=raw, dream_kind="synthesis")
-            run.errors.append({
+                               confidence=min(0.95, parsed.confidence), llm_output=raw, dream_kind="synthesis",
+                               cluster_key=cluster_key)
+            run.partial = True
+            run.mark_cluster_incomplete(cluster_key, "embedding-error")
+            error = {
                 "stage": "5", "unit": proposal["proposal_id"],
                 "error": llm._diagnostic(exc),
-            })
+            }
+            if cluster_key:
+                error["cluster_key"] = cluster_key
+            run.errors.append(error)
             proposal["operations"] = [_insert(proposal, run.snapshot, run.cfg, run.run_id, kind="synthesis",
                                                text=parsed.text, categories=[parsed.domain_category], tags=parsed.tags, confidence=parsed.confidence)]
             continue
@@ -1132,7 +1202,8 @@ def _synthesis(run: _Runner) -> None:
 
         proposal = run.add("SYNTHESIS", stage="5", parents=parsed.supporting_ids, text=parsed.text,
                            categories=[parsed.domain_category], tags=parsed.tags,
-                           confidence=min(0.95, parsed.confidence), llm_output=raw, dream_kind="synthesis")
+                           confidence=min(0.95, parsed.confidence), llm_output=raw, dream_kind="synthesis",
+                           cluster_key=memo.get("cluster_key") or "")
         if chosen is not None:
             proposal["update_artifact_id"] = chosen
             proposal["target_memory_id"] = chosen
@@ -1159,7 +1230,7 @@ def _procedures(run: _Runner) -> None:
         calls += 1
         result = run.call("smart", models.ProcedureProposal,
                           [_record(point, info.get("text", ""), run.snapshot) for point, info in zip(parents[:3], slices)], "6", memo["proposal_id"],
-                          prompt_key="6.procedure")
+                          prompt_key="6.procedure", cluster_key=memo.get("cluster_key"))
         if calls >= cap and not cap_reached:
             cap_reached = True
             run.log("stage_cap_reached", stage="6", count=calls)
@@ -1173,7 +1244,8 @@ def _procedures(run: _Runner) -> None:
         proposal = run.add("PROCEDURE", stage="6", parents=parsed.supporting_ids, text=text,
                            categories=["synthesized_knowledge", parsed.domain_category], tags=parsed.tags,
                            confidence=parsed.confidence, how_verified=verified.model_dump(),
-                           traps=[item.model_dump() for item in parsed.traps], llm_output=raw, dream_kind="verified_procedure")
+                           traps=[item.model_dump() for item in parsed.traps], llm_output=raw, dream_kind="verified_procedure",
+                           cluster_key=memo.get("cluster_key") or "")
         valid = False
         if verified.kind == "user_asserted":
             parent = _point(run.snapshot, verified.memory_id)
@@ -1443,6 +1515,7 @@ def execute(cfg, snapshot, *, run_id: str, no_llm: bool = False, stages: str | N
     run = _Runner(cfg, snapshot, run_id, no_llm=no_llm, stages=selected,
                   started=time.monotonic() if started_at is None else started_at,
                   llm_factory=llm_factory, memory_factory=memory_factory, log=log)
+    run.begin_cluster_tracking()
     if orient_only:
         _orientation(run, orient_only=True)
     else:
@@ -1575,6 +1648,7 @@ def execute(cfg, snapshot, *, run_id: str, no_llm: bool = False, stages: str | N
         "proposals": run.proposals, "operations": operations, "validation": validation,
         "cluster_keys": dict(run.snapshot.cluster_keys), "clean_clusters": run.snapshot.clean_clusters,
         "errors": run.errors, "llm_calls": run.llm_calls,
+        "cluster_progress": run.cluster_progress(),
         "partial": run.partial or bool(run.errors) or validation.get("circuit_breaker") is not None,
         "token_usage": run.budget.used, "telemetry": run.telemetry(),
         "warnings": config_mod.dream_config_warnings(cfg),

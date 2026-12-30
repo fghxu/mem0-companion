@@ -1,8 +1,13 @@
 # Dream Token Cost Fix Design
 
-Status: implementation design; no code or live data changes made
+Status: implementation design; superseded in part by `dream-partial-resumability-spec.md`
 Date: 2026-12-29
 Branch baseline: feature/dreaming-phase-1a at 55d2055
+
+The partial-resumability specification supersedes the pipeline/cache versions,
+cache-key member material, verification seeding, and partial-run cache/memo
+reuse behavior described below. The remaining token-cost design requirements
+are unchanged.
 Related:
 [dream-token-cost-analysis.md](./dream-token-cost-analysis.md),
 [dream-token-cost-fix-spec.md](./dream-token-cost-fix-spec.md),
@@ -780,10 +785,10 @@ Do not modify `adapter/core/` or any live files under `C:\Users\Frank\.mem0`.
   not write memos or cluster cache.
 - A cluster cached in a plan summary may have `PROCESSED` status; plan hints
   skip it as before.
-- A failed/partial apply still writes no new cluster cache rows, but may write
-  memo rows for clusters that completed Stage 4; a later retry reuses those
-  memos and may still re-run Stage 5/6 (they are fresh only in the run that
-  created them). If a rollback runs, memo rows tied to that run are removed.
+- A failed/partial apply writes cache rows only for complete, commit-safe
+  clusters. Partial-run memo rows are not written; only `COMPLETED` runs
+  persist memos, and only memos from `COMPLETED` runs are loaded. If a rollback
+  runs, memo rows tied to that run are removed.
 - A cluster component whose only members are a single session is dropped
   unless it has a tight edge. A component whose split leaves a singleton drops
   that singleton.

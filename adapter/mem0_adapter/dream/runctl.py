@@ -382,7 +382,8 @@ def _proposal_cluster_keys(snapshot, proposals: list[dict]) -> set[str]:
     return result
 
 
-def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None, *, stages=None) -> dict[str, str]:
+def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None, *, stages=None,
+                    complete_keys: set[str] | None = None) -> dict[str, str]:
     if stages is not None:
         selected = {value.strip() for value in stages.split(",") if value.strip()}
         cluster_stages = {"2", "2A", "2B", "2C", "3", "4", "5", "6"}
@@ -390,10 +391,10 @@ def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None, *, stages
             return {}
         if not cluster_stages <= selected:
             return {}
-    if applied_ids is None:
+    if applied_ids is None and complete_keys is None:
         processed = _proposal_cluster_keys(snapshot, proposals)
     else:
-        applied = {str(value) for value in applied_ids}
+        applied = {str(value) for value in applied_ids or []}
         processed = _proposal_cluster_keys(
             snapshot, [item for item in proposals if str(item.get("proposal_id")) in applied]
         )
@@ -407,6 +408,8 @@ def _cache_statuses(snapshot, proposals: list[dict], applied_ids=None, *, stages
         key for members, key in getattr(snapshot, "cluster_keys", {}).items()
         if list(members) in evaluated_clusters
     }
+    if complete_keys is not None:
+        evaluated &= set(complete_keys)
     return {
         key: "PROCESSED" if key in processed else "CLEAN"
         for key in evaluated
@@ -423,6 +426,98 @@ def _persist_cluster_cache(led, run_id: str, snapshot, statuses: dict[str, str])
             (led.user_id, key, statuses.get(key, "CLEAN"), len(members), run_id, _now_iso()),
         )
     led.con.commit()
+
+
+def _cluster_progress_summary(progress) -> dict | None:
+    if not isinstance(progress, dict):
+        return None
+    complete = progress.get("complete")
+    incomplete = progress.get("incomplete")
+    if not isinstance(complete, list) or not isinstance(incomplete, dict):
+        return None
+    if any(not isinstance(key, str) or not key for key in complete):
+        return None
+    if len(set(complete)) != len(complete):
+        return None
+    reasons = {}
+    for key, reason in incomplete.items():
+        if (not isinstance(key, str) or not key
+                or not isinstance(reason, str) or not reason):
+            return None
+        reasons[key] = reason[:80]
+    if set(complete) & set(reasons):
+        return None
+    return {
+        "complete": len(complete),
+        "incomplete": len(reasons),
+        "incomplete_reasons": reasons,
+    }
+
+
+def _applied_proposal_ids(commit_result: dict, led, run_id: str) -> set[str]:
+    applied = {str(value) for value in commit_result.get("applied_proposal_ids") or []}
+    rows = led.con.execute(
+        "SELECT DISTINCT proposal_id FROM dream_journal "
+        "WHERE run_id=? AND user_id=? AND status='APPLIED' AND proposal_id IS NOT NULL",
+        (run_id, led.user_id),
+    ).fetchall()
+    applied.update(str(row[0]) for row in rows if row[0])
+    # A merged patch journals one proposal ID but marks every coalesced
+    # proposal APPLIED in dream_proposals.
+    rows = led.con.execute(
+        "SELECT DISTINCT proposal_id FROM dream_proposals "
+        "WHERE run_id=? AND user_id=? AND status='APPLIED' AND proposal_id IS NOT NULL",
+        (run_id, led.user_id),
+    ).fetchall()
+    applied.update(str(row[0]) for row in rows if row[0])
+    return applied
+
+
+def _commit_blocked_clusters(proposals: list[dict], operations: list[dict],
+                             commit_result: dict, *, complete_keys: set[str],
+                             applied_ids: set[str]) -> set[str]:
+    """Return complete cluster keys whose submitted proposal did not apply."""
+    if not complete_keys:
+        return set()
+    proposals_by_id = {
+        str(proposal.get("proposal_id")): proposal
+        for proposal in proposals if proposal.get("proposal_id") is not None
+    }
+    applied = {str(value) for value in applied_ids or set()}
+
+    def cluster_key_for(proposal_id: str) -> str:
+        proposal = proposals_by_id.get(proposal_id) or {}
+        key = str(proposal.get("cluster_key") or "")
+        return key if key in complete_keys else ""
+
+    blocked: set[str] = set()
+    for operation in operations:
+        proposal_id = str(operation.get("proposal_id") or "")
+        if proposal_id and proposal_id not in applied:
+            key = cluster_key_for(proposal_id)
+            if key:
+                blocked.add(key)
+
+    mismatch_targets: set[str] = set()
+    for failure in commit_result.get("mismatches") or []:
+        if isinstance(failure, dict):
+            proposal_id = str(failure.get("proposal_id") or "")
+            if proposal_id and proposal_id not in applied:
+                key = cluster_key_for(proposal_id)
+                if key:
+                    blocked.add(key)
+            target = str(failure.get("target_memory_id") or failure.get("memory_id") or "")
+        else:
+            target = str(failure or "")
+        if target:
+            mismatch_targets.add(target)
+    if mismatch_targets:
+        for operation in operations:
+            if str(operation.get("target_memory_id") or "") in mismatch_targets:
+                key = cluster_key_for(str(operation.get("proposal_id") or ""))
+                if key:
+                    blocked.add(key)
+    return blocked
 
 
 def _config_warnings(cfg, run_id: str, existing=None) -> list[str]:
@@ -504,9 +599,18 @@ def run(
                     )
                     proposals = result["proposals"]
                     _store_proposals(led, run_id, proposals)
-                    if mode == "apply":
-                        _persist_run_memos(led, run_id, proposals)
-                    cache_statuses = {} if no_llm else _cache_statuses(snapshot, proposals, stages=stages)
+                    raw_progress = result.get("cluster_progress")
+                    progress_summary = _cluster_progress_summary(raw_progress)
+                    complete_keys = None
+                    if progress_summary is not None:
+                        complete_keys = set(raw_progress["complete"])
+                    elif "cluster_progress" in result:
+                        # A present but malformed progress payload is not a
+                        # legacy pipeline result; fail closed for cache writes.
+                        complete_keys = set()
+                    cache_statuses = {} if no_llm else _cache_statuses(
+                        snapshot, proposals, stages=stages, complete_keys=complete_keys,
+                    )
                     warnings = _config_warnings(cfg, run_id, result.get("warnings"))
 
                     summary = {
@@ -520,6 +624,7 @@ def run(
                         "warnings": warnings,
                         "antiborges": result.get("antiborges") or {},
                         "cluster_cache": cache_statuses,
+                        "cluster_progress": progress_summary or {},
                     }
                     if (result.get("validation") or {}).get("circuit_breaker"):
                         _finish_run(led, run_id, "CIRCUIT_BREAKER_TRIPPED", summary, cfg=cfg)
@@ -560,19 +665,39 @@ def run(
                             run_started_at=started_at, deferred_min_at=snapshot.deferred_min_at,
                             memory_factory=memory_factory,
                         )
+                        commit_result = {**commit_result, "run_id": run_id}
                         status = commit_result.get("status") or "COMPLETED"
                         if status == "SKIPPED":
                             status = "PARTIAL" if result.get("partial") else "COMPLETED"
                         if result.get("partial") and status == "COMPLETED":
                             status = "PARTIAL"
                         commit_result = {**commit_result, "status": status}
-                        cache_statuses = {} if no_llm else _cache_statuses(
-                            snapshot, proposals, commit_result.get("applied_proposal_ids") or [],
-                            stages=stages,
-                        )
+                        reported_applied = {
+                            str(value) for value in commit_result.get("applied_proposal_ids") or []
+                        }
+                        applied_ids = _applied_proposal_ids(commit_result, led, run_id)
+                        if complete_keys is None:
+                            cache_statuses = {} if no_llm else _cache_statuses(
+                                snapshot, proposals, reported_applied, stages=stages,
+                            )
+                        else:
+                            cache_statuses = {} if no_llm else _cache_statuses(
+                                snapshot, proposals, applied_ids,
+                                stages=stages, complete_keys=complete_keys,
+                            )
                     else:
                         status = "PARTIAL" if result.get("partial") else "COMPLETED"
                         commit_result["status"] = status
+                        applied_ids = set()
+                        if complete_keys is None:
+                            cache_statuses = {} if no_llm else _cache_statuses(
+                                snapshot, proposals, stages=stages,
+                            )
+                        else:
+                            cache_statuses = {} if no_llm else _cache_statuses(
+                                snapshot, proposals, applied_ids,
+                                stages=stages, complete_keys=complete_keys,
+                            )
                         if status == "COMPLETED":
                             watermark = collector_mod.deferred_watermark(
                                 run_started_at=started_at,
@@ -591,17 +716,40 @@ def run(
                             )
                             led.con.commit()
 
-                    # The plan-mode restriction forbids this table write.  A
-                    # partial apply must leave the previous cache untouched: a
-                    # cluster whose proposal did not apply is not known CLEAN.
-                    if status == "COMPLETED":
+                    if not no_llm and complete_keys is not None:
+                        blocked = _commit_blocked_clusters(
+                            proposals, result.get("operations") or [], commit_result,
+                            complete_keys=complete_keys, applied_ids=applied_ids,
+                        )
+                        cache_statuses = {
+                            key: value for key, value in cache_statuses.items()
+                            if key not in blocked
+                        }
+
+                    # Plan mode returns above.  A real pipeline reports complete
+                    # clusters even when another cluster or global stage failed;
+                    # legacy pipelines retain the completed-only fallback.
+                    persist_cache = bool(cache_statuses) and not orient_only and (
+                        (mode == "apply" and complete_keys is not None
+                         and status in {"COMPLETED", "PARTIAL"})
+                        or (status == "COMPLETED" and complete_keys is None)
+                    )
+                    if persist_cache:
                         _persist_cluster_cache(led, run_id, snapshot, cache_statuses)
+                    if (mode == "apply" and not no_llm and not orient_only
+                            and status == "COMPLETED"):
+                        _persist_run_memos(led, run_id, proposals)
                     summary["cluster_cache"] = cache_statuses
-                    _finish_run(led, run_id, status, {**summary, **commit_result}, cfg=cfg)
+                    public_commit_result = {
+                        key: value for key, value in commit_result.items()
+                        if key not in {"run_id", "cacheable_keys"}
+                    }
+                    _finish_run(led, run_id, status, {**summary, **public_commit_result}, cfg=cfg)
                     return {
                         "status": status, "run_id": run_id, "proposals": proposals,
                         "errors": summary["errors"], "llm_calls": summary["llm_calls"],
-                        "token_usage": summary["token_usage"], **commit_result,
+                        "token_usage": summary["token_usage"], **public_commit_result,
+                        "cluster_progress": raw_progress,
                         "telemetry": summary["telemetry"], "warnings": summary["warnings"],
                     }
             except collector_mod.Stage1TimeoutError:

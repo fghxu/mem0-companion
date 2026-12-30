@@ -33,8 +33,8 @@ Make Dream `apply` runs resumable **per selected cluster**:
 - The next run skips completed clusters and retries only incomplete/deferred
   clusters.
 - Make the related fixes required for that progress to survive:
-  - do not reuse Stage 4 memos from `PARTIAL` runs as `fresh=False` cached
-    memos;
+  - persist Stage 4 memos only for `COMPLETED` runs, and load only completed-run
+    memo rows;
   - bump cache key to v3 with stable inputs (exclude Dream-owned mutable
     metadata that cluster prompts do not use);
   - stop already-verified hash-matching memories from being requeued solely
@@ -92,17 +92,30 @@ Implement spec requirements `DRM-RESUME-30` through `DRM-RESUME-43`:
   - `complete_keys=None` keeps current behavior exactly;
   - provided set filters evaluated keys to complete keys only;
   - `PROCESSED` if applied proposal maps to the key, else `CLEAN`;
-  - omitted keys are never returned as `CLEAN`.
-- After commit, filter out clusters with unapplied operations, aborted
-  operations, write failures, or readbacks mismatches; be conservative
-  (persist nothing new) if a commit failure cannot be mapped to a cluster.
+  - omitted keys are never returned as `CLEAN`;
+  - when `complete_keys` is provided and `applied_ids is None`, the applied
+    set is empty (complete keys are `CLEAN`).
+- Commit-result filtering is **proposal-scoped only**:
+  - inspect operations submitted in `result["operations"]` that carry a
+    `proposal_id`; a cluster key is blocked only if that proposal has an
+    explicit `cluster_key` equal to the key and the proposal is not in the
+    applied set (commit result `applied_proposal_ids` union `dream_journal`
+    APPLIED union `dream_proposals` APPLIED), or a readback mismatch names a
+    target used by one of that cluster's submitted operations.
+  - never map by shared target membership, parents, wiki sources, legacy
+    journal rows, or raw write-failure strings; never fail all clusters closed
+    for an unmappable failure.
+  - validation-rejected proposals and global-stage proposals/operations
+    (no explicit `cluster_key`) never block a cluster even if they target a
+    cluster member.
 - Persist `_persist_cluster_cache` in apply mode on both `COMPLETED` and
   `PARTIAL` when real `cluster_progress` is present and cache statuses are
   non-empty.
 - Keep fallback: if `result` has no `cluster_progress` (legacy/embedded test
-  pipeline), persist only when status is `COMPLETED`.
-- Do not write cache rows for plan, `no_llm`, failed, circuit-breaker, or
-  deferred-busy runs.
+  pipeline), persist only when status is `COMPLETED`, with no new filtering.
+- Do not write cache rows or memo rows for plan, `no_llm`, orient-only,
+  failed, circuit-breaker, or deferred-busy runs.
+- Persist `dream_cluster_memos` only when the final run status is `COMPLETED`.
 - Keep run status `PARTIAL` when partial; do not upgrade it.
 - Do not overwrite/delete prior rows for incomplete clusters.
 - Add summary field:
@@ -124,10 +137,11 @@ Implement spec requirements `DRM-RESUME-30` through `DRM-RESUME-43`:
 
 Files: `adapter/mem0_adapter/dream/collector.py` (query), tests.
 
+- Persist `dream_cluster_memos` only when final run status is `COMPLETED`
+  (apply, not `no_llm`, not `orient_only`).
 - Load `dream_cluster_memos` rows for selected clusters only when the source
-  `dream_runs` row has `status = 'COMPLETED'` for the same user/run.
-- Keep partial-run memo rows in the table for audit/rollback, but never load
-  them as cached `fresh=False` inputs.
+  `dream_runs` row has `status = 'COMPLETED'` for the same user/run; if
+  multiple completed runs exist for a key, use the latest completed run only.
 - Do not change rollback delete-by-run_id behavior.
 
 ### 5. Cache key v3

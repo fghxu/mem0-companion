@@ -109,24 +109,39 @@ version/material, and partial-run cache persistence).
     the returned mapping;
   - a returned key is `PROCESSED` when at least one applied proposal maps to
     it, otherwise `CLEAN`;
-  - keys not in `complete_keys` are omitted (never returned as `CLEAN`).
+  - keys not in `complete_keys` are omitted (never returned as `CLEAN`);
+  - when `applied_ids` is `None`, the applied set is empty and every eligible
+    complete key is `CLEAN`.
 - **DRM-RESUME-33** Existing stage-subset gating in `_cache_statuses` MUST be
   preserved: a run with a partial cluster-stage selection returns `{}` and
   writes no cache statuses.
-- **DRM-RESUME-34** After commit, any cluster with a non-applied operation MUST
-  be excluded from cacheable statuses:
-  - a proposal with non-empty `operations` whose `proposal_id` is not in
-    `applied_proposal_ids`;
-  - a write failure or readback mismatch whose target memory belongs to the
-    cluster for this run;
-  - an aborted operation mapped to the cluster.
-  Rejected proposals with no operations do not by themselves block caching.
-- **DRM-RESUME-35** If a commit failure cannot be mapped to a specific cluster,
-  the implementation MUST conservatively persist no new cache rows for that
-  run.
+- **DRM-RESUME-34** After commit, for the new resumable path
+  (`complete_keys is not None`), a complete cluster key MUST be excluded from
+  cacheable statuses only when:
+  - a proposal with a non-empty `cluster_key` equal to that key, whose
+    operation was submitted in the pipeline's `result["operations"]`, has a
+    `proposal_id` not present in the applied set (the applied set combines the
+    commit result's `applied_proposal_ids`, `dream_journal` rows with
+    `status='APPLIED'`, and `dream_proposals` rows with `status='APPLIED'`); or
+  - a commit readback mismatch names a target used by one of that cluster's
+    submitted operations (or the mismatch entry names its proposal id).
+
+  The following MUST NOT block a cluster:
+  - proposals rejected during validation whose operations were not submitted;
+  - global-stage proposals or operations lacking an explicit `cluster_key`
+    (for example `2B.transcript`, `2B.recall`, `5.refresh`, `7A.categories`,
+    `7B.orientation`, `7C` wiki), even when they target a cluster member;
+  - legacy operations without a `proposal_id`;
+  - write-failure strings or journal rows that do not map to a submitted
+    cluster-scoped proposal.
+- **DRM-RESUME-35** A failure that cannot be mapped to a submitted
+  cluster-scoped proposal MUST NOT clear the run's cacheable statuses and MUST
+  NOT make the run fail closed for caching. Mapping MUST NOT infer cluster
+  membership from shared targets, parent citations, wiki sources, or legacy
+  journal rows.
 - **DRM-RESUME-36** In apply mode, with a real `cluster_progress` present from
-  the pipeline, complete-cluster cache statuses MUST be persisted whenever they
-  are non-empty, even when run status is `PARTIAL`.
+  the pipeline and `orient_only` false, complete-cluster cache statuses MUST be
+  persisted whenever they are non-empty, even when run status is `PARTIAL`.
 - **DRM-RESUME-37** The run status MUST remain `PARTIAL` when
   `result["partial"]` is true or the commit result is partial. Persisting
   completed-cluster cache rows MUST NOT change the run status to `COMPLETED`.
@@ -135,13 +150,15 @@ version/material, and partial-run cache persistence).
   untouched.
 - **DRM-RESUME-39** If a pipeline result has no `cluster_progress` field
   (legacy/embedded pipeline), cache persistence MUST fall back to the previous
-  rule: persist only when status is `COMPLETED`.
-- **DRM-RESUME-40** Plan mode and `no_llm` runs MUST NOT write
-  `dream_cluster_cache` or `dream_cluster_memos`. Plan-mode summaries may
+  rule: persist only when status is `COMPLETED`, with no new commit-result
+  filtering.
+- **DRM-RESUME-40** Plan mode, `no_llm` runs, and orient-only runs MUST NOT
+  write `dream_cluster_cache` or `dream_cluster_memos`. Plan-mode summaries may
   contain complete-cluster cache hints, but plan persistence rules remain
   unchanged.
 - **DRM-RESUME-41** Failed, circuit-breaker, and deferred-busy runs retain
-  existing no-cache behavior.
+  existing no-cache behavior and MUST NOT write `dream_cluster_cache` or
+  `dream_cluster_memos`.
 - **DRM-RESUME-42** The run summary MUST include:
 
   ```json
@@ -159,11 +176,15 @@ version/material, and partial-run cache persistence).
 
 ## 6. Memo reuse safety
 
-- **DRM-RESUME-50** `collector.collect` MUST load `dream_cluster_memos` rows
+- **DRM-RESUME-50** `runctl` MUST persist `dream_cluster_memos` only when the
+  final run status is `COMPLETED` (apply mode, not `no_llm`, not
+  `orient_only`). `PARTIAL`, deferred-busy, circuit-breaker, failed, plan, and
+  orient-only runs MUST NOT write memo rows for the run.
+- **DRM-RESUME-51** `collector.collect` MUST load `dream_cluster_memos` rows
   for selected clusters only when the source run in `dream_runs` has
-  `status = "COMPLETED"` for the same `user_id` and `run_id`.
-- **DRM-RESUME-51** Memo rows from `PARTIAL` runs MAY remain stored for
-  provenance/rollback, but MUST NOT be loaded as cached `fresh=False` inputs.
+  `status = "COMPLETED"` for the same `user_id` and `run_id`. If multiple
+  completed runs have rows for the same cluster key, only the latest completed
+  run's rows are loaded.
 - **DRM-RESUME-52** An incomplete cluster retried on a later run MUST therefore
   re-run Stage 4 unless a completed-run memo cache exists for its key, and
   Stage 5/6 MUST process its fresh memos normally.

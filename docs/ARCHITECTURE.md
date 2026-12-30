@@ -549,7 +549,7 @@ Dream uses a separate implementation in [`adapter/mem0_adapter/dream/llm.py`](..
 - Fast tier (`llm`) for `2B.transcript`, `2B.recall`, `2B.triage`, `7A.categories`; smart tier (`llm_smart`) for `2C.reask`, `3.consolidate`, `4.reflect`, `5.synthesis`, `5.refresh`, `6.procedure`, `7B.orientation` (tier map also includes `7C` but current wiki stage makes no LLM call).
 - Direct OpenAI-compatible HTTP `/chat/completions`, Anthropic HTTP `/v1/messages`, or Bedrock boto3 `converse`; structured output rungs `tool_forced`/`tool_auto` -> `json_schema` (OpenAI) -> `json_object`, with one schema-validation retry, temperature rejection handling, token-budget reservations, per-stage shares, request redaction, and sanitized errors.
 - `dream.stage_output_tokens` supplies a per-prompt output cap to budget checks and clients. Telemetry tracks total and fast/smart tier usage, stage/prompt usage and call counts, retries, output-cap violations, and memo cache hits. Run rows persist tier token totals, effective model names, and `clusters_cached`.
-- `DREAM_PIPELINE_VERSION = "3.1.0"`, `PROMPT_VERSION = "2"`, and `CLUSTER_CACHE_KEY_VERSION = "2"` are shared constants used by run metadata, checkpoints, and cluster-cache keys rather than separate version literals at call sites.
+- `DREAM_PIPELINE_VERSION = "3.2.0"`, `PROMPT_VERSION = "2"`, and `CLUSTER_CACHE_KEY_VERSION = "3"` are shared constants used by run metadata, checkpoints, and cluster-cache keys rather than separate version literals at call sites.
 - Prompts wrap records inside `<untrusted_memory_records>` with an inert-data rule; details and exact stage behavior are in [DREAM_MECHANISM.md](DREAM_MECHANISM.md).
 
 ### 7.4 Embeddings and vector search

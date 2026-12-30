@@ -3,6 +3,10 @@
 Audience: coding agent working on the other PC that already has the
 `feature/dreaming-phase-1a` branch and needs to merge the token-cost fixes.
 
+The partial-resumability work supersedes the pipeline/cache versions and
+partial-run cache/memo behavior described in this historical handoff. See
+`dream-partial-resumability-spec.md` for the current contract.
+
 ## 1. Branch and commit map
 
 - Base branch: `feature/dreaming-phase-1a`

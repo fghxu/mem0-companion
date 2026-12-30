@@ -925,7 +925,7 @@ Dream is the optional offline maintenance pipeline. It reads memory points, prov
 ### Final output
 
 - Plan: JSON result with `status="PLANNED"`, `run_id`, proposals, operations, errors, LLM calls, token usage, anti-Borges metrics; `dream_runs` row PLANNED; no Qdrant writes, no cluster-cache persistence.
-- Apply: `COMPLETED` or `PARTIAL` with commit counts, `applied_proposal_ids`, mismatches/aborts/write failures/conflicts; updated Qdrant points, artifacts, lineage, ledger, checkpoint/counters, cluster cache (only on COMPLETED and not `no_llm`), orientation index, optional wiki; or `FAILED`/deferred/breaker statuses with summaries. Recovery/rollback commands report status such as `ROLLED_BACK`, `ROLLED_BACK_AFTER_CRASH`, `REFUSED`, `DRY_RUN`, or conflicts.
+- Apply: `COMPLETED` or `PARTIAL` with commit counts, `applied_proposal_ids`, mismatches/aborts/write failures/conflicts; updated Qdrant points, artifacts, lineage, ledger, checkpoint/counters, cluster cache for complete clusters (not for `no_llm`), orientation index, optional wiki; or `FAILED`/deferred/breaker statuses with summaries. Recovery/rollback commands report status such as `ROLLED_BACK`, `ROLLED_BACK_AFTER_CRASH`, `REFUSED`, `DRY_RUN`, or conflicts.
 
 ### Sequence diagram
 

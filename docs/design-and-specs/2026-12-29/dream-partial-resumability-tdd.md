@@ -290,17 +290,16 @@ corresponding requirement.
 - `k2` gets no row.
 - `dream_runs.status == "PARTIAL"`.
 
-### TR-RESUME-14 — Commit failure excludes affected cluster
+### TR-RESUME-14 — Cluster-scoped commit failure excludes affected cluster
 
 **Requirements:** DRM-RESUME-34, 35
 
 **Setup**
 
-- Complete clusters `k1`, `k2`; fake commit returns:
-  - `status="PARTIAL"`;
-  - `applied_proposal_ids=["p1"]` (p1 -> k1; p2 -> k2 has operations but not
-    applied);
-  - or `write_failures`/`mismatches` targeting a member of `k2`.
+- Complete clusters `k1`, `k2`; submitted operations for cluster-scoped
+  proposals `p1 -> k1` and `p2 -> k2`; fake commit returns `status="PARTIAL"`,
+  `applied_proposal_ids=["p1"]` (or journal rows showing p2 aborted/skipped),
+  or a readback mismatch naming the target of p2.
 - Pipeline has `cluster_progress.complete=["k1","k2"]`, `partial=False`.
 
 **Assert**
@@ -308,8 +307,17 @@ corresponding requirement.
 - `k1` is written to cache.
 - `k2` is omitted.
 - Overall status is `PARTIAL`.
-- If the commit result is unmappable to a cluster, no new cache rows are
-  persisted.
+
+Also assert the non-blocking cases:
+
+- A validation-rejected proposal (not in `result["operations"]`) does not block
+  its cluster; that cluster is cached `CLEAN` unless another applied proposal
+  maps to it.
+- A global-stage proposal/operation (no `cluster_key`, e.g. 7A/7B/5 refresh)
+  that fails, even if it targets a cluster member, does **not** block the
+  cluster's cache row.
+- A failure string with no proposal/target mapping does **not** clear all
+  cacheable statuses.
 
 ### TR-RESUME-15 — Legacy pipeline without cluster_progress stays completed-only
 
@@ -318,12 +326,13 @@ corresponding requirement.
 **Setup**
 
 - Fake pipeline returns `partial: True`, proposals/operations, but **no**
-  `cluster_progress`.
+  `cluster_progress`; and a second case with `partial: False`.
 
 **Assert**
 
-- No `dream_cluster_cache` row is written.
-- `status == "PARTIAL"`.
+- Partial legacy run: no `dream_cluster_cache` row is written.
+- Completed legacy run: existing cache behavior is unchanged (no new
+  commit-result filtering).
 
 ### TR-RESUME-16 — Complete run cache behavior unchanged
 
@@ -341,21 +350,21 @@ corresponding requirement.
 - Cache rows `k1=PROCESSED`, `k2=CLEAN`.
 - No regression from pre-patch behavior.
 
-### TR-RESUME-17 — Plan and no_llm still write nothing
+### TR-RESUME-17 — Plan, no_llm, and orient-only still write nothing
 
 **Requirements:** DRM-RESUME-40
 
 **Setup**
 
-- Plan run with complete cluster progress and fake pipeline; and apply run
-  with `no_llm=True` and complete progress.
+- Plan run with complete cluster progress and fake pipeline; apply run with
+  `no_llm=True`; completed and partial `orient_only=True` runs.
 
 **Assert**
 
 - `dream_cluster_cache` and `dream_cluster_memos` row counts are unchanged
-  (zero for a fresh temp ledger).
-- Plan result status remains `PLANNED`.
-- Apply `no_llm` result does not write cache rows.
+  (zero for a fresh temp ledger) for all four.
+- Plan result status remains `PLANNED`; orient-only completed remains
+  `COMPLETED`, partial remains `PARTIAL`.
 
 ### TR-RESUME-18 — Partial run rollback removes its cache rows
 
@@ -363,14 +372,32 @@ corresponding requirement.
 
 **Setup**
 
-- Create a partial run that persisted one `k1` cache row and one memo row;
-  call `committer.rollback_run` for that run.
+- Create a partial run that persisted one `k1` cache row (partial runs write
+  no memo rows) and a completed run with its cache and memo rows; call
+  `committer.rollback_run` for the partial run.
 
 **Assert**
 
-- Cache row for this run is deleted.
-- Memo row for this run is deleted.
-- Rows belonging to other runs are unaffected.
+- Cache row for the partial run is deleted.
+- Rows belonging to the other run are unaffected.
+
+### TR-RESUME-18b — Partial runs write no memo rows; completed runs do
+
+**Requirements:** DRM-RESUME-50, 51
+
+**Setup**
+
+- Run a fake apply pipeline that returns a Stage 4 MEMO proposal (with
+  `cluster_key`, text, parents, memo_kind) and `partial: True` with one
+  complete and one incomplete cluster.
+- Then run a second fake apply pipeline with `partial: False` and a COMPLETED
+  outcome, plus a completed cluster and a memo proposal.
+
+**Assert**
+
+- Partial run: its cache row for the complete cluster exists, and **no**
+  `dream_cluster_memos` row has the partial run's `run_id`.
+- Completed run: its memo row exists with the completed run's `run_id`.
 
 ### TR-RESUME-19 — Partial cluster is selected next run; completed cluster is skipped
 

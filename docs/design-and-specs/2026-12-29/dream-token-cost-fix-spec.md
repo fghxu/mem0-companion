@@ -1,8 +1,12 @@
 # Dream Token Cost Fix Spec
 
-Status: normative specification for the token-cost fix patch
+Status: normative specification for the token-cost fix patch; superseded in part by `dream-partial-resumability-spec.md`
 Date: 2026-12-29
 Branch baseline: feature/dreaming-phase-1a at 55d2055
+
+The partial-resumability specification supersedes DRM-COST-01, DRM-COST-03,
+DRM-COST-09, DRM-COST-10, and the affected verification/cache/memo behavior.
+The remaining token-cost requirements are unchanged.
 Design: [dream-token-cost-fix-design.md](./dream-token-cost-fix-design.md)
 TDD: [dream-token-cost-fix-tdd.md](./dream-token-cost-fix-tdd.md)
 

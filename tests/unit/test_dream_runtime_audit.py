@@ -63,28 +63,31 @@ def test_collector_classifies_unmanaged_dream_point_without_artifact(make_cfg):
         led.close()
 
 
-def test_cluster_key_changes_with_member_state(make_cfg):
+def test_cluster_key_changes_only_with_stable_member_state(make_cfg):
     from mem0_adapter.dream import collector
 
     cfg = make_cfg()
     member = {"memory_id": "m", "hash": "h", "dream_state": "active", "encounter_count": 1}
-    first = collector.cluster_key(cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s", members=[member])
-    member["encounter_count"] = 2
-    second = collector.cluster_key(cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s", members=[member])
-    assert first != second
+
+    def key(value):
+        return collector.cluster_key(
+            cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s",
+            members=[value],
+        )
+
+    original = key(member)
+    assert key({**member, "encounter_count": 2}) == original
     for field, value in (
         ("categories", ["workflows"]), ("epistemic_status", "transcript_verified"),
-        ("tags", ["tag"]), ("project_id", "project"), ("session_id", "session"),
-        ("origin", "capture"), ("verbatim", True),
+        ("tags", ["tag"]),
     ):
-        changed = {**member, field: value}
-        assert collector.cluster_key(
-            cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s",
-            members=[changed],
-        ) != collector.cluster_key(
-            cfg, pipeline_version="3", prompt_version="1", fast_model="f", smart_model="s",
-            members=[member],
-        ), field
+        assert key({**member, field: value}) == original, field
+    for field, value in (
+        ("project_id", "project"), ("session_id", "session"),
+        ("origin", "capture"), ("verbatim", True), ("hash", "other"),
+        ("dream_state", "archived"), ("memory_id", "other"),
+    ):
+        assert key({**member, field: value}) != original, field
 
 
 def test_structured_llm_send_redacts_messages_and_charges_usage(make_cfg, monkeypatch):

@@ -151,11 +151,11 @@ The steps are:
 7. Run `committer.reconcile_runs` before Stage 1. This recovers stale `COMMITTING` runs (heartbeat older than 300 seconds) and marks abandoned `RUNNING` runs `FAILED` with `error_detail="killed-or-crashed"`.
 8. Insert the current run row with status `RUNNING`; start `Heartbeat`, which updates `dream_runs.heartbeat_at` every 15 seconds on its own short-lived SQLite connection.
 9. Call `collector.collect` to build a read-only Stage 1 snapshot, then `runtime.execute` to generate and validate proposals.
-10. Store all proposals in `dream_proposals`. In apply mode, also persist fresh Stage 4 memos to `dream_cluster_memos`, including on `PARTIAL` runs.
+10. Store all proposals in `dream_proposals`. Stage 4 memos are persisted to `dream_cluster_memos` only when the run finishes `COMPLETED`.
 11. If plan mode (without `--orient-only`): finish as `PLANNED` and return proposals/operations without commit or Qdrant writes. No cache is persisted and no checkpoint is advanced.
 12. If apply: recheck quiescence immediately before commit. If busy, finish `DEFERRED_BUSY` without writing operations. Otherwise call `committer.commit_operations` for non-empty operations.
 13. If there are no operations, finish `COMPLETED` or `PARTIAL` based on runtime `partial`; a `COMPLETED` no-operation run advances `dream_checkpoints` and resets `dream_counters.adds_since_last_run`.
-14. Persist `dream_cluster_cache` only when the final status is `COMPLETED`. A partial apply leaves prior cache untouched; `no_llm` runs never persist cache.
+14. Persist cache rows for complete clusters on `COMPLETED` and `PARTIAL` applies when the pipeline reports cluster progress; incomplete clusters and clusters whose submitted proposal did not apply are not written. Legacy results without cluster progress retain completed-only persistence, and plan, `no_llm`, and orient-only runs never persist cache.
 15. Finish the run row with counters (`scanned_count`, `clusters_evaluated`, `proposals_created`, `proposals_applied`, `proposals_rejected`) and summary. Remove `<shared_dir>/dream/tmp/<run_id>` in `finally`.
 16. Exceptions produce `FAILED` with sanitized diagnostics. A `Stage1TimeoutError` is reported specially as `FAILED`/`stage1-timeout`.
 
@@ -199,7 +199,7 @@ The shared ledger is opened from `<shared_dir>/memory-ledger.db`. `collector._le
 | `dream_checkpoints` for `user_id` | Watermark (`watermark_at`) and `last_completed_at`. |
 | `dream_runs` (plan mode only) | Latest `mode='plan'`, `status='PLANNED'` summary is read for cache hints; this is a read of bookkeeping, not a write to `dream_cluster_cache`. |
 | `dream_cluster_cache` for `user_id` | `CLEAN` and `PROCESSED` cluster keys to skip before selection. |
-| `dream_cluster_memos` for selected cluster keys | Cached Stage 4 memos loaded in `memo_index` order with `fresh=False`. |
+| `dream_cluster_memos` for selected cluster keys | Stage 4 memos loaded in `memo_index` order with `fresh=False` only when their source run is `COMPLETED` for the same user and run. |
 
 Dream also reads `dream_counters.adds_since_last_run` in the capture hook and `dream_runs` / `dream_proposals` / `dream_journal` in status, inspect, rollback, and recovery commands.
 
@@ -278,8 +278,9 @@ Before stage logic runs, the collector and runtime apply these filters:
 
 For every `atomic` point, the collector uses provenance `created_at`/`updated_at` as the candidate timestamp, falling back to `memory_state.updated_at` and then `run_started_at`. `memory_state.updated_at` and `memory_encounters.seen_at` do not independently create verification candidates. A candidate is added when:
 
-- the memory has no state, has no `epistemic_status`, or has `memory_state.last_dreamed_hash` different from the Qdrant payload `hash`; or
-- provenance `created_at`/`updated_at` is at or after the watermark.
+- the memory has no state, has no `epistemic_status`, or has `memory_state.last_dreamed_hash` different from the Qdrant payload `hash`.
+
+Provenance `created_at`/`updated_at` remains the candidate ordering timestamp and the source of `deferred_min_at` for in-flight/deferred work, but provenance alone does not requeue an already verified memory whose payload hash matches.
 
 Session rows updated at or after the watermark add only member memories that satisfy the state/hash rule. An already verified memory with an unchanged payload hash is not re-added merely because its session row changed. Candidates are de-duplicated, sorted newest first, and capped at `dream.max_verifications_per_run` (default 40). Any excess keeps `deferred_min_at` back at the earliest deferred timestamp. Members of deferred clusters remain eligible for the verification queue.
 
@@ -300,11 +301,15 @@ Session rows updated at or after the watermark add only member memories that sat
 6. `dream.max_cluster_size` (default 20) bounds every emitted cluster. Oversized components are split greedily and deterministically without duplicating members; remaining singletons are dropped. `dream.max_cluster_prompt_tokens` (default 8000) bounds the estimate `(sum(len(memory_text) + 350 for members) + 2000) // 4`. Oversized multi-member clusters are recursively split into cosine-to-centroid halves until they fit; a single member that alone exceeds the cap is retained as a one-member split.
 7. Cache checks happen before selection. A candidate whose key has `CLEAN` or `PROCESSED` status in `dream_cluster_cache` is skipped and does not consume the selection budget. `snapshot.clusters` contains selected uncached clusters, `snapshot.deferred_clusters` contains uncached candidates beyond the limit, and `snapshot.clean_clusters` contains cached candidates encountered while filling the window (bounded by the selection limit). `snapshot.cached_cluster_count` counts all cached candidates skipped, including plan hints. `snapshot.cluster_keys` covers every candidate, while `snapshot.evaluated_clusters` equals the selected uncached clusters.
 
-Cluster cache keys are SHA-256 over `cache_key_version` (`CLUSTER_CACHE_KEY_VERSION = "2"`), `pipeline_version` (`DREAM_PIPELINE_VERSION = "3.1.0"`), `prompt_version` (`PROMPT_VERSION = "2"`), effective fast and smart model names, instructions SHA-256, both cosine thresholds, and sorted member descriptors. Descriptors include `memory_id`, `hash`, `dream_state`, `encounter_count`, sorted `categories`, `epistemic_status`, sorted `tags`, `project_id`, `origin`, `verbatim`, and `session_id`. Old keys are treated as misses without destructive migration.
+Cluster cache keys are SHA-256 over `cache_key_version` (`CLUSTER_CACHE_KEY_VERSION = "3"`), `pipeline_version` (`DREAM_PIPELINE_VERSION = "3.2.0"`), `prompt_version` (`PROMPT_VERSION = "2"`), effective fast and smart model names, instructions SHA-256, both cosine thresholds, and sorted member descriptors. Descriptors include only `memory_id`, `hash`, `dream_state`, `project_id`, `origin`, `verbatim`, and `session_id`; Dream-owned `categories`, `tags`, `encounter_count`, and `epistemic_status` changes do not invalidate a cluster. Old keys are treated as misses without destructive migration.
 
 Deferred clusters do not contribute to `deferred_min_at`, do not pin the checkpoint watermark, and do not remove verification candidates. In-flight atomic/retrieval seeds and verification candidates beyond the per-run cap still lower `deferred_min_at`; the checkpoint rule remains `min(run_started_at, deferred_min_at)`.
 
-Plan mode may read cache hints from the latest `PLANNED` run summary; plan mode does not write `dream_cluster_cache` or `dream_cluster_memos`. Apply mode does not consume plan-only hints. `--no-llm` runs do not persist cache statuses, and rolled-back runs delete their cache and memo rows.
+Plan mode may read cache hints from the latest `PLANNED` run summary; plan mode does not write `dream_cluster_cache` or `dream_cluster_memos`. Apply mode does not consume plan-only hints. `--no-llm` runs do not persist cache statuses or memos, and rolled-back runs delete their cache and memo rows.
+
+The runtime tracks selected clusters in selection order and reports `cluster_progress` with complete keys and bounded incomplete reasons. Apply runs persist `CLEAN` or `PROCESSED` cache rows for complete clusters even when another cluster or global stage leaves the run `PARTIAL`. A complete cluster is blocked only when one of its submitted cluster-scoped proposals (explicit `cluster_key`) was not applied or a readback mismatch names one of its submitted operation targets; validation-rejected proposals and global-stage failures do not block it. Legacy pipeline results without `cluster_progress` retain the completed-only persistence rule. Run summaries include complete/incomplete counts and incomplete reasons, while `clusters_cached` continues to report cache hits loaded at the start of the run.
+
+Stage 4 memo rows are persisted only for `COMPLETED` runs, and loaded as cached `fresh=False` inputs only from `COMPLETED` source runs; when multiple completed runs exist for a key, the latest completed run's rows are used. `PARTIAL`, deferred, failed, plan, `no_llm`, and orient-only runs write no memo rows. An incomplete cluster therefore reruns reflection and processes fresh Stage 5/6 memos normally.
 
 ### 4.5 Stage selection and execution order
 
@@ -446,7 +451,7 @@ The cluster cache key for triage uses the full cluster membership. Findings are 
 
 For an eligible selected cluster with rows in `snapshot.memo_cache`, `_reflection` reuses those cached memos, extends `run.memos`, increments `memo_cache_hits`, makes no LLM call, and adds no duplicate `MEMO` proposals. Cached rows have `fresh=False` and `cached=True`. Otherwise the smart tier creates memos marked `fresh=True`.
 
-Fresh `MEMO` proposals have no Qdrant or `dream_artifacts` operations. In apply mode, including `PARTIAL` runs, `runctl` persists them to `dream_cluster_memos` after `runtime.execute`; plan mode does not write this table. Rows are grouped by non-empty `cluster_key`, assigned `memo_index` in proposal order, and use deterministic memo IDs. Malformed or legacy proposals without a cluster key or text are skipped. Cached memos may remain in `run.memos` for Stage 7B orientation, but Stages 5 and 6 process only fresh memos.
+Fresh `MEMO` proposals have no Qdrant or `dream_artifacts` operations. `runctl` persists them to `dream_cluster_memos` only when the run finishes `COMPLETED`; plan, `no_llm`, `PARTIAL`, deferred, failed, and orient-only runs do not write this table. Rows are grouped by non-empty `cluster_key`, assigned `memo_index` in proposal order, and use deterministic memo IDs. Malformed or legacy proposals without a cluster key or text are skipped. Cached memos may remain in `run.memos` for Stage 7B orientation, but Stages 5 and 6 process only fresh memos.
 
 ### Stage 5 — stale refresh and synthesis
 
@@ -843,7 +848,7 @@ Dream patches existing points for verification, scope, categories, decay, and ar
 
 | Output | Location | Format / contents |
 | --- | --- | --- |
-| Run row | `memory-ledger.db` -> `dream_runs` | `run_id`, `trigger`, `mode`, `pipeline_version=3.1.0`, `prompt_version=2`, `status`, `data_dir`, timestamps, `heartbeat_at`, `error_detail`, summary JSON, counters, snapshot name, backup path, effective `fast_model`/`smart_model`, `fast_input_tokens`, `fast_output_tokens`, `smart_input_tokens`, `smart_output_tokens`, and `clusters_cached`. |
+| Run row | `memory-ledger.db` -> `dream_runs` | `run_id`, `trigger`, `mode`, `pipeline_version=3.2.0`, `prompt_version=2`, `status`, `data_dir`, timestamps, `heartbeat_at`, `error_detail`, summary JSON, counters, snapshot name, backup path, effective `fast_model`/`smart_model`, `fast_input_tokens`, `fast_output_tokens`, `smart_input_tokens`, `smart_output_tokens`, and `clusters_cached`. |
 | Proposals | `memory-ledger.db` → `dream_proposals` | One row per proposal: stage, action, status (`PROPOSED`, `VALIDATED`, `REJECTED`, `APPLIED`, `ABORTED_CAS`, `ROLLED_BACK`), reject rule/reason, cluster key, source IDs, target, full proposal JSON. |
 | Journal | `memory-ledger.db` → `dream_journal` | Ordered operations with op type, expected token, field before/after image, insert payload, ledger before/after image, status (`PREPARED`, `APPLIED`, `ABORTED_CAS`, `ROLLED_BACK`, `ROLLBACK_CONFLICT`, `SKIPPED`), applied token, conflicts, timestamps. |
 | Ledger state | `memory_state`, `dream_artifacts`, `dream_lineage`, `memory_encounters`, `memory_edges`, `dream_checkpoints`, `dream_counters`, `dream_cluster_cache`, `dream_cluster_memos` | Normalized state, artifacts, lineage, counted encounters, relation edges, watermark/counters, cache statuses, and durable Stage 4 cluster memos. |
@@ -881,7 +886,7 @@ Each wiki page contains:
 
 ### 11.4 Run summary
 
-`dream_runs.summary_json` records the snapshot summary (`active_managed_count`, `scanned_count`, `unmanaged_count`, clusters, queues, deferred/watermark values, cache/clusters, provenance conflicts), proposal summaries (IDs, stage, action, target, parents, sources, confidence, validation status/rule), prompt version, errors, LLM calls, token usage, `telemetry`, non-fatal `warnings`, anti-Borges metrics, cluster cache statuses, and commit results (applied, aborted, write failures, mismatches, conflicts, pruned snapshots). Telemetry includes total and per-tier usage, stage/prompt usage and call counts, retries, output-cap violations, and memo cache hits. `dream inspect <run_id>` prints the run, proposals, and journal as rows.
+`dream_runs.summary_json` records the snapshot summary (`active_managed_count`, `scanned_count`, `unmanaged_count`, clusters, queues, deferred/watermark values, cache/clusters, provenance conflicts), proposal summaries (IDs, stage, action, target, parents, sources, confidence, validation status/rule), prompt version, errors, LLM calls, token usage, `telemetry`, non-fatal `warnings`, anti-Borges metrics, cluster cache statuses, per-cluster progress counts and bounded incomplete reasons, and commit results (applied, aborted, write failures, mismatches, conflicts, pruned snapshots). Telemetry includes total and per-tier usage, stage/prompt usage and call counts, retries, output-cap violations, and memo cache hits. `dream inspect <run_id>` prints the run, proposals, and journal as rows.
 
 ## 12. Error handling and retry mechanisms
 
@@ -920,7 +925,7 @@ Each wiki page contains:
 
 There is no automatic pipeline-level retry inside `runctl.run`. A failed or partial run is left in the ledger with its proposals, journal, and summary for inspection. The next manual, scheduled, or idle trigger is the retry mechanism. The OS scheduler provides `StartWhenAvailable` on Windows and `Persistent=true` on systemd, which catch up missed calendar runs, but they do not retry a failed process. `MultipleInstancesPolicy=IgnoreNew` and the Dream lock prevent overlapping runs.
 
-Partial runs do not advance the checkpoint or reset the add counter, and they preserve prior cluster cache rows. Apply runs, including partial runs, persist fresh Stage 4 memos. Successful changes remain applied; unresolved proposals can be re-evaluated on the next run.
+Partial runs do not advance the checkpoint or reset the add counter. Partial runs persist cache rows only for complete, commit-safe clusters and write no Stage 4 memo rows; incomplete clusters retain their prior cache rows. Successful changes remain applied; unresolved proposals can be re-evaluated on the next run.
 
 ### 12.3 Crash recovery details
 
@@ -1171,7 +1176,7 @@ Use `staged_journal` for production apply. Treat `shadow_alias` as an operator-o
 
 - **Legacy `analyzer.py`** (`verdict_to_proposals`, `deterministic_findings`) is imported by unit tests only; `runtime.py` implements its own verdict/triage/screen logic and does not call the analyzer module.
 - **Legacy wiki helpers** (`write_pages`, `publish_pages`, `compile_pages`, `rename_page`) remain available for direct callers/tests but are separate from the Stage 7C journaled `page_operations` path. Their direct writes bypass Dream's journal/rollback.
-- **`dream_cluster_cache`** is only persisted on `COMPLETED` runs with an LLM path and not for `no_llm`; a partial apply leaves prior cache rows in place, and plan-mode cache hints are not written to the table.
+- **`dream_cluster_cache`** is persisted for complete clusters on `COMPLETED` and `PARTIAL` applies with an LLM path, but not for `no_llm` or orient-only runs; incomplete clusters and clusters with a failed submitted cluster-scoped proposal do not receive new rows, and plan-mode cache hints are not written to the table.
 - **Wiki live validation** (links, citations, and operator review on a real wiki directory) has unit coverage but has not been performed on a live corpus by the coding agent.
 - **Stage 7A category coverage:** only the first 100 uncategorized candidates per run are processed; there is no explicit category stage deferral watermark. Remaining memories are picked up in later runs as the first 100 become categorized.
 
@@ -1315,7 +1320,7 @@ sequenceDiagram
                     else no operations
                         RC->>DB: finish COMPLETED or PARTIAL, checkpoint if COMPLETED
                     end
-                    RC->>DB: persist cluster cache only if COMPLETED and not no-llm
+                    RC->>DB: persist complete-cluster cache; memos only if COMPLETED
                     RC->>DB: finish dream_runs status and summary
                     RC-->>CLI: result JSON
                 end

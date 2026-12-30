@@ -1,8 +1,12 @@
 # Dream Token Cost Fix TDD Plan
 
-Status: TDD test cases for the coding agent
+Status: TDD test cases for the coding agent; superseded in part by `dream-partial-resumability-tdd.md`
 Date: 2026-12-29
 Baseline: feature/dreaming-phase-1a at 55d2055
+
+The partial-resumability TDD supersedes the version, cache-key, verification,
+and partial-run cache/memo expectations below. The remaining test cases are
+unchanged.
 Design: [dream-token-cost-fix-design.md](./dream-token-cost-fix-design.md)
 Spec: [dream-token-cost-fix-spec.md](./dream-token-cost-fix-spec.md)
 

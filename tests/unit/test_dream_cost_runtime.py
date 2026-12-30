@@ -253,7 +253,7 @@ def test_memo_persistence_and_rollback(make_cfg):
         for run_id, started_at in (("run-1", "2026-01-01"), ("run-2", "2026-01-02")):
             led.con.execute(
                 "INSERT INTO dream_runs(run_id,user_id,trigger,mode,pipeline_version,prompt_version,status,"
-                "data_dir,started_at,heartbeat_at) VALUES(?,?,'cli','apply','3.1.0','2','COMPLETED',?,?,?)",
+                "data_dir,started_at,heartbeat_at) VALUES(?,?,'cli','apply','3.2.0','2','COMPLETED',?,?,?)",
                 (run_id, cfg.user_id, str(cfg.data_dir), started_at, started_at),
             )
             if run_id == "run-2":
@@ -591,7 +591,7 @@ def test_two_run_acceptance_second_run_skips_all_llm_calls(make_cfg, monkeypatch
         led.con.execute(
             "INSERT INTO dream_checkpoints(user_id,pipeline_version,last_run_id,watermark_at,"
             "last_completed_at,total_runs) VALUES(?,?,?,?,?,1)",
-            (cfg.user_id, "3.1.0", "prior-run", "2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
+            (cfg.user_id, "3.2.0", "prior-run", "2026-02-01T00:00:00Z", "2026-02-01T00:00:00Z"),
         )
         led.con.commit()
     finally:

@@ -19,7 +19,7 @@ from typing import Any, Iterable
 from mem0_adapter import federation, payload_ops
 
 
-CLUSTER_CACHE_KEY_VERSION = "2"
+CLUSTER_CACHE_KEY_VERSION = "3"
 
 
 @dataclass
@@ -416,13 +416,17 @@ def _edges(vectors, order, threshold, *, on_numpy_missing=None, on_timeout=None,
             yield i, j
 
 
-def cluster_member_descriptor(snapshot: Snapshot, memory_id: str) -> dict:
-    point = snapshot.points[memory_id]
+def cluster_member_descriptor(snapshot: Snapshot, memory_id: str, *, point=None) -> dict:
+    point_provided = point is not None
+    if point is None:
+        point = snapshot.points[memory_id]
     payload = point.get("payload") or point
     metadata = payload.get("metadata") or {}
     state = snapshot.states.get(memory_id) or {}
     artifact = snapshot.artifacts.get(memory_id) or {}
-    provenance = snapshot.provenance.get(memory_id) or {}
+    provenance = (
+        point.get("provenance") if point_provided else snapshot.provenance.get(memory_id)
+    ) or snapshot.provenance.get(memory_id) or point.get("provenance") or {}
 
     def values(*sources, key):
         for source in sources:
@@ -431,19 +435,10 @@ def cluster_member_descriptor(snapshot: Snapshot, memory_id: str) -> dict:
                 return value
         return None
 
-    def string_list(value):
-        if isinstance(value, str):
-            value = [value]
-        return sorted(str(item) for item in (value or []) if str(item))
-
     return {
         "memory_id": memory_id,
         "hash": payload.get("hash") or "",
         "dream_state": values(payload, artifact, state, metadata, key="dream_state") or "active",
-        "encounter_count": values(payload, artifact, state, metadata, key="encounter_count") or 1,
-        "categories": string_list(values(payload, metadata, state, key="categories")),
-        "epistemic_status": values(payload, state, artifact, metadata, key="epistemic_status") or "",
-        "tags": string_list(values(payload, metadata, state, key="tags")),
         "project_id": values(payload, metadata, state, key="project_id") or "",
         "origin": values(payload, metadata, state, key="origin") or "",
         "verbatim": bool(
@@ -481,10 +476,6 @@ def cluster_key(cfg, *, pipeline_version: str, prompt_version: str,
                     "memory_id": str(member.get("memory_id") or ""),
                     "hash": member.get("hash") or "",
                     "dream_state": member.get("dream_state") or "active",
-                    "encounter_count": member.get("encounter_count") or 1,
-                    "categories": sorted(member.get("categories") or []),
-                    "epistemic_status": member.get("epistemic_status") or "",
-                    "tags": sorted(member.get("tags") or []),
                     "project_id": member.get("project_id") or "",
                     "origin": member.get("origin") or "",
                     "verbatim": bool(member.get("verbatim")),
@@ -891,9 +882,7 @@ def collect(
                 if deferred_at:
                     snapshot.deferred_min_at = min(snapshot.deferred_min_at or deferred_at, deferred_at)
                 continue
-            if state_needs or (
-                provenance_at and (not watermark or provenance_at >= watermark)
-            ):
+            if state_needs:
                 previous = candidates_by_id.get(memory_id)
                 if previous is None or candidate_at > previous:
                     candidates_by_id[memory_id] = candidate_at
@@ -968,28 +957,38 @@ def collect(
             placeholders = ",".join("?" for _ in snapshot.clusters)
             keys = [snapshot.cluster_keys[tuple(cluster)] for cluster in snapshot.clusters]
             memo_rows = _rows(led.con.execute(
-                "SELECT cluster_key,memo_index,memo_id,kind,theme,statement,project_id,"
-                "supporting_ids_json,confidence,raw_json FROM dream_cluster_memos "
-                f"WHERE user_id=? AND cluster_key IN ({placeholders}) ORDER BY cluster_key,memo_index",
+                "SELECT m.cluster_key,m.run_id,m.memo_index,m.memo_id,m.kind,m.theme,m.statement,m.project_id,"
+                "m.supporting_ids_json,m.confidence,m.raw_json "
+                "FROM dream_cluster_memos m "
+                "JOIN dream_runs r ON r.run_id=m.run_id AND r.user_id=m.user_id "
+                f"WHERE m.user_id=? AND r.status='COMPLETED' AND m.cluster_key IN ({placeholders}) "
+                "ORDER BY m.cluster_key,m.run_id DESC,m.memo_index",
                 (led.user_id, *keys),
             )) if hasattr(led.con, "execute") and _table_columns(led.con, "dream_cluster_memos") else []
+            rows_by_cluster: dict[str, list[dict]] = {}
             for row in memo_rows:
-                try:
-                    parents = json.loads(row["supporting_ids_json"] or "[]")
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    parents = []
-                snapshot.memo_cache.setdefault(row["cluster_key"], []).append({
-                    "proposal_id": row["memo_id"],
-                    "parents": parents,
-                    "text": row["statement"],
-                    "memo_kind": row["kind"],
-                    "theme": row["theme"] or "",
-                    "project_id": row["project_id"],
-                    "confidence": row["confidence"],
-                    "cluster_key": row["cluster_key"],
-                    "fresh": False,
-                    "cached": True,
-                })
+                rows_by_cluster.setdefault(row["cluster_key"], []).append(row)
+            for cluster_key, rows in rows_by_cluster.items():
+                latest_run_id = rows[0]["run_id"]
+                for row in rows:
+                    if row["run_id"] != latest_run_id:
+                        continue
+                    try:
+                        parents = json.loads(row["supporting_ids_json"] or "[]")
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        parents = []
+                    snapshot.memo_cache.setdefault(cluster_key, []).append({
+                        "proposal_id": row["memo_id"],
+                        "parents": parents,
+                        "text": row["statement"],
+                        "memo_kind": row["kind"],
+                        "theme": row["theme"] or "",
+                        "project_id": row["project_id"],
+                        "confidence": row["confidence"],
+                        "cluster_key": cluster_key,
+                        "fresh": False,
+                        "cached": True,
+                    })
         return snapshot
     finally:
         if own_ledger:

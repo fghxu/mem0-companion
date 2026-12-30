@@ -46,9 +46,9 @@ def _unit(angle):
 def test_cost_versions_and_cache_key_material(make_cfg):
     from mem0_adapter.dream import DREAM_PIPELINE_VERSION, collector, prompts
 
-    assert DREAM_PIPELINE_VERSION == "3.1.0"
+    assert DREAM_PIPELINE_VERSION == "3.2.0"
     assert prompts.PROMPT_VERSION == "2"
-    assert collector.CLUSTER_CACHE_KEY_VERSION == "2"
+    assert collector.CLUSTER_CACHE_KEY_VERSION == "3"
     cfg = make_cfg(config_json={"llm": {"model": "fast"}, "llm_smart": {"model": "smart"}})
     members = [{"memory_id": "a", "hash": "h", "dream_state": "active", "encounter_count": 1}]
     key = collector.cluster_key(
@@ -56,7 +56,7 @@ def test_cost_versions_and_cache_key_material(make_cfg):
         fast_model="fast", smart_model="smart", members=members,
     )
     assert key == collector.cluster_key(
-        cfg, pipeline_version="3.1.0", prompt_version="2",
+        cfg, pipeline_version="3.2.0", prompt_version="2",
         fast_model="fast", smart_model="smart", members=members,
     )
     assert key != collector.cluster_key(
@@ -64,7 +64,7 @@ def test_cost_versions_and_cache_key_material(make_cfg):
         fast_model="fast", smart_model="smart", members=members,
     )
     assert key != collector.cluster_key(
-        cfg, pipeline_version="3.1.0", prompt_version="1",
+        cfg, pipeline_version="3.2.0", prompt_version="1",
         fast_model="fast", smart_model="smart", members=members,
     )
 
@@ -149,7 +149,7 @@ def test_token_split_drops_ordinary_singletons_but_keeps_overflow(make_cfg):
     assert collector._split_oversized_cluster(overflow, ["a"], 3000) == [["a"]]
 
 
-def test_cache_key_covers_all_member_descriptor_fields(make_cfg):
+def test_cache_key_covers_stable_member_descriptor_fields(make_cfg):
     from mem0_adapter.dream import collector
 
     cfg = make_cfg()
@@ -162,19 +162,24 @@ def test_cache_key_covers_all_member_descriptor_fields(make_cfg):
 
     def key(member):
         return collector.cluster_key(
-            cfg, pipeline_version="3.1.0", prompt_version="2",
+            cfg, pipeline_version="3.2.0", prompt_version="2",
             fast_model="f", smart_model="s", members=[member],
         )
 
     original = key(base)
     for field, value in (
-        ("categories", ["results"]), ("epistemic_status", "unverifiable"),
-        ("tags", ["two"]), ("project_id", "other"), ("session_id", "other"),
+        ("project_id", "other"), ("session_id", "other"),
         ("origin", "dream"), ("verbatim", True), ("hash", "other"),
-        ("dream_state", "archived"), ("encounter_count", 2),
+        ("dream_state", "archived"), ("memory_id", "other"),
     ):
         changed = {**base, field: value}
         assert key(changed) != original, field
+    for field, value in (
+        ("categories", ["results"]), ("epistemic_status", "unverifiable"),
+        ("tags", ["two"]), ("encounter_count", 2),
+    ):
+        changed = {**base, field: value}
+        assert key(changed) == original, field
 
 
 def _collect_three_clusters(make_cfg, cache_status):

@@ -150,7 +150,7 @@ Get-Content "$data\logs\hooks.jsonl" -Tail 20 -ErrorAction SilentlyContinue
 | `shadow_alias` raises on CLI apply | Requires explicit programmatic Qdrant client and active `*_active` alias topology; CLI does not pass one. Use `staged_journal` for scheduled/CLI operation. |
 | GC refuses | Requires `dream.allow_hard_delete=true` and `--older-than-days` ≥ 1; check retention/lineage. |
 | Wiki tools missing | `dream.wiki_enabled=false`; enable and restart/refresh MCP. |
-| No cluster cache gains | `no_llm` applies or plan/partial runs do not persist cache rows; completed LLM runs only. |
+| No cluster cache gains | `no_llm` applies and plan runs do not persist cache rows; apply runs with LLM enabled persist rows only for complete, commit-safe clusters. |
 
 See [DREAM_MECHANISM.md](DREAM_MECHANISM.md) for command syntax and stage behavior.
 

@@ -5,6 +5,10 @@ branch `feature/dreaming-phase-1a` (baseline commit `55d2055`). Work
 autonomously and follow TDD. Do not ask for confirmation unless blocked by a
 contradiction in the documents.
 
+This historical prompt is superseded in part by
+`dream-partial-resumability-agent-prompt.md` for pipeline/cache versions,
+cache-key material, verification seeding, and partial-run cache/memo behavior.
+
 ## Required reading, in order
 
 1. `docs/design-and-specs/2016-12-29/dream-token-cost-fix-design.md`

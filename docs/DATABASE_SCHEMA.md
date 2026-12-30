@@ -217,15 +217,15 @@ At run completion, `fast_input_tokens`, `fast_output_tokens`, `smart_input_token
 
 `user_id, cluster_key, status CHECK(status IN ('CLEAN','PROCESSED')), member_count, run_id, evaluated_at, PRIMARY KEY(user_id, cluster_key)`.
 
-Both `CLEAN` and `PROCESSED` statuses cause an exact cluster-key match to be skipped before cluster selection. Cache keys include cache-key version 2, pipeline version 3.1.0, prompt version 2, effective model names, instructions hash, thresholds, and complete sorted member descriptors.
+Both `CLEAN` and `PROCESSED` statuses cause an exact cluster-key match to be skipped before cluster selection. Cache keys include cache-key version 3, pipeline version 3.2.0, prompt version 2, effective model names, instructions hash, thresholds, and sorted member descriptors containing only `memory_id`, `hash`, `dream_state`, `project_id`, `origin`, `verbatim`, and `session_id`. Complete clusters may receive cache rows on `PARTIAL` apply runs; incomplete clusters and clusters whose submitted cluster-scoped proposal did not apply are not written. Global-stage failures and unmapped failures do not block complete clusters. Plan mode, `no_llm`, and orient-only runs do not write cache rows.
 
 ### `dream_cluster_memos`
 
 `user_id, cluster_key, memo_index, memo_id, run_id, kind, theme, statement, project_id, supporting_ids_json, confidence, raw_json, created_at`, with primary key `(user_id, cluster_key, memo_index)`. Index: `idx_memos_run(user_id, run_id)`.
 
-Apply runs, including `PARTIAL` runs, persist fresh Stage 4 `MEMO` proposals after runtime execution. Rows are grouped by non-empty cluster key, indexed in proposal order, and assigned deterministic memo IDs. Malformed or legacy proposals without a cluster key or text are skipped. Plan mode does not write this table.
+Only `COMPLETED` apply runs with LLM enabled persist fresh Stage 4 `MEMO` proposals. `PARTIAL`, deferred, failed, plan, `no_llm`, and orient-only runs do not write this table. Rows are grouped by non-empty cluster key, indexed in proposal order, and assigned deterministic memo IDs. Malformed or legacy proposals without a cluster key or text are skipped.
 
-For selected clusters, the collector loads rows in `memo_index` order into `snapshot.memo_cache` with `fresh=False` and `cached=True`. Cached memos are reused by Stage 4 without an LLM call or duplicate `MEMO` proposals. Stages 5 and 6 process only fresh memos; cached memos may remain available for Stage 7B orientation. Rollback and cascade rollback delete memo rows belonging to the rolled-back run.
+For selected clusters, the collector loads rows in `memo_index` order into `snapshot.memo_cache` with `fresh=False` and `cached=True` only from `COMPLETED` source runs for the same user and run; if multiple completed runs have rows for the same key, only the latest completed run's rows are loaded. Partial-run rows are never reused as cached inputs. Cached memos are reused by Stage 4 without an LLM call or duplicate `MEMO` proposals. Stages 5 and 6 process only fresh memos; cached memos may remain available for Stage 7B orientation. Rollback and cascade rollback delete memo rows belonging to the rolled-back run.
 
 ### `dream_artifacts`
 
