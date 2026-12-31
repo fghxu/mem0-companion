@@ -52,6 +52,53 @@ def test_tc_drm_35_evidence_quote_outside_slice_is_rejected(make_cfg):
     assert result["reject_rule"] == 5
 
 
+def test_drm_4_3_evidence_quote_matching_json_escaped_tool_args_is_accepted(make_cfg):
+    """Plain quotes from model output match JSON-escaped quotes in transcript tool args."""
+    from mem0_adapter.dream import validator
+
+    quote = 'rg -n "foo" README.md'
+    proposal = {
+        "proposal_id": "p1",
+        "action_type": "VERIFY",
+        "evidence_quote": quote,
+        "evidence_required": True,
+    }
+    result = validator.validate_proposal(
+        make_cfg(),
+        proposal,
+        snapshot={"points": {"m1": _memory()}},
+        slice_text=(
+            '[1] ASSISTANT: [tool shell] args: '
+            '{"command": "rg -n \\"foo\\" README.md"} -> exit code 0'
+        ),
+    )
+    assert result["status"] == "VALIDATED"
+
+
+def test_drm_4_6_escaped_quote_from_truncated_tool_line_is_rejected(make_cfg):
+    """JSON-escaped quote matching must still reject evidence from a truncated line."""
+    from mem0_adapter.dream import validator
+
+    proposal = {
+        "proposal_id": "p1",
+        "action_type": "VERIFY",
+        "evidence_quote": 'rg -n "foo"',
+        "evidence_required": True,
+    }
+    result = validator.validate_proposal(
+        make_cfg(),
+        proposal,
+        snapshot={"points": {"m1": _memory()}},
+        slice_text=(
+            '[1] ASSISTANT: [tool shell] args: '
+            '{"command": "rg -n \\"foo\\""} [truncated 20 chars]'
+        ),
+        truncated_tool_lines={1},
+    )
+    assert result["status"] == "REJECTED"
+    assert result["reject_reason"] == "truncated-evidence"
+
+
 def test_drm_4_6_truncated_line_uses_rendered_message_index(make_cfg):
     from mem0_adapter.dream import validator
 

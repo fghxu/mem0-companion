@@ -6,6 +6,7 @@ older unit tests.
 """
 from __future__ import annotations
 
+import json
 import re
 import uuid
 
@@ -236,13 +237,18 @@ def _grounding_error(proposal: dict, slice_text: str, truncated_tool_lines: set[
         quote = str(verified.get("evidence_quote") or verified.get("quote") or "")
     if proposal.get("evidence_required") and not quote:
         return "evidence-quote-missing"
-    if quote and _normalized(quote) not in _normalized(slice_text):
-        return "quote-not-in-slice"
+
+    # Tool arguments are JSON-encoded in the slice, while the model often quotes the plain text.
+    found = quote
+    if quote and _normalized(found) not in _normalized(slice_text):
+        found = json.dumps(quote, ensure_ascii=False)[1:-1]
+        if _normalized(found) not in _normalized(slice_text):
+            return "quote-not-in-slice"
     lines = str(slice_text or "").splitlines()
     if quote and action in ("VERIFY", "VERIFIED", "PROCEDURE", "QUARANTINE", "SUPERSEDE", "CORRECTION"):
         for line in truncated_tool_lines:
             if any(
-                rendered.startswith(f"[{line}] ") and quote in rendered
+                rendered.startswith(f"[{line}] ") and found in rendered
                 for rendered in lines
             ):
                 return "truncated-evidence"
