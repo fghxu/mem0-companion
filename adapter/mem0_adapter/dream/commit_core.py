@@ -49,8 +49,8 @@ def prune_recovery_artifacts(cfg, led, client) -> list[str]:
             if not (isinstance(exc, urllib.error.HTTPError) and exc.code == 404):
                 from mem0_adapter.dream import runctl
 
-            runctl._write_log(cfg, "dream_snapshot_delete_failed", run_id=run["run_id"], error=_diagnostic(exc))
-            continue
+                runctl._write_log(cfg, "dream_snapshot_delete_failed", run_id=run["run_id"], error=_diagnostic(exc))
+                continue
         led.con.execute(
             "UPDATE dream_runs SET qdrant_snapshot_name=NULL WHERE run_id=? AND user_id=?",
             (run["run_id"], led.user_id),

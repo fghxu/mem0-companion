@@ -260,19 +260,19 @@ def run_batch(cfg, phase: str, *, runs: int, plan: bool, data_dir: str, size: in
         log(f"{phase} {line}")
         if plan:
             break
-    if status not in ("COMPLETED", "PARTIAL"):
-        print(f"Stopping: status is {status}. {result.get('error') or ''}".rstrip())
-        exit_code = 1
-        break
-    if phase == "label" and not applied:
-        print("Stopping: nothing left that can be labelled without a model.")
-        break
-    if phase == "consolidate" and not newly:
-        print("Stopping: this run covered no new memory. Check 'status' and the errors above.")
-        break
-    if phase == "consolidate" and not left:
-        print("Stopping: every memory that is in a cluster has been covered.")
-        break
+        if status not in ("COMPLETED", "PARTIAL"):
+            print(f"Stopping: status is {status}. {result.get('error') or ''}".rstrip())
+            exit_code = 1
+            break
+        if phase == "label" and not applied:
+            print("Stopping: nothing left that can be labelled without a model.")
+            break
+        if phase == "consolidate" and not newly:
+            print("Stopping: this run covered no new memory. Check 'status' and the errors above.")
+            break
+        if phase == "consolidate" and not left:
+            print("Stopping: every memory that is in a cluster has been covered.")
+            break
     print(f"\nBatch total: applied={total_applied} tokens_in={total_in} tokens_out={total_out}")
     if changed_runs:
         print("To undo this batch, run these in this order (newest first):")
@@ -294,34 +294,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs", type=positive, default=1, help="Dream runs in this batch (default 1)")
     parser.add_argument("--batch", type=positive, default=180, help="label: memories per run (default 180)")
     parser.add_argument("--clusters", type=positive, default=10, help="consolidate: clusters per run (default 10)")
-parser.add_argument("--plan", action="store_true",
-                    help="one run that applies nothing (consolidate still spends tokens)")
-parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
-args = parser.parse_args(argv)
-cfg = load_config(args.data_dir)
-if args.phase == "status":
-    print_coverage(coverage(cfg))
-    return 0
-if not args.plan and cfg.dream.get("mode") != "apply":
-    parser.error(f"dream.mode is {cfg.dream.get('mode')!r}; set it to 'apply' or add --plan")
-if args.phase == "label":
-    ceiling = cfg.dream["max_label_mutations_per_run"]
-    if args.batch > ceiling:
-        parser.error(f"--batch {args.batch} is above max_label_mutations_per_run ({ceiling})")
-    view, size = cfg, args.batch
-    options = {"no_llm": True, "stages": "2B", "limit_clusters": 1}
-else:
-    size = args.clusters
-    view = with_limits(
-        cfg,
-        # A recall verdict that applies nothing is not remembered, so each run would pay for it again.
-        max_recall_verifications_per_run=1,
-        # A cluster counts as done even when these caps skipped its synthesis or procedure.
-        max_synthesis_calls_per_run=args.clusters,
-        max_procedure_calls_per_run=args.clusters,
-    )
-    options = {"stages": CONSOLIDATE_STAGES}
-return run_batch(view, args.phase, runs=args.runs, plan=args.plan, data_dir=args.data_dir, size=size, **options)
+    parser.add_argument("--plan", action="store_true",
+                        help="one run that applies nothing (consolidate still spends tokens)")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR))
+    args = parser.parse_args(argv)
+    cfg = load_config(args.data_dir)
+    if args.phase == "status":
+        print_coverage(coverage(cfg))
+        return 0
+    if not args.plan and cfg.dream.get("mode") != "apply":
+        parser.error(f"dream.mode is {cfg.dream.get('mode')!r}; set it to 'apply' or add --plan")
+    if args.phase == "label":
+        ceiling = cfg.dream["max_label_mutations_per_run"]
+        if args.batch > ceiling:
+            parser.error(f"--batch {args.batch} is above max_label_mutations_per_run ({ceiling})")
+        view, size = cfg, args.batch
+        options = {"no_llm": True, "stages": "2B", "limit_clusters": 1}
+    else:
+        size = args.clusters
+        view = with_limits(
+            cfg,
+            # A recall verdict that applies nothing is not remembered, so each run would pay for it again.
+            max_recall_verifications_per_run=1,
+            # A cluster counts as done even when these caps skipped its synthesis or procedure.
+            max_synthesis_calls_per_run=args.clusters,
+            max_procedure_calls_per_run=args.clusters,
+        )
+        options = {"stages": CONSOLIDATE_STAGES}
+    return run_batch(view, args.phase, runs=args.runs, plan=args.plan, data_dir=args.data_dir, size=size, **options)
 
 
 if __name__ == "__main__":

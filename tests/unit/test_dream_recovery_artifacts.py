@@ -201,6 +201,110 @@ def test_p4_5_retention_delete_failure_does_not_fail_commit(make_cfg, monkeypatc
         monkeypatch.setattr(qdrant, "delete_snapshot", fail_delete)
         assert commit_core.prune_recovery_artifacts(cfg, led, qdrant) == []
         assert qdrant.names == ["snap-0", "snap-1"]
+        row = led.con.execute(
+            "SELECT qdrant_snapshot_name FROM dream_runs WHERE run_id='old'"
+        ).fetchone()
+        assert row[0] == "snap-0"
+    finally:
+        led.close()
+
+
+def _snapshot_run_with_backup(led, cfg, run_id, snapshot_name, started_at):
+    backup_dir = Path(cfg.shared_dir) / "dream" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    _record_snapshot_run(led, cfg, run_id, snapshot_name, started_at)
+    backup = backup_dir / f"memory-ledger-{run_id}.db"
+    backup.write_bytes(b"backup")
+    return backup
+
+
+def _log_events(cfg):
+    path = Path(cfg.shared_dir) / "dream" / "logs" / "dream.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_p4_5_retention_clears_pruned_snapshot_names_and_is_idempotent(make_cfg):
+    from mem0_adapter.dream import commit_core
+
+    cfg = make_cfg(config_json={"dream": {"snapshot_retention_count": 1}})
+    qdrant = RetentionQdrant(["snap-0", "snap-1"])
+    led = _run(cfg, "current")
+    try:
+        old_backup = _snapshot_run_with_backup(led, cfg, "old", "snap-0", "2026-01-01T00:00:00Z")
+        _snapshot_run_with_backup(led, cfg, "new", "snap-1", "2026-01-02T00:00:00Z")
+        led.con.commit()
+        assert commit_core.prune_recovery_artifacts(cfg, led, qdrant) == ["snap-0"]
+        names = dict(led.con.execute("SELECT run_id,qdrant_snapshot_name FROM dream_runs").fetchall())
+        assert names["old"] is None
+        assert names["new"] == "snap-1"
+        assert not old_backup.exists()
+        assert commit_core.prune_recovery_artifacts(cfg, led, qdrant) == []
+        assert qdrant.deleted == ["snap-0"]
+    finally:
+        led.close()
+
+
+def test_p4_5_retention_404_clears_snapshot_without_logging(make_cfg, monkeypatch):
+    from mem0_adapter.dream import commit_core
+
+    cfg = make_cfg(config_json={"dream": {"snapshot_retention_count": 1}})
+    qdrant = RetentionQdrant(["snap-0", "snap-1"])
+    led = _run(cfg, "current")
+    try:
+        old_backup = _snapshot_run_with_backup(led, cfg, "old", "snap-0", "2026-01-01T00:00:00Z")
+        _record_snapshot_run(led, cfg, "new", "snap-1", "2026-01-02T00:00:00Z")
+        led.con.commit()
+        calls = []
+
+        def not_found(name):
+            calls.append(name)
+            raise urllib.error.HTTPError(
+                f"http://127.0.0.1:6333/collections/mem0/snapshots/{name}", 404, "Not Found", {}, None,
+            )
+
+        monkeypatch.setattr(qdrant, "delete_snapshot", not_found)
+        assert commit_core.prune_recovery_artifacts(cfg, led, qdrant) == []
+        row = led.con.execute(
+            "SELECT qdrant_snapshot_name FROM dream_runs WHERE run_id='old'"
+        ).fetchone()
+        assert row[0] is None
+        assert not old_backup.exists()
+        assert [entry for entry in _log_events(cfg) if entry["event"] == "dream_snapshot_delete_failed"] == []
+        assert commit_core.prune_recovery_artifacts(cfg, led, qdrant) == []
+        assert calls == ["snap-0"]
+    finally:
+        led.close()
+
+
+def test_p4_5_retention_non_404_error_logs_and_keeps_snapshot_name(make_cfg, monkeypatch):
+    from mem0_adapter.dream import commit_core
+
+    cfg = make_cfg(config_json={"dream": {"snapshot_retention_count": 1}})
+    qdrant = RetentionQdrant(["snap-0", "snap-1"])
+    led = _run(cfg, "current")
+    try:
+        old_backup = _snapshot_run_with_backup(led, cfg, "old", "snap-0", "2026-01-01T00:00:00Z")
+        _record_snapshot_run(led, cfg, "new", "snap-1", "2026-01-02T00:00:00Z")
+        led.con.commit()
+
+        def server_error(name):
+            raise urllib.error.HTTPError(
+                f"http://127.0.0.1:6333/collections/mem0/snapshots/{name}", 500, "Server Error", {}, None,
+            )
+
+        monkeypatch.setattr(qdrant, "delete_snapshot", server_error)
+        assert commit_core.prune_recovery_artifacts(cfg, led, qdrant) == []
+        row = led.con.execute(
+            "SELECT qdrant_snapshot_name FROM dream_runs WHERE run_id='old'"
+        ).fetchone()
+        assert row[0] == "snap-0"
+        assert old_backup.exists()
+        failures = [entry for entry in _log_events(cfg) if entry["event"] == "dream_snapshot_delete_failed"]
+        assert len(failures) == 1
+        assert failures[0]["run_id"] == "old"
+        assert "Server Error" in failures[0]["error"]
     finally:
         led.close()
 

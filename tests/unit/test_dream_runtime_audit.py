@@ -1780,13 +1780,13 @@ def test_evidence_written_during_llm_stages_does_not_discard_proposals(make_cfg,
         def execute(cfg_, *args, **kwargs):
             con = sqlite3.connect(Path(cfg_.data_dir) / "evidence.sqlite3")
             con.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, created_at TEXT)")
-        con.execute("INSERT INTO events(created_at) VALUES(?)", (datetime.now(timezone.utc).isoformat(),))
-        con.commit()
-        con.close()
-        return {
-            "proposals": [], "operations": [{"op_type": "INDEX_WRITE"}],
-            "errors": [], "llm_calls": 1, "token_usage": {},
-        }
+            con.execute("INSERT INTO events(created_at) VALUES(?)", (datetime.now(timezone.utc).isoformat(),))
+            con.commit()
+            con.close()
+            return {
+                "proposals": [], "operations": [{"op_type": "INDEX_WRITE"}],
+                "errors": [], "llm_calls": 1, "token_usage": {},
+            }
 
     result = runctl.run(
         cfg, mode="apply", qdrant=FakeQdrantRest(), collector=Collector, pipeline=Pipeline,
@@ -1794,6 +1794,78 @@ def test_evidence_written_during_llm_stages_does_not_discard_proposals(make_cfg,
     assert result["status"] != "DEFERRED_BUSY"
     assert committed == [[{"op_type": "INDEX_WRITE"}]]
 
+
+def test_recent_evidence_at_start_still_defers_apply_run(make_cfg, monkeypatch):
+    """The pre-run guard still defers while chat evidence is fresh."""
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from mem0_adapter.dream import runctl, resources, committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    data = Path(cfg.data_dir)
+    data.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(data / "evidence.sqlite3")
+    con.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, session_id TEXT, created_at TEXT)")
+    con.execute(
+        "INSERT INTO events(session_id,created_at) VALUES('s',?)",
+        (datetime.now(timezone.utc).isoformat(),),
+    )
+    con.commit()
+    con.close()
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            raise AssertionError("collector must not run while evidence is fresh")
+
+    result = runctl.run(cfg, mode="apply", qdrant=FakeQdrantRest(), collector=Collector)
+    assert result["status"] == "DEFERRED_BUSY"
+    assert result["llm_calls"] == 0
+
+
+def test_fresh_running_handoff_at_precommit_defers_without_commit(make_cfg, monkeypatch):
+    from mem0_adapter.dream import collector, runctl, resources, committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    committed = []
+
+    def commit_operations(*args, **kwargs):
+        committed.append(args)
+        return {
+            "status": "COMPLETED", "applied": 1, "aborted": 0, "write_failures": [],
+            "mismatches": [], "applied_proposal_ids": [],
+        }
+
+    monkeypatch.setattr(committer, "commit_operations", commit_operations)
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return collector.Snapshot()
+
+    class Pipeline:
+        @staticmethod
+        def execute(cfg_, *args, **kwargs):
+            pending = Path(cfg_.data_dir) / "pending"
+            pending.mkdir(parents=True, exist_ok=True)
+            (pending / "inflight.running").write_text("{}", encoding="utf-8")
+            return {
+                "proposals": [], "operations": [{"op_type": "INDEX_WRITE"}],
+                "errors": [], "llm_calls": 1, "token_usage": {},
+            }
+
+    result = runctl.run(
+        cfg, mode="apply", qdrant=FakeQdrantRest(), collector=Collector, pipeline=Pipeline,
+    )
+    assert result["status"] == "DEFERRED_BUSY"
+    assert committed == []
 
 
 @pytest.mark.parametrize("resource_error,busy,status", [

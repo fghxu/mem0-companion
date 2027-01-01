@@ -85,3 +85,31 @@ def test_drm_8_12_quiescence_ignores_old_evidence_and_running_handoff_age(make_c
     fresh = pending / "fresh.running"
     fresh.write_text("{}")
     assert quiescence.check(cfg, "idle", False) == "DEFERRED_BUSY"
+
+
+def test_check_inflight_ignores_recent_evidence_but_defers_on_fresh_running_handoff(make_cfg, tmp_path):
+    from mem0_adapter.dream import quiescence
+
+    cfg = _cfg(make_cfg, idle_quiet_seconds=300)
+    data = Path(cfg.data_dir)
+    _evidence(data / "evidence.sqlite3", datetime.now(timezone.utc).isoformat())
+    assert quiescence.check(cfg, "idle", False) == "DEFERRED_BUSY"
+    assert quiescence.check_inflight(cfg, False) is None
+    pending = data / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+    (pending / "fresh.running").write_text("{}")
+    assert quiescence.check_inflight(cfg, False) == "DEFERRED_BUSY"
+    assert quiescence.check_inflight(cfg, True) is None
+
+
+def test_check_inflight_ignores_stale_running_handoff(make_cfg, tmp_path):
+    from mem0_adapter.dream import quiescence
+
+    cfg = _cfg(make_cfg, idle_quiet_seconds=300)
+    pending = Path(cfg.data_dir) / "pending"
+    pending.mkdir(parents=True, exist_ok=True)
+    old = datetime.now().timestamp() - 200
+    running = pending / "old.running"
+    running.write_text("{}")
+    os.utime(running, (old, old))
+    assert quiescence.check_inflight(cfg, False) is None

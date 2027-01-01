@@ -153,7 +153,7 @@ The steps are:
 9. Call `collector.collect` to build a read-only Stage 1 snapshot, then `runtime.execute` to generate and validate proposals.
 10. Store all proposals in `dream_proposals`. Stage 4 memos are persisted to `dream_cluster_memos` only when the run finishes `COMPLETED`.
 11. If plan mode (without `--orient-only`): finish as `PLANNED` and return proposals/operations without commit or Qdrant writes. No cache is persisted and no checkpoint is advanced.
-12. If apply: recheck for in-flight capture writes (`quiescence.check_inflight`) immediately before commit. Eevidence that arrived during he LM stages does not defer and does not discard the proposals. If a `.running` capture write is in flight, finish `DEFERRED_BUSY` without writing operations. Otherwise call `committer.commit_operations` for non-empty operations; the committer re-checks each target and skips stale ones.
+12. If apply: recheck for in-flight capture writes (`quiescence.check_inflight`) immediately before commit. Evidence that arrived during the LLM stages does not defer and does not discard the proposals. If a `.running` capture write is in flight, finish `DEFERRED_BUSY` without writing operations. Otherwise call `committer.commit_operations` for non-empty operations; the committer re-checks each target and skips stale ones.
 13. If there are no operations, finish `COMPLETED` or `PARTIAL` based on runtime `partial`; a `COMPLETED` no-operation run advances `dream_checkpoints` and resets `dream_counters.adds_since_last_run`.
 14. Persist cache rows for complete clusters on `COMPLETED` and `PARTIAL` applies when the pipeline reports cluster progress; incomplete clusters and clusters whose submitted proposal did not apply are not written. Legacy results without cluster progress retain completed-only persistence, and plan, `no_llm`, and orient-only runs never persist cache.
 15. Finish the run row with counters (`scanned_count`, `clusters_evaluated`, `proposals_created`, `proposals_applied`, `proposals_rejected`) and summary. Remove `<shared_dir>/dream/tmp/<run_id>` in `finally`.
@@ -995,7 +995,7 @@ Events emitted by current source:
 | `llm_tier_disabled` | `_Runner._disable_tier` | stage, tier |
 | `run_failed` | `runctl.run` | run_id, error (`stage1-timeout` or sanitized exception) |
 | `dream_numpy_missing` | `collector._cluster` | no extra fields |
-| `dream_snapshot_delete_failed` | `commit_core.prune_recovery_artifacts` | run_id, error (non-404 failures only; a 404 means Qdrant already dropped the snapshot, so the ledger name is cleard without logging) |
+| `dream_snapshot_delete_failed` | `commit_core.prune_recovery_artifacts` | run_id, error (non-404 failures only; a 404 means Qdrant already dropped the snapshot, so the ledger name is cleared without logging) |
 | `dream_backup_delete_failed` | `commit_core.prune_recovery_artifacts` | run_id, error |
 
 There is no separate `run_started` or `run_completed` JSONL event; use `dream_runs`/`dream status` for lifecycle status. Stage 1 does not call an LLM.
@@ -1401,7 +1401,7 @@ sequenceDiagram
 |  | `_write_log`, `_redact_log_value` | Redacted JSONL event log with 10 MB rotation. |
 |  | `_summary_snapshot`, `_summary_proposals`, `_summary_errors` | Bounded run summary serialization. |
 | [`adapter/mem0_adapter/dream/resources.py`](../adapter/mem0_adapter/dream/resources.py) | `apply_process_limits`, `check` | Thread env defaults, priority lowering, free-RAM gate. |
-| [`adapter/mem0_adapter/dream/quiescence.py`](../adapter/mem0_adapter/dream/quiescence.py) | `check`, `check_inflight`, `_recent_running`, `_recent_event` | Primary/sibling data-dir quiescence scan; `check_inflight` check_only `.running` handoffs (pre-commit). |
+| [`adapter/mem0_adapter/dream/quiescence.py`](../adapter/mem0_adapter/dream/quiescence.py) | `check`, `check_inflight`, `_recent_running`, `_recent_event` | Primary/sibling data-dir quiescence scan; `check_inflight` checks only `.running` handoffs (pre-commit). |
 | [`adapter/mem0_adapter/dream/scheduler.py`](../adapter/mem0_adapter/dream/scheduler.py) | `windows_task_xml`, `systemd_service`, `systemd_timer`, `launchd_plist`, `install`, `status`, `uninstall` | OS scheduler documents and checked commands with Linux cron fallback. |
 
 ### 19.2 Stage 1 collection, evidence, and clustering
