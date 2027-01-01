@@ -974,7 +974,7 @@ sequenceDiagram
         alt plan without orient-only
             RC->>DB: finish PLANNED and return proposals/operations
         else apply or orient-only
-            RC->>RC: recheck quiescence before commit
+            RC->>RC: recheck in-flight capture writes before commit
             alt operations present
                 RC->>COMM: commit_operations
                 COMM->>Q: snapshot and apply batches under write lock with CAS

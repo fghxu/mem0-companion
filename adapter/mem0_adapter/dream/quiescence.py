@@ -57,4 +57,20 @@ def check(cfg, trigger: str = "idle", force: bool = False, *, now: float | None 
     return None
 
 
-__all__ = ["check"]
+def check_inflight(cfg, force: bool = False, *, now: float | None = None) -> str | None:
+    """Defer only while a capture write is in flight.
+
+    Evidence that arrives during the LLM stages is not a reason to discard
+    the proposals: the committer re-checks each target before writing, and
+    evidence newer than the run start is picked up by the next run.
+    """
+    if force:
+        return None
+    now = time.time() if now is None else now
+    for data_dir in _data_dirs(cfg):
+        if _recent_running(data_dir, now - 120):
+            return "DEFERRED_BUSY"
+    return None
+
+
+__all__ = ["check", "check_inflight"]

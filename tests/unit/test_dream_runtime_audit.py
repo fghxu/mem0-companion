@@ -1719,8 +1719,8 @@ def test_apply_early_return_includes_diagnostics(make_cfg, monkeypatch):
     cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
     monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
     monkeypatch.setattr(resources, "check", lambda _: None)
-    checks = iter([None, "busy"])
-    monkeypatch.setattr(quiescence, "check", lambda *args: next(checks))
+    monkeypatch.setattr(quiescence, "check", lambda *args: None)
+    monkeypatch.setattr(quiescence, "check_inflight", lambda *args: "busy")
     monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
     snapshot = collector.Snapshot()
 
@@ -1746,6 +1746,54 @@ def test_apply_early_return_includes_diagnostics(make_cfg, monkeypatch):
     assert result["errors"]
     assert result["llm_calls"] == 2
     assert result["token_usage"] == {"input": 3}
+
+
+def test_evidence_written_during_llm_stages_does_not_discard_proposals(make_cfg, monkeypatch):
+    """Evidence captured while the LLM stages run must not discard the committed proposals."""
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from mem0_adapter.dream import collector, runctl, resources, committer
+
+    cfg = make_cfg(config_json={"dream": {"enabled": True, "mode": "apply"}})
+    monkeypatch.setattr(resources, "apply_process_limits", lambda _: None)
+    monkeypatch.setattr(resources, "check", lambda _: None)
+    monkeypatch.setattr(committer, "reconcile_runs", lambda *args, **kwargs: {"status": "OK"})
+    committed = []
+
+    def commit_operations(_cfg, _led, operations, **_kwargs):
+        committed.append(operations)
+        return {
+            "status": "COMPLETED", "applied": 1, "aborted": 0, "write_failures": [],
+            "mismatches": [], "applied_proposal_ids": [],
+        }
+
+    monkeypatch.setattr(committer, "commit_operations", commit_operations)
+
+    class Collector:
+        @staticmethod
+        def collect(*args, **kwargs):
+            return collector.Snapshot()
+
+    class Pipeline:
+        @staticmethod
+        def execute(cfg_, *args, **kwargs):
+            con = sqlite3.connect(Path(cfg_.data_dir) / "evidence.sqlite3")
+            con.execute("CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, created_at TEXT)")
+        con.execute("INSERT INTO events(created_at) VALUES(?)", (datetime.now(timezone.utc).isoformat(),))
+        con.commit()
+        con.close()
+        return {
+            "proposals": [], "operations": [{"op_type": "INDEX_WRITE"}],
+            "errors": [], "llm_calls": 1, "token_usage": {},
+        }
+
+    result = runctl.run(
+        cfg, mode="apply", qdrant=FakeQdrantRest(), collector=Collector, pipeline=Pipeline,
+    )
+    assert result["status"] != "DEFERRED_BUSY"
+    assert committed == [[{"op_type": "INDEX_WRITE"}]]
+
 
 
 @pytest.mark.parametrize("resource_error,busy,status", [

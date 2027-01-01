@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,11 +43,18 @@ def prune_recovery_artifacts(cfg, led, client) -> list[str]:
         name = str(run["qdrant_snapshot_name"])
         try:
             client.delete_snapshot(name)
+            pruned.append(name)
         except Exception as exc:
-            from mem0_adapter.dream import runctl
+            # A 404 means Qdrant no longer holds this snapshot, so retrying can never succeed.
+            if not (isinstance(exc, urllib.error.HTTPError) and exc.code == 404):
+                from mem0_adapter.dream import runctl
 
             runctl._write_log(cfg, "dream_snapshot_delete_failed", run_id=run["run_id"], error=_diagnostic(exc))
             continue
+        led.con.execute(
+            "UPDATE dream_runs SET qdrant_snapshot_name=NULL WHERE run_id=? AND user_id=?",
+            (run["run_id"], led.user_id),
+        )
         backup_path = run.get("ledger_backup_path") or str(
             Path(cfg.shared_dir) / "dream" / "backups" / f"memory-ledger-{run['run_id']}.db"
         )
@@ -57,7 +65,6 @@ def prune_recovery_artifacts(cfg, led, client) -> list[str]:
                 from mem0_adapter.dream import runctl
 
                 runctl._write_log(cfg, "dream_backup_delete_failed", run_id=run["run_id"], error=_diagnostic(exc))
-        pruned.append(name)
     return pruned
 
 

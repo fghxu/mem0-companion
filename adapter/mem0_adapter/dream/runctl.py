@@ -685,7 +685,7 @@ def run(
                         "write_failures": [], "mismatches": [], "applied_proposal_ids": [],
                     }
                     if result.get("operations"):
-                        busy = quiescence.check(cfg, trigger, force)
+                        busy = quiescence.check_inflight(cfg, force)
                         if busy:
                             _finish_run(led, run_id, "DEFERRED_BUSY", summary, busy, cfg=cfg)
                             return {
