@@ -30,17 +30,19 @@ Audience: administrators deploying and maintaining `mem0-companion` on a develop
   - Qdrant is expected locally (installer pre-flight probes `http://127.0.0.1:6333/healthz` by default).
   - An extraction LLM endpoint may be local (pre-flight probes `http://127.0.0.1:3030/v1/models`) and is optional at install time; cloud LLMs require explicit egress permission.
   - The companion repo has its own `.venv` used by conformance tests; the drivers check it exists.
-  - An upstream core clone at `-Mem0Upstream` (default `C:\git\github\mem0-oss`) is required for the vendor-drift check (`git` clone with `.git`).
+  - An upstream core clone at `-Mem0Upstream` (default `C:\git\github\mem0-oss`) is required only for the developer vendor-drift check (`git` clone with `.git`). Regular-user installs use `-SkipVendorCheck` and the vendored `adapter/core`.
 - **Per-user installation**: files are written under `%USERPROFILE%`, `%APPDATA%`, and the configured data dirs. Elevation is not required for per-user hook/MCP files; scheduled tasks run at the logged-on user's privilege.
 
 ## Prerequisites
+
+For a regular-user fresh-PC installation, run `scripts\install-mem0-stack.ps1` first. It requires Python 3.11.x, installs Mem0 and Qdrant under `%USERPROFILE%\.mem0\mem0-oss` without a Git clone, and verifies the local embedding models in the stack's `models\fastembed` cache. Then run `scripts\install-mem0-companion.ps1` to use that stack with `-SkipVendorCheck`. Both support `-WhatIf`. The stack installer preserves existing configuration and data and does not write API keys. For an online LLM, set `MEM0_LLM_API_KEY` in the user environment and pass `-LlmBaseUrl`, `-LlmModel`, and `-AllowCloudEgress` to the companion installer. Pass `-InstallVsCode` to install VS Code with winget when needed.
 
 | Requirement | Why | Check |
 |---|---|---|
 | PowerShell 5.1 or 7 on Windows | Installer/uninstaller drivers | `$PSVersionTable.PSVersion` |
 | Stack `.venv` Python | Runs `mem0_adapter` installer primitives and runtime; Mem0/Qdrant dependencies | `Test-Path "$Mem0Install\.venv\Scripts\python.exe"` |
 | Repo `.venv` with `pytest` | Conformance install group runs at the end | `Test-Path ".\.venv\Scripts\python.exe"` |
-| Upstream mem0-oss git clone | `sync_core.py --check` vendor-drift gate; no `-SkipVendorCheck` exists | `Test-Path "$Mem0Upstream\.git"` |
+| Upstream mem0-oss git clone (developer drift check only) | `sync_core.py --check`; regular users can use `-SkipVendorCheck` | `Test-Path "$Mem0Upstream\.git"` unless skipped |
 | Qdrant reachable | Pre-flight hard gate; memory storage/recall | `curl http://127.0.0.1:6333/healthz` |
 | LLM endpoint (optional) | Extraction and Dream; pre-flight reports it without failing install | Provider config + `doctor --llm` |
 | Harness binary | `detect` skips an absent harness unless `-Force` | `-Force` to install anyway |
@@ -74,7 +76,7 @@ Preview first:
 .\scripts\install.ps1 -Harness vscode -WhatIf
 ```
 
-> `-WhatIf` is **not** offline: it still runs the repo-venv check, vendor check, stack scan/probe, harness detection, pre-flight probes, and MCP resolution, then prints the planned target paths and exits without writing. A down Qdrant or missing repo venv/upstream clone still fails before the plan is printed.
+> `-WhatIf` is **not** offline: it still runs the repo-venv check, vendor check unless `-SkipVendorCheck` is supplied, stack scan/probe, harness detection, pre-flight probes, and MCP resolution, then prints the planned target paths and exits without writing. A down Qdrant or missing repo venv/upstream clone still fails before the plan is printed unless the clone check is explicitly skipped.
 
 Install for one harness (recommended first install):
 
@@ -97,6 +99,7 @@ Key parameters:
 | `-Mem0Install` | `C:\git\ad-hoc\mem0-install` | Stack root; its `.venv` Python is used for rendering and runtime. |
 | `-Mem0Factory` | `''` (auto-detect) | `module:function` for the stack `Memory` singleton. If scan finds multiple candidates the installer stops and asks you to pass one; if the chosen factory is not importable it warns and lists candidates (does not abort). |
 | `-Mem0Upstream` | `C:\git\github\mem0-oss` | Upstream clone used by `sync_core.py --check` (must be a real git clone). |
+| `-SkipVendorCheck` | off | Regular-user mode: use vendored core without the upstream clone; no-cloud and runtime checks still run. |
 | `-McpJson` | `''` | Override target MCP JSON (must match live host config; VS Code vs Copilot CLI differ). |
 | `-HooksFile` | `''` | Override hooks file (path resolution goes through `harness-targets`). |
 | `-Harness` | `vscode` | Target host or `all`. |
@@ -113,7 +116,7 @@ Key parameters:
 Installer sequence (source-verified):
 
 1. Check repo `.venv` exists (error tells you how to create it).
-2. Run `scripts/sync_core.py --check --upstream <Mem0Upstream>` (fails on drift or missing clone).
+2. Run `scripts/sync_core.py --check --upstream <Mem0Upstream>` unless `-SkipVendorCheck` is supplied (fails on drift or missing clone).
 3. If `-Mem0Factory` unset, `scan-stack` under `-Mem0Install`; multiple candidates require explicit `-Mem0Factory`.
 4. `probe-stack` imports the factory in the stack venv; failure warns with candidates.
 5. For each selected harness: `detect` (binary + foreign capture engine warning) and optional conflict warnings; absent harness is skipped unless `-Force`.
@@ -130,7 +133,7 @@ Installer sequence (source-verified):
    - write `install-state.json` (version `0.1.0`, timestamp, params, resolved hook interpreter).
 10. If `-RegisterTask`: create logon task `mem0-adapter-bridge`.
 11. Driver-level probe: directly start the registered dispatcher session-start and MCP entry (using the stack venv, without relying on the script's `PYTHONPATH`).
-12. Run `scripts/run_conformance.py --group install --data-dir <DataDir> --upstream <Mem0Upstream>` via the **repo** `.venv`; non-zero fails the install (`smoke gate failed`).
+12. Run `scripts/run_conformance.py --group install --data-dir <DataDir> --upstream <Mem0Upstream>` via the **repo** `.venv`; add `--skip-vendor-check` in regular-user mode. Non-zero fails the install (`smoke gate failed`).
 
 If a managed hooks file differs on reinstall, `render-write` refuses unless `-Force`; unmanaged or unparseable files are always refused.
 
@@ -317,8 +320,8 @@ Always pass `--dry-run`/`--check` first and keep backups.
 
 - Windows-only installer drivers; POSIX setup is manual.
 - Installer probes hard-code `127.0.0.1:6333/healthz` (Qdrant hard gate) and `127.0.0.1:3030/v1/models` (LLM soft check). Moving services to other ports/hosts can yield false "llm: false" or abort install; use `-Force`? (No bypass for Qdrant pre-flight; adjust the driver or run on defaults.)
-- Vendor check requires a real upstream git clone; there is no skip switch at runtime.
-- Repo `.venv` must exist before install, even for a runtime-only setup.
+- The developer vendor check requires a real upstream Git clone; regular-user installs use `-SkipVendorCheck` and the vendored `adapter/core`.
+- Direct `install.ps1` requires the repo `.venv`; `install-mem0-companion.ps1` creates it and installs `pytest` when missing.
 - `install.self_test_hook()` exists and is tested but is not wired into `install.ps1` or a CLI subcommand; post-install probe uses `python.exe` rather than necessarily the rendered `pythonw.exe`; console-window/hook exactly-once behavior remains a manual check.
 - `run_conformance.py` maps both `mini` and `eval` to `tests/eval`; the full 50-question eval gate is not separately wired there.
 - MCP audit default dir `C:\temp\logs\mem0` may not exist on a fresh machine; audit failures are swallowed, so create the dir or set `MEM0_CODE_MCP_LOG_DIR`/`mcp_log_dir`.

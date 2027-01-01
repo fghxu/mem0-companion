@@ -1038,6 +1038,15 @@ def write_config(data_dir: Path, params: dict, *,
                 merged = _config._deep_merge(merged, existing)
         except (OSError, ValueError):
             pass  # corrupt file: fall back to base seed + params
+    llm_params = params.get("llm")
+    if isinstance(llm_params, dict):
+        from mem0_adapter import config as _config  # lazy import
+
+        llm_params = {key: value for key, value in llm_params.items() if value not in (None, "")}
+        merged["llm"] = _config._deep_merge(merged.get("llm", {}), llm_params)
+        if llm_params.get("api_key_env"):
+            merged["llm"].pop("api_key", None)
+        params = {key: value for key, value in params.items() if key != "llm"}
     merged.update(params)
     path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {"status": "written", "path": str(path)}
@@ -1119,7 +1128,8 @@ def install_gate_ok(checks: list[tuple[str, bool]]) -> bool:
 
 
 def pre_flight(*, qdrant_ok: bool, llm_ok: bool, venv_import_ok: bool,
-               hooks_dir_ok: bool, vendor_check_ok: bool, llm_required: bool = True) -> dict:
+               hooks_dir_ok: bool, vendor_check_ok: bool | None = True,
+               llm_required: bool = True) -> dict:
     """Aggregate pre-flight results. Any hard failure -> ok=False (install aborts before
     writing anything, TC-INS-02). ``llm_required=False`` lets an LLM-down env proceed
     (recall/capture degrade gracefully; only extraction is unavailable)."""
@@ -1128,8 +1138,9 @@ def pre_flight(*, qdrant_ok: bool, llm_ok: bool, venv_import_ok: bool,
         "llm": llm_ok,
         "venv_import": venv_import_ok,
         "hooks_dir": hooks_dir_ok,
-        "vendor_check": vendor_check_ok,
     }
+    if vendor_check_ok is not None:
+        checks["vendor_check"] = vendor_check_ok
     hard = [k for k, v in checks.items()
             if not v and not (k == "llm" and not llm_required)]
     return {"ok": not hard, "checks": checks, "failed": hard}
@@ -1331,6 +1342,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("pre-flight")
     p.add_argument("--qdrant"); p.add_argument("--llm"); p.add_argument("--venv")
     p.add_argument("--hooks-dir"); p.add_argument("--vendor")
+    p.add_argument("--skip-vendor-check", action="store_true")
     p.add_argument("--llm-required", default="true")
 
     p = sub.add_parser("probe-stack")
@@ -1440,7 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pre-flight":
         res = pre_flight(qdrant_ok=_bool(args.qdrant), llm_ok=_bool(args.llm),
                          venv_import_ok=_bool(args.venv), hooks_dir_ok=_bool(args.hooks_dir),
-                         vendor_check_ok=_bool(args.vendor),
+                         vendor_check_ok=None if args.skip_vendor_check else _bool(args.vendor),
                          llm_required=_bool(args.llm_required))
     elif args.cmd == "probe-stack":
         res = probe_stack(mem0_install=args.mem0_install, factory=args.factory)

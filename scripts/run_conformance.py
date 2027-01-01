@@ -68,13 +68,13 @@ def _audit_vendor(upstream: str | None = None) -> dict:
 
 
 def run_group(group: str, *, data_dir: Path | None = None,
-              upstream: str | None = None) -> dict:
+              upstream: str | None = None, skip_vendor_check: bool = False) -> dict:
     started = time.perf_counter()
     checks: list[dict] = []
 
     if group in ("net", "install"):
         checks.append(_audit_net())
-    if group in ("install", "smoke", "dedupe", "fault", "perf", "mini", "eval"):
+    if group in ("install", "smoke", "dedupe", "fault", "perf", "mini", "eval") and not skip_vendor_check:
         checks.append(_audit_vendor(upstream))
 
     targets = GROUPS.get(group)
@@ -107,10 +107,13 @@ def main(argv: list[str] | None = None) -> int:
                     choices=["install", "smoke", "eval", "mini", "fault", "net", "perf", "dedupe"])
     ap.add_argument("--data-dir", help="override the data dir for the report location")
     ap.add_argument("--upstream", help="path to the mem0 fork clone for the vendor-drift gate")
+    ap.add_argument("--skip-vendor-check", action="store_true",
+                    help="use vendored core without requiring an upstream Git clone")
     args = ap.parse_args(argv)
 
     data_dir = Path(args.data_dir) if args.data_dir else (Path.home() / ".mem0" / "vscode-copilot-plugin")
-    report = run_group(args.group, data_dir=data_dir, upstream=args.upstream)
+    report = run_group(args.group, data_dir=data_dir, upstream=args.upstream,
+                       skip_vendor_check=args.skip_vendor_check)
 
     reports = data_dir / "reports"
     reports.mkdir(parents=True, exist_ok=True)

@@ -130,6 +130,18 @@ def test_preflight_llm_optional_when_not_required():
     assert pf["ok"] is True and pf["failed"] == []
 
 
+def test_preflight_can_skip_only_upstream_vendor_check():
+    pf = install.pre_flight(qdrant_ok=True, llm_ok=True, venv_import_ok=True,
+                            hooks_dir_ok=True, vendor_check_ok=None)
+    assert pf["ok"] is True
+    assert "vendor_check" not in pf["checks"]
+
+    pf = install.pre_flight(qdrant_ok=False, llm_ok=True, venv_import_ok=True,
+                            hooks_dir_ok=True, vendor_check_ok=None)
+    assert pf["ok"] is False
+    assert pf["failed"] == ["qdrant"]
+
+
 # ---------------------------------------------------------------- TC-INS-04 surgical uninstall
 
 
@@ -295,6 +307,46 @@ def test_write_config_preserves_hand_added_keys(tmp_path):
     assert cfg["stack_topology"] == {"collection": "copilot_memory", "dims": 1024}
     assert cfg["top_k"] == 8
     assert cfg["mem0_install"] == "C:\\b" and cfg["mem0_factory"] == "mem0_mcp:build_memory"
+
+
+def test_write_config_merges_llm_without_writing_api_key(tmp_path):
+    data = tmp_path / "data"
+    install.write_config(data, {
+        "llm": {
+            "provider": "openai",
+            "base_url": "https://api.example.com/v1",
+            "model": "example-model",
+            "api_key_env": "MEM0_LLM_API_KEY",
+            "allow_cloud_egress": True,
+        }
+    })
+    cfg = json.loads((data / "config.json").read_text(encoding="utf-8"))
+    assert cfg["llm"]["base_url"] == "https://api.example.com/v1"
+    assert cfg["llm"]["model"] == "example-model"
+    assert cfg["llm"]["allow_cloud_egress"] is True
+    assert "api_key" not in cfg["llm"]
+
+
+def test_write_config_env_key_replaces_stored_literal(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "config.json").write_text(json.dumps({
+        "llm": {"api_key": "old-secret", "model": "old-model"}
+    }), encoding="utf-8")
+
+    install.write_config(data, {
+        "llm": {
+            "provider": "openai",
+            "base_url": "https://api.example.com/v1",
+            "model": "new-model",
+            "api_key_env": "MEM0_LLM_API_KEY",
+        }
+    })
+
+    cfg = json.loads((data / "config.json").read_text(encoding="utf-8"))
+    assert cfg["llm"]["model"] == "new-model"
+    assert cfg["llm"]["api_key_env"] == "MEM0_LLM_API_KEY"
+    assert "api_key" not in cfg["llm"]
 
 
 def test_write_config_survives_corrupt_existing_file(tmp_path):

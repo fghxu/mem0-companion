@@ -23,21 +23,36 @@ The package version in this source tree is **1.0.0** (`mem0_adapter.__version__`
 
 ## Quick start
 
-Prerequisites: an existing local Mem0 stack with Qdrant (`127.0.0.1:6333`), a stack virtualenv and memory factory, Python 3.11, and the repository test venv at `.venv`. See [DEPLOYMENT_OPERATIONS.md](docs/DEPLOYMENT_OPERATIONS.md) for the complete checklist and parameter semantics.
+For a new Windows PC, the regular-user workflow installs the Mem0/Qdrant stack and then the companion without cloning `mem0-oss`:
 
 ```powershell
-# 1. Preview planned install targets and writes
-#    (-WhatIf still runs the repo-venv, vendor, stack, harness, and pre-flight checks)
+# 1. Install Mem0 and Qdrant under %USERPROFILE%\.mem0\mem0-oss
+.\scripts\install-mem0-stack.ps1
+
+# 2. Install mem0-companion using that stack and the vendored adapter/core
+.\scripts\install-mem0-companion.ps1
+```
+
+The stack installer requires **Python 3.11.x** (the current dependency lock does not support Python 3.13), installs the locked, hash-verified Mem0 dependencies, verifies the Qdrant archive SHA-256, and initializes the local dense and BM25 embedding models in the stack's `models\fastembed` cache. It preserves existing `.env`, `config.json`, `mem0_local.py`, and `qdrant-config.yaml` files. It expects an OpenAI-compatible extraction LLM at `http://127.0.0.1:3030/v1` by default; this installer does not install an LLM server or write an API key. Use `-NoStart` to leave Qdrant stopped, or `-WhatIf` to preview paths without changing anything.
+
+For an online OpenAI-compatible LLM, set `MEM0_LLM_API_KEY` in the user environment and pass `-LlmBaseUrl`, `-LlmModel`, and `-AllowCloudEgress` to `install-mem0-companion.ps1`. The installer verifies the configured endpoint and never writes the key. For VS Code, pass `-InstallVsCode` to install it with winget when it is missing.
+
+For an existing stack, use the underlying driver directly (add `-SkipVendorCheck` for a regular-user install without the upstream clone):
+
+```powershell
+# Preview planned install targets and writes
 .\scripts\install.ps1 -Mem0Install C:\path\to\mem0-stack -WhatIf
 
-# 2. Install for VS Code Copilot
+# Install for VS Code Copilot
 .\scripts\install.ps1 -Mem0Install C:\path\to\mem0-stack -HookCoverage medium
 
-# 3. Install for other harnesses (or all)
+# Install for other harnesses (or all)
 .\scripts\install.ps1 -Harness claude-code
 .\scripts\install.ps1 -Harness codex
 .\scripts\install.ps1 -Harness all
 ```
+
+See [DEPLOYMENT_OPERATIONS.md](docs/DEPLOYMENT_OPERATIONS.md) for the complete checklist and parameter semantics.
 
 Reload the editor/host after installation so hooks and MCP registration are picked up. Remove integration state with `.\scripts\uninstall.ps1`; data is preserved unless `-PurgeData` is explicitly supplied.
 
@@ -48,7 +63,7 @@ adapter/
   core/                    vendored mem0-oss agent-plugin-core (managed by scripts/sync_core.py)
   mem0_adapter/            adapter package (capture, recall, MCP, Dream, install, diagnostics)
   mem0_adapter/dream/      Dream pipeline and scheduler
-scripts/                   install.ps1, uninstall.ps1, sync_core.py, run_conformance.py, patch helpers
+scripts/                   install.ps1, uninstall.ps1, regular-user installers, sync_core.py, run_conformance.py, patch helpers
 tests/                     unit, integration, smoke, fault, perf, eval, fixtures, acceptance checklists
 docs/                      generated documentation package
 docs/design-and-specs/     historical specifications, designs, patches, and implementation logs

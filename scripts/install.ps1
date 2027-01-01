@@ -20,6 +20,11 @@ param(
     # default is this project's dev path; point it elsewhere on a machine that keeps
     # the clone somewhere else.
     [string]$Mem0Upstream = 'C:\git\github\mem0-oss',
+    # Regular-user installs use the vendored core and do not require a Git clone.
+    [switch]$SkipVendorCheck,
+    [string]$LlmBaseUrl = '',
+    [string]$LlmModel = '',
+    [switch]$AllowCloudEgress,
     # MCP registration target. Leave empty to resolve per harness (DESIGN §10.2):
     # VS Code %APPDATA%\Code\User\mcp.json, Copilot CLI %USERPROFILE%\.copilot\
     # mcp-config.json, Claude Code %USERPROFILE%\.claude.json. Resolve in the body
@@ -53,6 +58,40 @@ param(
     [switch]$WhatIf
 )
 $ErrorActionPreference = 'Stop'
+if ($LlmBaseUrl -or $LlmModel) {
+    $llmUri = $null
+    if (-not $LlmBaseUrl) {
+        throw 'LlmBaseUrl is required when configuring an LLM model.'
+    }
+    if ($LlmBaseUrl) {
+        if (-not [System.Uri]::TryCreate($LlmBaseUrl, [System.UriKind]::Absolute, [ref]$llmUri) -or
+            $llmUri.Scheme -notin @('http', 'https')) {
+            throw 'LlmBaseUrl must be an absolute HTTP(S) URL.'
+        }
+        if (-not $AllowCloudEgress -and $llmUri.Host -notin @('127.0.0.1', 'localhost', '::1')) {
+            throw 'A non-loopback LLM requires -AllowCloudEgress. Set MEM0_LLM_API_KEY in the user environment; do not put the key in this script.'
+        }
+        if ($AllowCloudEgress -and $llmUri.Host -in @('127.0.0.1', 'localhost', '::1')) {
+            throw '-AllowCloudEgress is only for non-loopback LLM endpoints.'
+        }
+        if ($AllowCloudEgress -and -not $env:MEM0_LLM_API_KEY) {
+            throw 'Set MEM0_LLM_API_KEY in the user environment before using an online LLM.'
+        }
+    }
+}
+if ($LlmModel -match '[\r\n]') { throw 'LlmModel must be a single-line value.' }
+if ($LlmBaseUrl -and -not $LlmModel) {
+    throw 'LlmModel is required when configuring an LLM endpoint.'
+}
+if ($LlmModel -and -not $LlmBaseUrl) {
+    throw 'LlmBaseUrl is required when configuring an LLM model.'
+}
+if ($AllowCloudEgress -and -not $LlmBaseUrl) {
+    throw 'LlmBaseUrl is required when -AllowCloudEgress is supplied.'
+}
+if ($LlmBaseUrl -match '[\r\n]') {
+    throw 'LlmBaseUrl must be a single-line value.'
+}
 if (-not $InstallRoot) { $InstallRoot = Join-Path $PSScriptRoot '..' }
 $InstallRoot = (Resolve-Path $InstallRoot).Path
 $Adapter = Join-Path $InstallRoot 'adapter'
@@ -114,6 +153,50 @@ function Invoke-AdapterJson($cmdArgs) {
     return ($out | ConvertFrom-Json)
 }
 
+function Test-ExplicitLlm {
+    $probeDir = Join-Path $env:TEMP ("mem0-llm-probe-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $probeDir | Out-Null
+    try {
+        $probeConfig = @{
+            mem0_install = $Mem0Install
+            mem0_factory = $Mem0Factory
+            llm = @{
+                provider = 'openai'
+                base_url = $LlmBaseUrl
+                model = $LlmModel
+                api_key_env = 'MEM0_LLM_API_KEY'
+                allow_cloud_egress = [bool]$AllowCloudEgress
+            }
+        }
+        $probeConfigPath = Join-Path $probeDir 'config.json'
+        [System.IO.File]::WriteAllText($probeConfigPath, ($probeConfig | ConvertTo-Json -Depth 5 -Compress))
+        $probeScript = Join-Path $probeDir 'probe.py'
+        $probeSource = @'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from mem0_adapter.config import load_config
+from mem0_adapter.llm_provider import doctor
+
+cfg = load_config(data_dir=sys.argv[2], env={})
+report = doctor(cfg)
+print(report.get("result", "error"))
+raise SystemExit(0 if report.get("result") == "ok" else 1)
+'@
+        [System.IO.File]::WriteAllText($probeScript, $probeSource)
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $null = & $VenvPy $probeScript $Adapter $probeDir
+            return ($LASTEXITCODE -eq 0)
+        }
+        finally { $ErrorActionPreference = $previous }
+    }
+    finally {
+        Remove-Item $probeDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Resolve-HarnessTargets($h) {
     # Single source of truth for per-harness paths: install.py harness-targets.
     return Invoke-AdapterJson @('-m','mem0_adapter.install','harness-targets',
@@ -137,13 +220,20 @@ if (-not (Test-Path $RepoPy)) {
     exit 1
 }
 
-# 3. Vendor check (fail loudly on drift) BEFORE writing anything (TC-INS-02).
-Invoke-Adapter @((Join-Path $InstallRoot 'scripts\sync_core.py'), '--check', '--upstream', $Mem0Upstream)
+# Vendor drift requires an upstream clone; regular-user installs use vendored core.
+if ($SkipVendorCheck) {
+    Write-Host 'Skipping upstream vendor-drift check; using the vendored adapter/core.'
+}
+else {
+    Invoke-Adapter @((Join-Path $InstallRoot 'scripts\sync_core.py'), '--check', '--upstream', $Mem0Upstream)
+}
 
 # 2. Pre-flight probes.
 $qdrant = $false; $llm = $false
 try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:6333/healthz' -TimeoutSec 3 | Out-Null; $qdrant = $true } catch {}
-try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:3030/v1/models' -TimeoutSec 3 | Out-Null; $llm = $true } catch {}
+if (-not $LlmBaseUrl) {
+    try { Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:3030/v1/models' -TimeoutSec 3 | Out-Null; $llm = $true } catch {}
+}
 $venvOk = $false
 # The stack bootstrap lives at the stack ROOT, not in site-packages — probe with cwd
 # there (Installation-Findings D2 fix). The factory name is auto-detected because that
@@ -174,6 +264,12 @@ try {
     }
 } catch { $venvOk = $false }
 finally { Pop-Location }
+if ($LlmBaseUrl) {
+    $llm = Test-ExplicitLlm
+    if (-not $llm) {
+        throw 'Configured LLM verification failed before installation. Check the endpoint, model, and MEM0_LLM_API_KEY.'
+    }
+}
 # Harness preflight (DESIGN §10.4): binary probe + duplicate-engine warning. A
 # missing binary skips that harness unless -Force.
 $SelectedHarnesses = @()
@@ -202,7 +298,11 @@ $Harnesses = $SelectedHarnesses
 $hooksDirOk = Test-Path (Join-Path $env:USERPROFILE '.copilot\hooks')
 # A down LLM does NOT abort (Installation.md step 2): extraction is unavailable but
 # recall/capture degrade gracefully (Installation-Findings D4 fix).
-$pf = Invoke-AdapterJson @('-m','mem0_adapter.install','pre-flight','--qdrant',$qdrant,'--llm',$llm,'--venv',$venvOk,'--hooks-dir',$hooksDirOk,'--vendor',1,'--llm-required',$false)
+$llmRequired = if ($LlmBaseUrl) { $true } else { $false }
+$preFlightArgs = @('-m','mem0_adapter.install','pre-flight','--qdrant',$qdrant,'--llm',$llm,'--venv',$venvOk,'--hooks-dir',$hooksDirOk,'--llm-required',$llmRequired)
+if ($SkipVendorCheck) { $preFlightArgs += '--skip-vendor-check' }
+else { $preFlightArgs += @('--vendor', 1) }
+$pf = Invoke-AdapterJson $preFlightArgs
 if (-not $pf.ok) { Write-Error "Pre-flight failed: $($pf.failed -join ', ')"; exit 1 }
 
 # Resolve every harness's targets up front so -WhatIf can print concrete paths.
@@ -288,12 +388,17 @@ foreach ($h in $Harnesses) {
 
     # 4. Write config.json (per-harness data dir; identity-neutral, §10.4).
     $params = @{ mem0_install = $Mem0Install; hook_coverage = $HookCoverage; hook_python = $HookPython; warm_bridge = $WarmBridge; mem0_factory = $Mem0Factory; source_agent = (Get-HarnessSourceAgent $h); host = (Get-HarnessHost $h) }
+    if ($LlmBaseUrl) {
+        $params['llm'] = @{ provider = 'openai'; base_url = $LlmBaseUrl; model = $LlmModel; api_key_env = 'MEM0_LLM_API_KEY'; allow_cloud_egress = [bool]$AllowCloudEgress }
+    }
     $paramsFile = Write-JsonFile $params "params-$h"
     # EC-6: a sibling data dir inherits shared stack_topology/llm/user_id from the
     # primary $DataDir config so a fresh claude-code/codex dir is fully configured.
     $wcArgs = @('-m','mem0_adapter.install','write-config','--data-dir',$dd,'--params-file',$paramsFile)
     if ($dd -ne $DataDir) { $wcArgs += @('--base-data-dir', $DataDir) }
     Invoke-AdapterJson $wcArgs
+    $configCheck = & $VenvPy -c "import sys; sys.path.insert(0, r'$InstallRoot\adapter'); from mem0_adapter.config import load_config; cfg=load_config(data_dir=r'$dd'); print(cfg.llm.get('base_url') or 'stack')"
+    if ($LASTEXITCODE -ne 0) { throw "Companion configuration validation failed for $dd" }
 
     # 5. Hooks, per harness shape (DESIGN §10.2/§10.3). render-write resolves the
     #    hook interpreter and reports it.
@@ -351,6 +456,11 @@ foreach ($h in $Harnesses) {
     if ($ResolvedPy) { $stateParams['hook_python_resolved'] = $ResolvedPy }
     $stateFile = Write-JsonFile $stateParams "state-$h"
     Invoke-AdapterJson @('-m','mem0_adapter.install','write-state','--data-dir',$dd,'--version','0.1.0','--params-file',$stateFile) | Out-Null
+    if ($LlmBaseUrl) {
+        $doctor = & $VenvPy -c "import json, sys; sys.path.insert(0, r'$InstallRoot\adapter'); from mem0_adapter.config import load_config; from mem0_adapter.llm_provider import doctor; cfg=load_config(data_dir=r'$dd', env={}); report=doctor(cfg); print(json.dumps(report)); raise SystemExit(0 if report.get('result') == 'ok' else 1)"
+        if ($LASTEXITCODE -ne 0) { throw "Configured LLM verification failed for ${h}: $doctor" }
+        Write-Host "LLM verification completed for ${h}; API key was not written to configuration."
+    }
 }
 
 # 7. Optional bridge scheduled task (logon, Limited).
@@ -377,7 +487,10 @@ finally {
 }
 
 # 8. Smoke gate (runs pytest from the repo venv; the stack venv has none).
-& $RepoPy (Join-Path $InstallRoot 'scripts\run_conformance.py') '--group' 'install' '--data-dir' $DataDir '--upstream' $Mem0Upstream
+$conformanceArgs = @('--group', 'install', '--data-dir', $DataDir)
+if ($SkipVendorCheck) { $conformanceArgs += '--skip-vendor-check' }
+else { $conformanceArgs += @('--upstream', $Mem0Upstream) }
+& $RepoPy (Join-Path $InstallRoot 'scripts\run_conformance.py') @conformanceArgs
 if ($LASTEXITCODE -ne 0) { throw "smoke gate failed (run_conformance --group install)" }
 
 Write-Host "Install complete. Harnesses: $($Harnesses -join ', '). Data dirs under $DataDirRoot"

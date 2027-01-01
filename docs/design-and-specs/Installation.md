@@ -30,6 +30,12 @@ provenance registry stay local in every mode.
 > hooks file (one camelCase key per event, `pythonw.exe` on Windows) and merges the new config keys.
 > The two later fixes (`docs\design-and-specs\handoff-2026-12-10\FIX-*.md`) change code only — no re-render needed.
 
+## Regular-user fresh-PC installers
+
+`scripts\install-mem0-stack.ps1` installs the Mem0 Python environment and standalone Qdrant under `%USERPROFILE%\.mem0\mem0-oss` by default. It requires Python 3.11.x, installs the locked hash-verified dependencies, verifies the Qdrant archive SHA-256, and initializes the local dense and BM25 embedding models in the stack's `models\fastembed` cache. It does not clone `mem0-oss`. The stack layout is `.venv`, `bin\qdrant.exe`, `qdrant-config.yaml`, and `data\qdrant-server`.
+
+`scripts\install-mem0-companion.ps1` then invokes `install.ps1` with `-SkipVendorCheck`, the selected stack path, and `mem0_local:get_memory`. It creates the repository test environment and hooks directory when needed. Both scripts support `-WhatIf`; neither script writes an API key. The extraction LLM is expected at `http://127.0.0.1:3030/v1` by default. For an online OpenAI-compatible LLM, set `MEM0_LLM_API_KEY` in the user environment and pass `-LlmBaseUrl`, `-LlmModel`, and `-AllowCloudEgress` to the companion installer. Pass `-InstallVsCode` to install VS Code with winget when it is missing.
+
 ## Prerequisites
 
 > The **installer is Windows-only** (`install.ps1` / `uninstall.ps1`, `\.venv\Scripts\` layout).
@@ -59,10 +65,11 @@ provenance registry stay local in every mode.
    .\.venv\Scripts\pip install pytest
    ```
    `install.ps1` refuses to start if `<repo>\.venv\Scripts\python.exe` is missing.
-3. **`git` on PATH and a real clone of the upstream mem0 fork** — the `fghxu/mem0` repository, **not**
-   `mem0-companion`. It is used only by the vendor-drift gate, never at runtime; its location is
-   arbitrary (pass `-Mem0Upstream`). The clone must be at the pinned commit and must contain `.git`. See
-   [`-Mem0Upstream`](#-mem0upstream) for why a copied folder is not enough.
+3. **Developer vendor check only:** `git` on PATH and a real clone of the upstream mem0 fork — the
+   `fghxu/mem0` repository, **not** `mem0-companion`. It is used only by the vendor-drift gate, never
+   at runtime. Regular-user installations using `-SkipVendorCheck` or `install-mem0-companion.ps1`
+   do not need Git or this clone. For developer mode, the clone must be at the pinned commit and
+   contain `.git`; see [`-Mem0Upstream`](#-mem0upstream).
 4. **The hooks directory exists**: `%USERPROFILE%\.copilot\hooks`. The pre-flight checks it and
    aborts if it is missing — on a machine where Copilot has never used hooks it will not exist yet:
    ```powershell
@@ -188,9 +195,29 @@ python .\scripts\sync_core.py --check --upstream D:\src\mem0-oss
 ```
 
 The gate exists to prove the vendored core still matches upstream and that the cloud-neutralising
-patches still apply; there is deliberately no `-SkipVendorCheck` switch.
+patches still apply. Regular-user installations can use `-SkipVendorCheck` to use the vendored
+core without a Git clone; this skips only the upstream comparison, not the no-cloud audit or
+runtime pre-flight checks. Developers should leave the switch off.
 
 Used **only** by that gate (step 1); nothing at runtime reads this path.
+
+### -SkipVendorCheck
+
+Switch. Skip the upstream mem0-oss clone and vendor-drift comparison, using the already-vendored
+`adapter/core` instead. The no-cloud audit, Qdrant/venv/hooks pre-flight checks, and installer
+tests still run. The default is off, preserving the developer drift check.
+
+### -LlmBaseUrl
+
+Optional OpenAI-compatible extraction LLM endpoint. Leave empty to use the stack's configured endpoint. A non-loopback URL requires `-AllowCloudEgress`.
+
+### -LlmModel
+
+Optional model name for `-LlmBaseUrl`. Leave empty to use the stack's configured model.
+
+### -AllowCloudEgress
+
+Switch. Explicitly permits extraction requests to a non-loopback LLM. The API key must come from the `MEM0_LLM_API_KEY` user environment variable; it is never written by the installer.
 
 ### -HooksFile
 
@@ -321,11 +348,12 @@ Switch. Print the plan and exit without writing anything.
 ## What install does (DESIGN §17)
 
 0. **Before anything is written** it refuses to continue unless: the repo venv exists
-   (`<repo>\.venv`), the fork clone passes the vendor check, Qdrant answers on
-   `127.0.0.1:6333`, and `%USERPROFILE%\.copilot\hooks` exists. Those four are the failures a
-   fresh machine hits first — see the checklist below.
+   (`<repo>\.venv`), the fork clone passes the vendor check unless `-SkipVendorCheck` is supplied,
+   Qdrant answers on `127.0.0.1:6333`, and `%USERPROFILE%\.copilot\hooks` exists. Those are the
+   failures a fresh machine hits first — see the checklist below.
 1. Vendor drift check (`sync_core.py --check --upstream <Mem0Upstream>`) — fails loudly
-   before writing. Also fails early, before any writes, if the repo `.venv` is missing.
+   before writing unless `-SkipVendorCheck` is supplied. Also fails early, before any writes, if
+   the repo `.venv` is missing.
 2. Pre-flight: Qdrant `/healthz`, LLM `/v1/models`, hooks dir exists, and the stack venv
    imports the **memory factory** — auto-detected from the stack root (see
    [`-Mem0Factory`](#-mem0factory)), since that bootstrap file is not part of mem0 and is
@@ -346,8 +374,8 @@ Switch. Print the plan and exit without writing anything.
 5. Register the `mem0-companion` MCP server in `<McpJson>` (idempotent, with a
    `.mem0-companion.bak` backup). Existing servers are untouched.
 6. Optional bridge scheduled task.
-7. Smoke gate: `run_conformance.py --group install` (no-cloud audit, vendor drift,
-   `tests/unit/test_install.py`) — run with the **repo** venv.
+7. Smoke gate: `run_conformance.py --group install` (no-cloud audit, vendor drift unless
+   `-SkipVendorCheck` is supplied, `tests/unit/test_install.py`) — run with the **repo** venv.
 7b. Driver-level verification: launches the **registered** dispatcher and MCP entry with
    `PYTHONPATH` cleared, exactly as the host will. This is what catches defects the repo-venv
    test suite structurally cannot see (Installation-Findings D8).
@@ -512,9 +540,9 @@ is written. Run this on the target PC and fix any ✗ before touching `install.p
 | # | Requirement | Verify with | If it fails |
 |---|---|---|---|
 | 1 | Windows + PowerShell 5.1/7 | `$PSVersionTable.PSVersion` | the installer is Windows-only |
-| 2 | `git` on PATH | `git --version` | install Git for Windows — the vendor check shells out to it |
+| 2 | `git` on PATH (developer vendor check only) | `git --version` | not required with `-SkipVendorCheck`; otherwise install Git for Windows |
 | 3 | Repo venv at **`<repo>\.venv`** with pytest | `Test-Path .\.venv\Scripts\pytest.exe` | `py -3.11 -m venv .venv ; .\.venv\Scripts\pip install pytest` |
-| 4 | Fork clone at commit **`cae3d8cd`, `.git` included** | `git -C D:\src\mem0-oss rev-parse HEAD` | see [`-Mem0Upstream`](#-mem0upstream); a `.git`-less copy yields `"commit": "unknown"` → drift → abort |
+| 4 | Fork clone at commit **`cae3d8cd`, `.git` included** (developer vendor check only) | `git -C D:\src\mem0-oss rev-parse HEAD` | not required with `-SkipVendorCheck`; otherwise see [`-Mem0Upstream`](#-mem0upstream) |
 | 5 | Hooks dir exists | `Test-Path "$env:USERPROFILE\.copilot\hooks"` | `New-Item -ItemType Directory -Force "$env:USERPROFILE\.copilot\hooks"` |
 | 6 | Stack venv imports the runtime | `& '<stack>\.venv\Scripts\python.exe' -c "import mem0, qdrant_client, fastembed, openai, mcp; print('ok')"` | fix the stack; add `anthropic`/`boto3` only for Bedrock |
 | 7 | Qdrant on **127.0.0.1:6333** (hard-coded) | `(Invoke-WebRequest http://127.0.0.1:6333/healthz -UseBasicParsing).Content` | a stack on another host/port must be exposed on 6333 first |
@@ -580,18 +608,17 @@ using the **Copilot CLI** — pass `-McpJson` (see above), and pass the same val
 ### Recommended first run on a new machine
 
 ```powershell
-# once per machine
-git clone https://github.com/fghxu/mem0 D:\src\mem0-oss ; git -C D:\src\mem0-oss checkout cae3d8cd
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.copilot\hooks" | Out-Null
-cd C:\path\to\mem0-companion
-py -3.11 -m venv .venv ; .\.venv\Scripts\pip install pytest
+# once per machine (regular-user path; no mem0-oss clone)
+.\scripts\install-mem0-stack.ps1
+.\scripts\install-mem0-companion.ps1 -WhatIf
+.\scripts\install-mem0-companion.ps1
 
-# dry run, then real run
-.\scripts\install.ps1 -WhatIf `
-    -Mem0Install  D:\stacks\CopilotMemory `
-    -Mem0Upstream D:\src\mem0-oss `
-    -McpJson      "$env:USERPROFILE\.copilot\mcp-config.json"
-# check it prints "Detected mem0 factory: ..." and exits 0, then drop -WhatIf
+# Developer path with an existing stack and upstream clone:
+# .\scripts\install.ps1 -WhatIf `
+#     -Mem0Install  D:\stacks\CopilotMemory `
+#     -Mem0Upstream D:\src\mem0-oss `
+#     -McpJson      "$env:USERPROFILE\.copilot\mcp-config.json"
+# The regular-user wrapper passes mem0_local:get_memory explicitly.
 ```
 
 After a successful install: **reload the VS Code window** (or restart the CLI) so the host
