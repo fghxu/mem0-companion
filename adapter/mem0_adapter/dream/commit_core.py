@@ -325,7 +325,7 @@ def _restore_artifact(con: sqlite3.Connection, user_id: str, memory_id: str, ima
         con.execute("DELETE FROM dream_artifacts WHERE user_id=? AND memory_id=?", (user_id, memory_id))
         return
     columns = [key for key in image if key not in ("user_id", "memory_id")]
-    assignments = ",".join(f"{key}=?" for key in columns)
+    assignments = ",".join(f"{key}=excluded.{key}" for key in columns)
     con.execute(
         f"INSERT INTO dream_artifacts(user_id,memory_id,{','.join(columns)}) VALUES(?,?,{','.join('?' for _ in columns)}) "
         f"ON CONFLICT(user_id,memory_id) DO UPDATE SET {assignments}",

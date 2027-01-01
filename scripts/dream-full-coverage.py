@@ -130,7 +130,7 @@ def needs_model(snapshot, memory_id: str) -> bool:
 
 class ModelFreeQueue:
     """Stands in for Dream's collector in label runs.
-    The queu is newest first, so memories that need a model would otherwise fill the batch.
+    The queue is newest first, so memories that need a model would otherwise fill the batch.
     """
     
     def __init__(self, batch: int):
@@ -406,20 +406,3 @@ def test_evidence_written_during_llm_stages_does_not_discard_proposals(make_cfg,
     assert result["status"] != "DEFERRED_BUSY"
     assert committed == [[{"op_type": "INDEX_WRITE"}]]
 
-=====
-=====
-
-    row = {
-        "user_id": cfg.user_id, "memory_id": "artifact", "dream_run_id": "run-recovery",
-        "dream_proposal_id": "refresh", "dream_kind": "synthesis", "epistemic_status": "inferred",
-        "categories_json": "[]", "confidence": 0.5, "source_memory_count": 1, "source_session_count": 1,
-        "first_seen_at": "2026-01-01", "last_seen_at": "2026-01-01", "encounter_count": 1,
-        "text_hash": "old-hash", "char_count": 8, "created_at": "2026-01-01", "updated_at": "2026-01-01",
-    }
-    led.con.execute(
-        f"INSERT INTO dream_artifacts({','.join(row)}) VALUES({','.join('?' for _ in row)})", tuple(row.values()),
-    )
-    led.con.commit()
-
-    "ledger_after": {"dream_artifacts": {**row, "text_hash": "new-hash"}},
-    assert led.get_artifact(cfg.user_id, "artifact")["text_hash"] == "old-hash"
