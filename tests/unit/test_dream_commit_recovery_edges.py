@@ -334,6 +334,17 @@ def test_rollback_refresh_restores_previous_dense_vector(make_cfg):
     q.add_point("artifact", old, old_vector)
     led = _run(cfg)
     _proposal(led, cfg, "refresh", "artifact")
+    row = {
+        "user_id": cfg.user_id, "memory_id": "artifact", "dream_run_id": "run-recovery",
+        "dream_proposal_id": "refresh", "dream_kind": "synthesis", "epistemic_status": "inferred",
+        "categories_json": "[]", "confidence": 0.5, "source_memory_count": 1, "source_session_count": 1,
+        "first_seen_at": "2026-01-01", "last_seen_at": "2026-01-01", "encounter_count": 1,
+        "text_hash": "old-hash", "char_count": 8, "created_at": "2026-01-01", "updated_at": "2026-01-01",
+    }
+    led.con.execute(
+        f"INSERT INTO dream_artifacts({','.join(row)}) VALUES({','.join('?' for _ in row)})", tuple(row.values()),
+    )
+    led.con.commit()
     try:
         result = committer.commit_operations(cfg, led, [{
             "run_id": "run-recovery", "proposal_id": "refresh", "op_type": "QDRANT_INSERT",
@@ -341,6 +352,7 @@ def test_rollback_refresh_restores_previous_dense_vector(make_cfg):
             "insert_payload": {**old, "data": "new text", "hash": "new-hash",
                                "updated_at": "2026-01-02T00:00:00Z", "rev": 2},
             "expected_token": payload_ops.token(old), "parents": [],
+            "ledger_after": {"dream_artifacts": {**row, "text_hash": "new-hash"}},
         }], qdrant=q, memory_factory=lambda: memory)
         assert result["status"] == "COMPLETED"
         assert q.vectors["artifact"] == [0.2]
@@ -349,6 +361,7 @@ def test_rollback_refresh_restores_previous_dense_vector(make_cfg):
         assert q.points["artifact"]["hash"] == "old-hash"
         assert q.vectors["artifact"] == old_vector
         assert len(memory.vector_store.insert_calls) == 2
+        assert led.get_artifact(cfg.user_id, "artifact")["text_hash"] == "old-hash"
     finally:
         led.close()
 
