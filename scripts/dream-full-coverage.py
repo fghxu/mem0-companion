@@ -124,21 +124,22 @@ def needs_model(snapshot, memory_id: str) -> bool:
     row = snapshot.provenance.get(memory_id) or {}
     return bool(
         row.get("capture_span_sha256") and row.get("capture_cursor_start") is not None
-        and row.get("capture_cursor_end") is not None and not
-        runtime._asserted(snapshot.points[memory_id])
+        and row.get("capture_cursor_end") is not None and not runtime._asserted(snapshot.points[memory_id])
     )
 
 
 class ModelFreeQueue:
     """Stands in for Dream's collector in label runs.
+    The queu is newest first, so memories that need a model would otherwise fill the batch.
+    """
+    
     def __init__(self, batch: int):
         self.batch = batch
 
     def collect(self, cfg, **options):
         from mem0_adapter.dream import collector
 
-        snapshot = collector.collect(with_limits(cfg, max_verifications_per_run=10**9), no_llm=True,
-        **options)
+        snapshot = collector.collect(with_limits(cfg, max_verifications_per_run=10**9), no_llm=True, **options)
         snapshot.verification_queue = [
             memory_id for memory_id in snapshot.verification_queue if not needs_model(snapshot, memory_id)
         ][:self.batch]
@@ -170,10 +171,8 @@ class UncoveredClusters:
         self.cfg, self.snapshot = cfg, collect_all(cfg, **options)
         record, covered = read_coverage(cfg, self.snapshot)
         save_coverage(cfg, record)
-        waiting = [(cluster, uncovered(self.snapshot, cluster, covered)) for cluster in
-        self.snapshot.clusters]
-        waiting = sorted((item for item in waiting if item[1]), key=lambda item: len(item[1]),
-        reverse=True)
+        waiting = [(cluster, uncovered(self.snapshot, cluster, covered)) for cluster in self.snapshot.clusters]
+        waiting = sorted((item for item in waiting if item[1]), key=lambda item: len(item[1]), reverse=True)
         self.waiting = {memory_id for _, new in waiting for memory_id in new}
         self.snapshot.clusters = [cluster for cluster, _ in waiting[:self.limit]]
         self.snapshot.evaluated_clusters = list(self.snapshot.clusters)
@@ -322,12 +321,13 @@ else:
         max_procedure_calls_per_run=args.clusters,
     )
     options = {"stages": CONSOLIDATE_STAGES}
-return run_batch(view, args.phase, runs=args.runs, plan=args.plan, data_dir=args.data_dir, size=size,
-**options)
+return run_batch(view, args.phase, runs=args.runs, plan=args.plan, data_dir=args.data_dir, size=size, **options)
 
 
 if __name__ == "__main__":
     sys.exit(main())
+    
+    
 =====
 =====
 except Exception as exc:
