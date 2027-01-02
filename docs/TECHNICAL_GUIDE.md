@@ -378,7 +378,7 @@ Full key/default/validation reference: [CONFIGURATION_REFERENCE.md](CONFIGURATIO
 - `top_k=5`, `max_context_chars=4000`, `min_query_chars=20`, `warm_bridge=false`, `bridge_port=8791`, `bridge_idle_minutes=30`, `bridge_fallback=true`, `bridge_search_timeout_ms=1500`.
 - `dedupe=0`; `archive_sync_enabled=true`; `archive_sync_index_max_bytes=33554432`.
 - `llm.provider="auto"`, `llm.api_key_env="MEM0_LLM_API_KEY"`, `llm.allow_cloud_egress=false`, `llm.redact_home_paths=true`.
-- `dream.enabled=false`, `dream.mode="plan"`, `dream.commit_mode="staged_journal"`, `dream.schedule_local_time="02:30"`, `dream.max_mutations_per_run=50`, `dream.max_wall_seconds=600`, `dream.min_free_ram_mb=4096`.
+- `dream.enabled=false`, `dream.mode="plan"`, `dream.commit_mode="staged_journal"`, `dream.schedule_local_time="02:30"`, `dream.max_mutations_per_run=50`, `dream.max_wall_seconds=10800`, `dream.min_free_ram_mb=4096`.
 
 Example local configuration (`<data_dir>/config.json`):
 
@@ -1062,7 +1062,7 @@ Full symptom-oriented reference: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 | Archive/index | Synchronous append + FTS upsert; index skipped above `archive_sync_index_max_bytes=33554432`; no automatic archive GC/compression. | Archive grows indefinitely; plan disk retention/backups; very large sessions pause stop exit and are unindexed. |
 | SQLite stores | WAL mode; evidence/provenance/FTS/ledger grow with sessions/memories/Dream artifacts; busy timeouts 10–30 s. | Keep backups/retention; long-running readers/writers can contend; status uses read-only opens. |
 | Recall limits | `top_k=5` default, max 20; `max_context_chars=4000`; first prompt query max 6000 chars; mid-session auto recall `top_k=3`, 1800 chars, 120 ms bridge timeout, 8 injections/session. | Tune `top_k`/context/cooldowns if prompts are slow or context noisy. |
-| Dream resources | `min_free_ram_mb=4096`; `cpu_threads=2` sets OMP/MKL/OPENBLAS/ORT env defaults and lowers priority; `max_wall_seconds=600`; `max_input_tokens_per_run=60000`, `max_output_tokens_per_run=15000`, `max_smart_input_tokens_per_run=40000`; global 90% guard; mutation caps 50 destructive / 500 decay / 200 label; archive fraction 0.25; Anti-Borges ratio 0.65; cluster cap 25; verification caps 40/20. | Dream defers when RAM/quiescence fail and marks runs `PARTIAL` when budgets/caps truncate; schedule off-hours and monitor `dream status`/logs. |
+| Dream resources | `min_free_ram_mb=4096`; `cpu_threads=2` sets OMP/MKL/OPENBLAS/ORT env defaults and lowers priority; `max_wall_seconds=10800`; `max_input_tokens_per_run=60000`, `max_output_tokens_per_run=15000`, `max_smart_input_tokens_per_run=40000`; global 90% guard; mutation caps 50 destructive / 500 decay / 200 label; archive fraction 0.25; Anti-Borges ratio 0.65; cluster cap 25; verification caps 40/20. | Dream defers when RAM/quiescence fail and marks runs `PARTIAL` when budgets/caps truncate; schedule off-hours and monitor `dream status`/logs. |
 | Logs | `hook_log_max_chars=2000`, MCP audit `mcp_log_max_chars=300`; worker/error/bridge logs are append-only; Dream logs 10 MB ×4 rotation. | Monitor disk and scrub/share safely; implement log rotation externally for worker/bridge/plugin errors. |
 | Conformance/tests | Repo `.venv` pytest; `run_conformance` group runs can be long and write reports under `<data_dir>/reports`. | Run with an isolated `--data-dir`; do not point tests at production data. |
 

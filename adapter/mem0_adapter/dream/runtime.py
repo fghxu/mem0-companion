@@ -393,7 +393,7 @@ class _Runner:
         if tier in self.disabled_tiers:
             self.mark_cluster_incomplete(cluster_key, "tier-disabled")
             return None
-        if time.monotonic() - self.started >= float((getattr(self.cfg, "dream", {}) or {}).get("max_wall_seconds", 600)):
+        if time.monotonic() - self.started >= float((getattr(self.cfg, "dream", {}) or {}).get("max_wall_seconds", 10800)):
             self.partial = True
             self.mark_cluster_incomplete(cluster_key, "wall-time")
             return None

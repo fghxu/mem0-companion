@@ -116,7 +116,7 @@ DEFAULTS: dict[str, Any] = {
         "max_mutations_per_run": 50, "max_decay_mutations_per_run": 500,
         "max_label_mutations_per_run": 200,
         "max_archive_fraction": 0.25,
-        "max_dream_to_atomic_char_ratio": 0.65, "max_wall_seconds": 600,
+        "max_dream_to_atomic_char_ratio": 0.65, "max_wall_seconds": 10800,
         "max_input_tokens_per_run": 60000, "max_output_tokens_per_run": 15000,
         "max_smart_input_tokens_per_run": 40000, "min_free_ram_mb": 4096,
         "cpu_threads": 2, "inter_call_delay_ms": 250, "decay_after_days": 90,

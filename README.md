@@ -23,15 +23,26 @@ The package version in this source tree is **1.0.0** (`mem0_adapter.__version__`
 
 ## Quick start
 
-For a new Windows PC, the regular-user workflow installs the Mem0/Qdrant stack and then the companion without cloning `mem0-oss`:
+For a new Windows PC, the regular-user workflow installs the Mem0/Qdrant stack and then the companion without cloning `mem0-oss`. Replace `<user_name>` with the Windows username and adjust the repository path if needed:
 
 ```powershell
-# 1. Install Mem0 and Qdrant under %USERPROFILE%\.mem0\mem0-oss
-.\scripts\install-mem0-stack.ps1
+# 1. Install Python 3.11 alongside any existing Python version
+winget install Python.Python.3.11
 
-# 2. Install mem0-companion using that stack and the vendored adapter/core
-.\scripts\install-mem0-companion.ps1
+# 2. Authenticate Hugging Face; enter your token when prompted
+# Do not paste the token into this file or share it in chat.
+hf auth login --force
+hf auth whoami
+
+# 3. Install Mem0 and Qdrant under %USERPROFILE%\.mem0\mem0-oss
+cd C:\git\github.com\mem0-companion
+.\scripts\install-mem0-stack.ps1 -Python "C:\Users\<user_name>\AppData\Local\Programs\Python\Python311\python.exe"
+
+# 4. Install mem0-companion using that stack and the vendored adapter/core
+.\scripts\install-mem0-companion.ps1 -Mem0Install 'C:\Users\<user_name>\.mem0\mem0-oss'
 ```
+
+If Python 3.11 is already detected, you can omit `-Python`. The explicit path is useful when another Python version, such as 3.13, is also installed.
 
 The stack installer requires **Python 3.11.x** (the current dependency lock does not support Python 3.13), installs the locked, hash-verified Mem0 dependencies, verifies the Qdrant archive SHA-256, and initializes the local dense and BM25 embedding models in the stack's `models\fastembed` cache. It preserves existing `.env`, `config.json`, `mem0_local.py`, and `qdrant-config.yaml` files. It expects an OpenAI-compatible extraction LLM at `http://127.0.0.1:3030/v1` by default; this installer does not install an LLM server or write an API key. Use `-NoStart` to leave Qdrant stopped, or `-WhatIf` to preview paths without changing anything.
 
@@ -54,7 +65,29 @@ For an existing stack, use the underlying driver directly (add `-SkipVendorCheck
 
 See [DEPLOYMENT_OPERATIONS.md](docs/DEPLOYMENT_OPERATIONS.md) for the complete checklist and parameter semantics.
 
-Reload the editor/host after installation so hooks and MCP registration are picked up. Remove integration state with `.\scripts\uninstall.ps1`; data is preserved unless `-PurgeData` is explicitly supplied.
+### Optional scheduled tasks
+
+These tasks are **not installed by default**. Choose only the feature you need.
+
+**Warm recall bridge at sign-in** — registers `mem0-adapter-bridge`:
+
+```powershell
+.\scripts\install.ps1 -Mem0Install 'C:\Users\<user_name>\.mem0\mem0-oss' `
+    -Mem0Factory 'mem0_local:get_memory' -SkipVendorCheck -WarmBridge -RegisterTask
+
+Get-ScheduledTask -TaskName 'mem0-adapter-bridge' | Select-Object TaskName, State
+```
+
+**Dream maintenance schedule** — registers `\Mem0CompanionDream`. Dream is disabled by default; enable it in `dream.enabled` and review [DREAM_MECHANISM.md](docs/DREAM_MECHANISM.md) before enabling apply mode. The default schedule is daily at `02:30` in plan mode:
+
+```powershell
+$env:PYTHONPATH = Join-Path (Get-Location) 'adapter'
+$env:MEM0_CODE_DATA_DIR = Join-Path $env:USERPROFILE '.mem0\vscode-copilot-plugin'
+& 'C:\Users\<user_name>\.mem0\mem0-oss\.venv\Scripts\python.exe' -m mem0_adapter dream schedule --install --json
+& 'C:\Users\<user_name>\.mem0\mem0-oss\.venv\Scripts\python.exe' -m mem0_adapter dream schedule --status --json
+```
+
+Reload the editor/host after installation so hooks and MCP registration are picked up. Remove integration state with `.\scripts\uninstall.ps1`; data is preserved unless `-PurgeData` is explicitly supplied. Dream scheduler entries are managed separately with `dream schedule uninstall`.
 
 ## Repository layout
 

@@ -233,7 +233,7 @@ Dream is disabled by default (`dream.enabled=false`, `dream.mode="plan"`). The s
 & $py -m mem0_adapter dream schedule uninstall --json
 ```
 
-- Windows: Task Scheduler task `\Mem0CompanionDream`, daily at `dream.schedule_local_time` (default `02:30`), `StartWhenAvailable`, 15-minute limit, ignore-new-instance policy, priority 7; XML generated under `<shared_dir>/dream/task.xml` and installed via `schtasks /Create /XML /F`.
+- Windows: Task Scheduler task `\Mem0CompanionDream`, daily at `dream.schedule_local_time` (default `02:30`), `StartWhenAvailable`, 3-hour limit, ignore-new-instance policy, priority 7; XML generated under `<shared_dir>/dream/task.xml` and installed via `schtasks /Create /XML /F`.
 - Linux: user systemd service/timer `mem0-companion-dream.service`/`.timer` (`OnCalendar`, `Persistent=true`, `Nice=10`), falling back to crontab marker `# mem0-companion-dream` when systemd is unavailable.
 - macOS: LaunchAgent `com.mem0companion.dream` plist via `launchctl bootstrap`.
 - Enable `dream.enabled=true` before scheduling; runs otherwise skip with `disabled`.

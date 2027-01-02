@@ -618,7 +618,7 @@ def _cluster(snapshot: Snapshot, cfg, *, limit_clusters: int | None = None, star
     started_at = time.monotonic() if started_at is None else started_at
 
     def check_timeout() -> None:
-        if time.monotonic() - started_at > float(dream.get("max_wall_seconds", 600)):
+        if time.monotonic() - started_at > float(dream.get("max_wall_seconds", 10800)):
             raise Stage1TimeoutError()
 
     numpy_missing_logged = False

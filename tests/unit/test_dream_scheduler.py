@@ -59,7 +59,7 @@ def test_tc_drm_52_windows_task_xml_is_deterministic_and_idempotent(make_cfg, mo
     root = ET.fromstring(xml.split("?>", 1)[1])
     assert root.find("t:Settings/t:StartWhenAvailable", ns).text == "true"
     assert root.find("t:Triggers/t:CalendarTrigger/t:StartWhenAvailable", ns) is None
-    assert root.find("t:Settings/t:ExecutionTimeLimit", ns).text == "PT15M"
+    assert root.find("t:Settings/t:ExecutionTimeLimit", ns).text == "PT3H"
     assert "MultipleInstancesPolicy>IgnoreNew" in xml
     assert "Priority>7" in xml
     calls = []

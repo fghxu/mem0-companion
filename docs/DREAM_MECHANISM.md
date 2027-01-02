@@ -102,7 +102,7 @@ The working directory is the adapter directory (`Path(__file__).resolve().parent
 
 | Platform | Installed artifact | Schedule and behavior |
 | --- | --- | --- |
-| Windows | Task Scheduler task `\Mem0CompanionDream`; XML also saved at `<shared_dir>\dream\task.xml` | Daily calendar trigger at `dream.schedule_local_time` (default `02:30`), `StartWhenAvailable=true`, `ExecutionTimeLimit=PT15M`, `MultipleInstancesPolicy=IgnoreNew`, `Priority=7`. Uses sibling `pythonw.exe` when `cfg.python_exe` has one; otherwise `cfg.python_exe` (fallback literal `pythonw.exe` when unset). Installed with `schtasks /Create /TN ... /XML ... /F`. |
+| Windows | Task Scheduler task `\Mem0CompanionDream`; XML also saved at `<shared_dir>\dream\task.xml` | Daily calendar trigger at `dream.schedule_local_time` (default `02:30`), `StartWhenAvailable=true`, `ExecutionTimeLimit=PT3H`, `MultipleInstancesPolicy=IgnoreNew`, `Priority=7`. Uses sibling `pythonw.exe` when `cfg.python_exe` has one; otherwise `cfg.python_exe` (fallback literal `pythonw.exe` when unset). Installed with `schtasks /Create /TN ... /XML ... /F`. |
 | Linux (systemd user) | `~/.config/systemd/user/mem0-companion-dream.service` and `.timer` | `Type=oneshot`, `Nice=10`, `OnCalendar=*-*-* HH:MM:00`, `Persistent=true`, `WantedBy=timers.target`. Enabled with `systemctl --user enable --now mem0-companion-dream.timer`. |
 | Linux (cron fallback) | User crontab entry with marker `# mem0-companion-dream` | Used when systemd is unavailable or the `systemctl` command is not found. Runs at the configured hour/minute. |
 | macOS | `~/Library/LaunchAgents/com.mem0companion.dream.plist` | LaunchAgent label `com.mem0companion.dream`, `StartCalendarInterval` hour/minute, loaded with `launchctl bootstrap gui/<uid> ...`. |
@@ -687,7 +687,7 @@ Each successful call emits a bounded `llm_usage` event with stage, prompt key, t
 - the stage is disabled by `--stages`;
 - the input record list is empty;
 - the tier has been disabled earlier in the run;
-- elapsed wall time exceeds `dream.max_wall_seconds` (default 600) — sets `run.partial`;
+- elapsed wall time exceeds `dream.max_wall_seconds` (default 10800) — sets `run.partial`;
 - the token budget is exhausted or disallows the prompt — sets `run.partial` and appends `token-budget`.
 
 On provider failure the runtime appends an error with stage, unit, and sanitized message and sets `run.partial`. It disables a tier immediately on `llm-auth` or `llm-unreachable`; after 3 consecutive `llm-unavailable` or `llm-timeout` failures it disables the tier and logs `llm_tier_disabled`. Other provider failures do not trigger a whole-run retry. Any run with errors becomes `partial=true`.
@@ -1018,7 +1018,7 @@ Every field in `_write_log` passes through `_redact_log_value`: strings are reda
 | --- | --- | --- |
 | Free RAM | `min_free_ram_mb=4096` | Run deferred as `DEFERRED_RESOURCE` when available physical memory is lower. |
 | CPU threads | `cpu_threads=2` | Sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `ORT_NUM_THREADS` via `setdefault`; process priority lowered (Windows idle class, POSIX nice 10). |
-| Wall time | `max_wall_seconds=600` | Cluster checks and `_Runner.call` stop when elapsed exceeds it; `partial=true` or Stage 1 timeout. OS task also limits Windows execution to 15 minutes. |
+| Wall time | `max_wall_seconds=10800` | Cluster checks and `_Runner.call` stop when elapsed exceeds it; `partial=true` or Stage 1 timeout. OS task also limits Windows execution to 3 hours. |
 | Token input | `max_input_tokens_per_run=60000` | Pre-call gate stops at 90% of limit; `partial=true`. |
 | Token output | `max_output_tokens_per_run=15000` | Output usage gate at 90%, plus per-call output-cap reservation checks. |
 | Smart input | `max_smart_input_tokens_per_run=40000` | Smart-tier input gate at 90%. |
@@ -1062,7 +1062,7 @@ Clustering is the heaviest deterministic step. It computes pairwise cosine scree
 
 - `max_cluster_size` bounds emitted cluster membership, and `max_cluster_prompt_tokens` bounds estimated cluster prompt size. `max_clusters_per_run` separately bounds selected uncached clusters after cache checks.
 - Default `min_free_ram_mb=4096` is intentionally conservative for embedding inserts during commit and NumPy clustering. Reduce it only if the host is known to handle the workload.
-- Windows Task Scheduler `ExecutionTimeLimit=PT15M` can terminate a scheduled run that exceeds 15 minutes even if `dream.max_wall_seconds` is raised above 900; adjust both consistently if a longer scheduled run is required.
+- Windows Task Scheduler `ExecutionTimeLimit=PT3H` can terminate a scheduled run that exceeds 3 hours even if `dream.max_wall_seconds` is raised above 10800; adjust both consistently if a longer scheduled run is required.
 
 ## 15. Configuration and customization
 
@@ -1119,7 +1119,7 @@ All Dream configuration sits under the `dream` object in the adapter config JSON
 | `stage_output_tokens` | See section 6.4 | Positive per-prompt output caps passed to budget checks and clients. |
 | `max_synthesis_calls_per_run` | `10` | Fresh-only Stage 5 attempted-call cap. |
 | `max_procedure_calls_per_run` | `10` | Fresh-only Stage 6 attempted-call cap. |
-| `max_wall_seconds` | `600` | Wall-time stop for clustering and LLM calls. |
+| `max_wall_seconds` | `10800` | Wall-time stop for clustering and LLM calls. |
 | `inter_call_delay_ms` | `250` | Delay after each LLM send. |
 
 Provider-specific settings (`llm`, `llm_smart`: provider, model, `base_url`, `allow_cloud_egress`, key settings, `structured_mode`, `reasoning`, `max_tokens`, `temperature`, `timeout_ms`, `max_retries`, Bedrock region/profile, redaction) are inherited/shared with the rest of Mem0 Companion; see [CONFIGURATION_REFERENCE.md](CONFIGURATION_REFERENCE.md#llm-provider-configuration). Dream refuses non-loopback endpoints for OpenAI/Anthropic unless `allow_cloud_egress=true`, and always requires it for Bedrock.

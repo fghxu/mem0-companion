@@ -325,7 +325,7 @@ Set the `dream` block in `config.json` or as a JSON object in `MEM0_CODE_DREAM` 
 | `dream.max_label_mutations_per_run` | Whole block only | `200` | Optional | Positive integer; label mutation cap. | Dream (label stage) | Next Dream run |
 | `dream.max_archive_fraction` | Whole block only | `0.25` | Optional | Number in `[0, 1]`; maximum fraction of active points archived in a run. | Dream (validator/committer) | Next Dream run |
 | `dream.max_dream_to_atomic_char_ratio` | Whole block only | `0.65` | Optional | Number in `[0, 1]`; maximum synthesized-to-atomic character ratio. | Dream (validator) | Next Dream run |
-| `dream.max_wall_seconds` | Whole block only | `600` | Optional | Positive integer; wall-clock limit for a run. | Dream (runtime) | Next Dream run |
+| `dream.max_wall_seconds` | Whole block only | `10800` | Optional | Positive integer; wall-clock limit for a run. | Dream (runtime) | Next Dream run |
 | `dream.max_input_tokens_per_run` | Whole block only | `60000` | Optional | Positive integer; input-token budget. | Dream (runtime) | Next Dream run |
 | `dream.max_output_tokens_per_run` | Whole block only | `15000` | Optional | Positive integer; output-token budget. | Dream (runtime) | Next Dream run |
 | `dream.max_smart_input_tokens_per_run` | Whole block only | `40000` | Optional | Positive integer; smart-tier input budget. | Dream (runtime) | Next Dream run |
